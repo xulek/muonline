@@ -151,6 +151,7 @@ namespace Client.Main.Configuration
         public string ClientVersion { get; set; } = "2.04d"; // Matches SourceMain5.2 default
         public string ClientSerial { get; set; } = "k1Pk2jcET48mxL3b"; // Matches SourceMain5.2 default
         public Dictionary<byte, byte> DirectionMap { get; set; } = new(); // Direction mapping for walk packets
+        public bool UseLegacyChatRoomInvitationFormat { get; set; }
         public PacketLoggingSettings PacketLogging { get; set; } = new();
         public GraphicsSettings Graphics { get; set; } = new();
         public EnvironmentSettings Environment { get; set; } = new();

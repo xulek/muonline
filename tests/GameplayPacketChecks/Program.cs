@@ -2,6 +2,8 @@
 // through the real PacketRouter (so code/sub-code registration is covered) and the resulting client state is checked.
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using Client.Main;
@@ -340,6 +342,85 @@ buffManager.Clear();
 Check(!buffManager.HasBuff(0x42, BuffEffectId.SwellLife) &&
       buffEvents.LastOrDefault() is { EffectId: BuffEffectId.SwellLife, IsActive: false },
     "disconnect cleanup clears active buffs and emits removal");
+
+// The short S6 packet carries direction, and all extended variants use 32-bit health and the same Zen offset.
+foreach (int length in new[] { 72, 92, 93, 96 })
+{
+    var info = new byte[length];
+    info[0] = 0xC3; info[1] = (byte)length; info[2] = 0xF3; info[3] = 0x03;
+    info[6] = 3;
+    bool extended = length > 72;
+    uint health = extended ? (uint)(70_000 + length) : 30_000u;
+    uint zen = (uint)(765_400 + length);
+    ulong experience = (ulong)(500_000 + length);
+    BinaryPrimitives.WriteUInt64BigEndian(info.AsSpan(8), experience);
+    BinaryPrimitives.WriteUInt64BigEndian(info.AsSpan(16), experience + 100_000);
+    if (extended)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(36), health);
+        BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(40), health + 1_000);
+    }
+    else
+    {
+        info[7] = 5;
+        BinaryPrimitives.WriteUInt16LittleEndian(info.AsSpan(34), (ushort)health);
+        BinaryPrimitives.WriteUInt16LittleEndian(info.AsSpan(36), (ushort)(health + 1_000));
+    }
+    BinaryPrimitives.WriteUInt32LittleEndian(info.AsSpan(extended ? 68 : 52), zen);
+    await Route(info);
+    Check(state.Direction == (extended ? 0 : 5) && state.MapId == 3 && state.InventoryZen == zen
+        && state.CurrentHealth == health && state.Experience == experience && state.ExperienceForNextLevel == experience + 100_000,
+        $"F3/03 {length}-byte character data uses the correct layout");
+}
+
+// The subject grew from 32 to 60 bytes and the read flag follows it in either format.
+foreach (var (length, subject, isRead) in new[] { (79, "Older letter", false), (107, "Current letter with a subject over 32 bytes", true) })
+{
+    var letterPacket = new byte[length];
+    letterPacket[0] = 0xC3; letterPacket[1] = (byte)length; letterPacket[2] = 0xC6;
+    BinaryPrimitives.WriteUInt16LittleEndian(letterPacket.AsSpan(4), (ushort)length);
+    Encoding.UTF8.GetBytes("Sender").CopyTo(letterPacket, 6);
+    Encoding.UTF8.GetBytes(subject).CopyTo(letterPacket, 46);
+    letterPacket[^1] = isRead ? (byte)0 : (byte)1;
+    await Route(letterPacket);
+    var letter = network.GetFriendManager().GetLetters().SingleOrDefault(x => x.Index == length);
+    Check(letter is { Sender: "Sender" } && letter.Subject == subject && letter.IsRead == isRead,
+        $"C6 {length}-byte letter preserves the subject and read status");
+}
+
+// A server must get both identifiers at the correct byte offsets for its packet version.
+foreach (bool useLegacy in new[] { false, true })
+{
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+    var loopbackSettings = new MuOnlineSettings
+    {
+        ConnectServerHost = IPAddress.Loopback.ToString(),
+        ConnectServerPort = ((IPEndPoint)listener.LocalEndpoint).Port,
+        UseLegacyChatRoomInvitationFormat = useLegacy
+    };
+    var loopbackState = new CharacterState(logs);
+    await using var client = new NetworkManager(logs, loopbackSettings, loopbackState, new ScopeManager(logs, loopbackState));
+    await client.ConnectToConnectServerAsync().WaitAsync(timeout.Token);
+    using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+    using var stream = peer.GetStream();
+
+    await stream.WriteAsync(C1(0x00, 0x01), timeout.Token);
+    var listRequest = new byte[4];
+    await stream.ReadExactlyAsync(listRequest, timeout.Token);
+    Check(listRequest.AsSpan().SequenceEqual(C1(0xF4, 0x06)), "Connect Server Hello triggers a server list request");
+
+    var expected = Convert.FromHexString(useLegacy
+        ? "C113CB467269656E6400000000012301020304"
+        : "C114CB467269656E640000000000230104030201");
+    bool sent = await client.GetCharacterService().SendChatRoomInvitationAsync("Friend", 0x0123, 0x01020304).WaitAsync(timeout.Token);
+    var receivedInvitation = new byte[expected.Length];
+    await stream.ReadExactlyAsync(receivedInvitation, timeout.Token);
+    Check(sent && receivedInvitation.AsSpan().SequenceEqual(expected),
+        $"CB chat invitation matches the {expected.Length}-byte format", Convert.ToHexString(receivedInvitation));
+}
 
 // Nothing of the above may end up as unhandled.
 var unhandled = router.GetUnhandledPacketCounts();

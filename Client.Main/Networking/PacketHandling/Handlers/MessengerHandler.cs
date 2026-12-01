@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Threading.Tasks;
 using Client.Main.Controls.UI;
 using Client.Main.Core.Client;
@@ -8,6 +9,7 @@ using Client.Main.Models;
 using Client.Main.Networking.Services;
 using Client.Main.Scenes;
 using Microsoft.Extensions.Logging;
+using MUnique.OpenMU.Network.Packets;
 using MUnique.OpenMU.Network.Packets.ServerToClient;
 
 namespace Client.Main.Networking.PacketHandling.Handlers
@@ -156,18 +158,21 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                if (packet.Length < AddLetter.Length)
+                const int legacyLength = 79;
+                bool legacy = packet.Length == legacyLength;
+                if (!legacy && packet.Length < AddLetter.Length)
                     return Task.CompletedTask;
 
-                var letter = new AddLetter(packet);
-                bool isNew = letter.State == AddLetter.LetterState.New;
+                AddLetter letter = packet;
+                var state = legacy ? (AddLetter.LetterState)packet.Span[legacyLength - 1] : letter.State;
+                bool isNew = state == AddLetter.LetterState.New;
                 var entry = new LetterEntry
                 {
                     Index = letter.LetterIndex,
                     Sender = letter.SenderName,
                     Timestamp = letter.Timestamp,
-                    Subject = letter.Subject,
-                    IsRead = letter.State == AddLetter.LetterState.Read,
+                    Subject = legacy ? packet.Span.ExtractString(46, 32, Encoding.UTF8) : letter.Subject,
+                    IsRead = state == AddLetter.LetterState.Read,
                 };
                 MuGame.ScheduleOnMainThread(() =>
                 {

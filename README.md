@@ -199,6 +199,8 @@ Edit `Client.Main/appsettings.json`:
 }
 ```
 
+For OpenMU servers using the packet format from before 0.11.0, set `"UseLegacyChatRoomInvitationFormat": true` under `MuOnlineSettings` to enable chat room invitations.
+
 ### 5️⃣ Set Up Server (Recommended: OpenMU)
 
 This client is designed to work with **[OpenMU](https://github.com/MUnique/OpenMU)**, an open-source MuOnline server implementation.

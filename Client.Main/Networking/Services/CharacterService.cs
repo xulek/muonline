@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using MUnique.OpenMU.Network;
 using Client.Main.Networking.PacketHandling;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using MUnique.OpenMU.Network.Packets.ClientToServer;
@@ -24,6 +25,7 @@ namespace Client.Main.Networking.Services
         /// Used to update the cached character list after successful deletion.
         /// </summary>
         public string LastDeletedCharacterName { get; internal set; }
+        internal bool UseLegacyChatRoomInvitationFormat { get; init; }
 
         public CharacterService(
             ConnectionManager connectionManager,
@@ -531,11 +533,24 @@ namespace Client.Main.Networking.Services
         public Task<bool> SendChatRoomInvitationAsync(string friendName, ushort roomId, uint requestId)
             => SendSimplePacketAsync($"chat room invitation ({friendName})", () =>
             {
-                var packet = new ChatRoomInvitationRequest(GetClearedPacketMemory(ChatRoomInvitationRequest.Length));
+                const int legacyLength = 19;
+                int length = UseLegacyChatRoomInvitationFormat ? legacyLength : ChatRoomInvitationRequest.Length;
+                var memory = GetClearedPacketMemory(length);
+                var packet = new ChatRoomInvitationRequest(memory);
                 packet.FriendName = FitField(friendName, 10);
-                packet.RoomId = roomId;
-                packet.RequestId = requestId;
-                return ChatRoomInvitationRequest.Length;
+
+                if (UseLegacyChatRoomInvitationFormat)
+                {
+                    BinaryPrimitives.WriteUInt16BigEndian(memory.Span[13..], roomId);
+                    BinaryPrimitives.WriteUInt32BigEndian(memory.Span[15..], requestId);
+                }
+                else
+                {
+                    packet.RoomId = roomId;
+                    packet.RequestId = requestId;
+                }
+
+                return length;
             });
 
         /// <summary>Asks when a mini game opens (0x91): 1 DS, 2 BC, 4 CC, 5 IT, 6 Doppelganger.</summary>
