@@ -5,8 +5,13 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 {
     public partial class ScopeHandler
     {
-        private static readonly ConcurrentQueue<DroppedItemWorkItem> _droppedItemQueue = new();
-        private static int _droppedItemWorkerRunning;
+        private readonly ConcurrentQueue<DroppedItemWorkItem> _droppedItemQueue = new();
+        private readonly ConcurrentDictionary<ushort, ScopeObject> _pendingDrops = new();
+        private int _droppedItemWorkerRunning;
+
+        private bool IsCurrentDrop(ushort id, ScopeObject drop) =>
+            _pendingDrops.TryGetValue(id, out var pending) && ReferenceEquals(pending, drop) &&
+            _scopeManager.GetScopeObjectByMaskedId(id)?.ObjectType == drop.ObjectType;
 
         private readonly struct DroppedItemWorkItem
         {

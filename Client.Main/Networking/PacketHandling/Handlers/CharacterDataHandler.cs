@@ -521,10 +521,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     return Task.CompletedTask;
                 }
 
-                // Apply updates
-                // Calculate new experience requirement for next level
-                // Formula: ExpForNextLevel = (newLevel + 9) * newLevel * newLevel * 10
-                ulong nextExp = (ulong)((newLevel + 9) * newLevel * newLevel * 10);
+                ulong nextExp = ExperienceTable.TotalForLevel(newLevel + 1);
                 _characterState.UpdateLevelAndExperience(newLevel, _characterState.Experience, nextExp, newPoints);
                 _characterState.UpdateMaximumHealthShield(maxHp, maxSd);
                 _characterState.UpdateMaximumManaAbility(maxMana, maxAbility);

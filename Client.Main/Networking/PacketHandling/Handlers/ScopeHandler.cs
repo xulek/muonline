@@ -2101,6 +2101,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                     _monsterNameOverrides.TryRemove(masked, out _);
 
+                    _pendingDrops.TryRemove(masked, out _);
                     _scopeManager.RemoveObjectFromScope(masked);
                     objectsToRemove.Add(masked);
                 }
@@ -2771,6 +2772,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             string soundPath,
             bool isFreshDrop = true)
         {
+            _pendingDrops[maskedId] = dropObj;
             _droppedItemQueue.Enqueue(new DroppedItemWorkItem(dropObj, maskedId, soundPath, isFreshDrop));
             TryStartDroppedItemWorker();
         }
@@ -2800,6 +2802,10 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Error processing dropped item {Id:X4}", workItem.MaskedId);
+                    }
+                    finally
+                    {
+                        _pendingDrops.TryRemove(new KeyValuePair<ushort, ScopeObject>(workItem.MaskedId, workItem.DropObject));
                     }
                 }
             }
@@ -2839,7 +2845,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                if (!TryGetActiveWalkableWorld(out var world))
+                if (!IsCurrentDrop(maskedId, dropObj) || !TryGetActiveWalkableWorld(out var world))
                 {
                     tcs.TrySetResult(false);
                     return;
@@ -2889,7 +2895,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                                 if (MuGame.Instance.ActiveScene?.World != world ||
                                     world.Status != GameControlStatus.Ready ||
                                     !ReferenceEquals(obj.World, world) ||
-                                    obj.LoadGeneration != loadGeneration)
+                                    obj.LoadGeneration != loadGeneration ||
+                                    !IsCurrentDrop(maskedId, dropObj))
                                 {
                                     obj.Recycle();
                                     publishCompletion.TrySetResult(false);
@@ -2923,6 +2930,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                             world.Status == GameControlStatus.Ready &&
                             ReferenceEquals(obj.World, world) &&
                             obj.LoadGeneration == loadGeneration &&
+                            IsCurrentDrop(maskedId, dropObj) &&
                             world.FindDroppedItemById(maskedId) == obj)
                         {
                             obj.Hidden = false;
@@ -2946,8 +2954,11 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         }
                         else
                         {
-                            world.RemoveObject(obj);
-                            obj.Recycle();
+                            if (obj.LoadGeneration == loadGeneration && ReferenceEquals(obj.World, world))
+                            {
+                                world.RemoveObject(obj);
+                                obj.Recycle();
+                            }
                             tcs.TrySetResult(false);
                         }
                     }

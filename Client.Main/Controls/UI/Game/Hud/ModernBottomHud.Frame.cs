@@ -3,6 +3,7 @@ using System;
 using Client.Main.Controllers;
 using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Ornate;
+using Client.Main.Core.Utilities;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
@@ -274,17 +275,8 @@ namespace Client.Main.Controls.UI.Game.Hud
                 UiDrawHelper.DrawHorizontalGradient(sb, sheen, Color.Transparent, Color.White * (0.35f * alpha), 8);
         }
 
-        private double ExperiencePercent()
-        {
-            if (_state.ExperienceForNextLevel == 0)
-                return 0;
-
-            ushort level = _state.Level;
-            ulong previous = level > 1 ? (ulong)((level - 1 + 9) * (level - 1) * (level - 1) * 10) : 0;
-            ulong inLevel = _state.Experience >= previous ? _state.Experience - previous : 0;
-            ulong needed = _state.ExperienceForNextLevel >= previous ? _state.ExperienceForNextLevel - previous : 1;
-            return needed > 0 ? inLevel / (double)needed * 100.0 : 0.0;
-        }
+        private double ExperiencePercent() =>
+            ExperienceTable.ProgressPercent(_state.Level, _state.Experience, _state.ExperienceForNextLevel);
 
         private void DrawExp(SpriteBatch sb, float time, float alpha)
         {

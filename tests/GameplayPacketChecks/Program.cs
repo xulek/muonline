@@ -2,6 +2,7 @@
 // through the real PacketRouter (so code/sub-code registration is covered) and the resulting client state is checked.
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
@@ -103,6 +104,42 @@ byte[] C2(byte code, byte[] body)
 var hitProbe = new HitReactionProbe();
 hitProbe.UpdateHealthFractions(0.75f, 0.50f, 10, 5);
 Check(hitProbe.ReactionCount == 0, "HP and shield updates do not duplicate monster hit reactions");
+
+// F3/05 omits the next threshold. OpenMU's curve changes above level 255.
+state.UpdateLevelAndExperience(300, 377_963_080, 0, 0);
+var levelUpdate = new byte[32];
+levelUpdate[0] = 0xC1; levelUpdate[1] = 32; levelUpdate[2] = 0xF3; levelUpdate[3] = 0x05;
+BinaryPrimitives.WriteUInt16LittleEndian(levelUpdate.AsSpan(4), 300);
+await Route(levelUpdate);
+Check(state.ExperienceForNextLevel == 387_450_000 &&
+      ExperienceTable.TotalForLevel(255) == 169_677_080 && ExperienceTable.TotalForLevel(400) == 3_822_148_080,
+      "F3/05 uses OpenMU's level curve without overflowing at level 400");
+Check(ExperienceTable.ProgressPercent(300, 382_706_540, 387_450_000) == 50.0 &&
+      ExperienceTable.ProgressPercent(300, 100, 387_450_000) == 0.0 &&
+      ExperienceTable.ProgressPercent(300, 390_000_000, 387_450_000) == 100.0,
+      "Experience display handles real progress and bounds transient values during a level update");
+
+// Do not drain the dispatcher until both scope packets arrive, to model an unfinished resource load.
+{
+    const ushort dropId = 0x1234;
+    var scopeHandler = typeof(PacketRouter).GetField("_scopeHandler", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(router)!;
+    var pending = (ConcurrentDictionary<ushort, ScopeObject>)scopeHandler.GetType()
+        .GetField("_pendingDrops", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scopeHandler)!;
+    var current = scopeHandler.GetType().GetMethod("IsCurrentDrop", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var drop = C1(0x2F, 1, 0x34, 0x12, 10, 11, 42, 0, 0, 0);
+    await router.RoutePacketAsync(new ReadOnlySequence<byte>(drop));
+    var previous = pending[dropId];
+    bool wasCurrent = (bool)current.Invoke(scopeHandler, new object[] { dropId, previous })!;
+    await router.RoutePacketAsync(new ReadOnlySequence<byte>(C2(0x21, new byte[] { 1, 0x12, 0x34 })));
+    Check(wasCurrent && !pending.ContainsKey(dropId) && !(bool)current.Invoke(scopeHandler, new object[] { dropId, previous })!,
+          "A pickup received during loading makes the unfinished ground drop stale");
+
+    await router.RoutePacketAsync(new ReadOnlySequence<byte>(drop));
+    Check(!(bool)current.Invoke(scopeHandler, new object[] { dropId, previous })! &&
+          (bool)current.Invoke(scopeHandler, new object[] { dropId, pending[dropId] })!,
+          "Reusing a removed drop ID cannot publish the previous item's resources");
+    await Route(C2(0x21, new byte[] { 1, 0x12, 0x34 }));
+}
 
 // F3/04 from OpenMU's Season 6 respawn plugins: widened resources, then the
 // original 16-bit layout with its big-endian master experience field.
