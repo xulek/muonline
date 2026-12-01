@@ -39,6 +39,7 @@ namespace Client.Main.Networking.PacketHandling
         private readonly ConnectServerHandler _connectServerHandler;
         private readonly MiscGamePacketHandler _miscGamePacketHandler;
         private readonly LegacyQuestHandler _legacyQuestHandler;
+        private readonly QuestHandler _questHandler;
         private readonly PartyHandler _partyHandler;
         private readonly ShopHandler _shopHandler;
         private readonly TradeHandler _tradeHandler;
@@ -63,6 +64,7 @@ namespace Client.Main.Networking.PacketHandling
         public TargetProtocolVersion TargetVersion { get; }
 
         public BuffManager BuffManager => _buffManager;
+        public QuestLog QuestLog => _questHandler.Quests;
 
         public void UpdateBuffs() => _buffManager.Update();
 
@@ -95,6 +97,7 @@ namespace Client.Main.Networking.PacketHandling
             _connectServerHandler = new ConnectServerHandler(loggerFactory, networkManager);
             _miscGamePacketHandler = new MiscGamePacketHandler(loggerFactory, networkManager, characterService, characterState, scopeManager, targetVersion);
             _legacyQuestHandler = new LegacyQuestHandler(loggerFactory, characterState, characterService);
+            _questHandler = new QuestHandler(loggerFactory, characterService);
             _partyHandler = new PartyHandler(loggerFactory, partyManager, characterService, scopeManager, characterState);
             _shopHandler = new ShopHandler(loggerFactory, characterState, networkManager, targetVersion);
             _tradeHandler = new TradeHandler(loggerFactory, characterState, networkManager, targetVersion);
@@ -167,6 +170,7 @@ namespace Client.Main.Networking.PacketHandling
                 _characterState?.ResetAfterDisconnect();
                 _networkManager?.GetGuildManager()?.Reset();
                 _networkManager?.GetFriendManager()?.Reset();
+                MuGame.ScheduleOnMainThread(QuestLog.Reset);
             }
 
             return Task.CompletedTask;
@@ -270,6 +274,7 @@ namespace Client.Main.Networking.PacketHandling
                 _chatMessageHandler,
                 _miscGamePacketHandler,
                 _legacyQuestHandler,
+                _questHandler,
                 _partyHandler,
                 _shopHandler,
                 _tradeHandler,

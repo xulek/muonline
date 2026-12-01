@@ -12,6 +12,7 @@ using Client.Main.Objects;
 using Client.Main.Objects.Effects;
 using Client.Main.Objects.Effects.Skills;
 using Client.Main.Core.Utilities;
+using Client.Main.Core.Client;
 using Client.Main.Networking.PacketHandling.Handlers; // For CharacterClassNumber
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -66,6 +67,7 @@ namespace Client.Main.Scenes
         internal GuildInfoWindow GuildInfo { get; private set; }
         internal GuildCreateWindow GuildCreate { get; private set; }
         internal FriendListWindow FriendList { get; private set; }
+        internal QuestJournalWindow QuestJournal { get; private set; }
         internal LetterReadWindow LetterRead { get; private set; }
         internal LetterComposeWindow LetterCompose { get; private set; }
         internal MiniGameScoreWindow MiniGameScore { get; private set; }
@@ -337,6 +339,11 @@ namespace Client.Main.Scenes
             var friendManager = MuGame.Network.GetFriendManager();
             FriendList = new FriendListWindow(friendManager);
             Controls.Add(FriendList);
+            if (MuGame.Network.TargetVersion == TargetProtocolVersion.Season6)
+            {
+                QuestJournal = new QuestJournalWindow(MuGame.Network.GetQuestLog());
+                Controls.Add(QuestJournal);
+            }
             LetterRead = new LetterReadWindow(friendManager);
             Controls.Add(LetterRead);
             LetterCompose = new LetterComposeWindow(friendManager);

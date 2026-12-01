@@ -73,6 +73,7 @@ namespace Client.Main.Networking
         public ClientConnectionState CurrentState => _currentState;
         public bool IsConnected => _connectionManager.IsConnected;
         public CharacterState GetCharacterState() => _characterState;
+        public QuestLog GetQuestLog() => _packetRouter.QuestLog;
         public void UpdateBuffs() => _packetRouter.UpdateBuffs();
         public BuffManager GetBuffManager() => _packetRouter.BuffManager;
         public Task SendClientReadyAfterMapChangeAsync()
@@ -683,6 +684,7 @@ namespace Client.Main.Networking
             _characterState.IsInGame = false;
             _guildManager.Reset();
             _friendManager.Reset();
+            MuGame.ScheduleOnMainThread(_packetRouter.QuestLog.Reset);
 
             switch (type)
             {

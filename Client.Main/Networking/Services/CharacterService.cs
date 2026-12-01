@@ -1423,6 +1423,77 @@ namespace Client.Main.Networking.Services
             }
         }
 
+        // ───────────────────── Season 6 quest system (C1 F6) ─────────────────────
+
+        /// <summary>AvailableQuestsRequest (F6 30): asks the opened quest NPC for its quests, answered by AvailableQuests (F6 0A).</summary>
+        public Task<bool> SendAvailableQuestsRequestAsync()
+            => SendSimplePacketAsync("AvailableQuestsRequest (F6 30)", () =>
+            {
+                _ = new AvailableQuestsRequest(GetClearedPacketMemory(AvailableQuestsRequest.Length));
+                return AvailableQuestsRequest.Length;
+            });
+
+        /// <summary>QuestSelectRequest (F6 0A): the player picked a quest (its starting number) from the NPC quest list.</summary>
+        public Task<bool> SendQuestSelectRequestAsync(ushort questNumber, ushort questGroup)
+            => SendSimplePacketAsync($"QuestSelectRequest (F6 0A) {questGroup}/{questNumber}", () =>
+            {
+                var packet = new QuestSelectRequest(GetClearedPacketMemory(QuestSelectRequest.Length));
+                packet.QuestNumber = questNumber;
+                packet.QuestGroup = questGroup;
+                return QuestSelectRequest.Length;
+            });
+
+        /// <summary>QuestProceedRequest (F6 0B): accepts or refuses the quest whose starting step is shown.</summary>
+        public Task<bool> SendQuestProceedRequestAsync(ushort questNumber, ushort questGroup, bool accept)
+            => SendSimplePacketAsync($"QuestProceedRequest (F6 0B) {questGroup}/{questNumber} accept={accept}", () =>
+            {
+                var packet = new QuestProceedRequest(GetClearedPacketMemory(QuestProceedRequest.Length));
+                packet.QuestNumber = questNumber;
+                packet.QuestGroup = questGroup;
+                packet.ProceedAction = accept
+                    ? QuestProceedRequest.QuestProceedAction.AcceptQuest
+                    : QuestProceedRequest.QuestProceedAction.RefuseQuest;
+                return QuestProceedRequest.Length;
+            });
+
+        /// <summary>QuestCompletionRequest (F6 0D): hands in the active quest of the group.</summary>
+        public Task<bool> SendQuestCompletionRequestAsync(ushort questNumber, ushort questGroup)
+            => SendSimplePacketAsync($"QuestCompletionRequest (F6 0D) {questGroup}/{questNumber}", () =>
+            {
+                var packet = new QuestCompletionRequest(GetClearedPacketMemory(QuestCompletionRequest.Length));
+                packet.QuestNumber = questNumber;
+                packet.QuestGroup = questGroup;
+                return QuestCompletionRequest.Length;
+            });
+
+        /// <summary>ActiveQuestListRequest (F6 1A): OpenMU answers with QuestStateList (F6 1A).</summary>
+        public Task<bool> SendActiveQuestListRequestAsync()
+            => SendSimplePacketAsync("ActiveQuestListRequest (F6 1A)", () =>
+            {
+                _ = new ActiveQuestListRequest(GetClearedPacketMemory(ActiveQuestListRequest.Length));
+                return ActiveQuestListRequest.Length;
+            });
+
+        /// <summary>QuestStateRequest (F6 1B): OpenMU answers with QuestState (F6 1B) if the quest is in progress.</summary>
+        public Task<bool> SendQuestStateRequestAsync(ushort questNumber, ushort questGroup)
+            => SendSimplePacketAsync($"QuestStateRequest (F6 1B) {questGroup}/{questNumber}", () =>
+            {
+                var packet = new QuestStateRequest(GetClearedPacketMemory(QuestStateRequest.Length));
+                packet.QuestNumber = questNumber;
+                packet.QuestGroup = questGroup;
+                return QuestStateRequest.Length;
+            });
+
+        /// <summary>QuestCancelRequest (F6 0F): OpenMU resets the active quest and answers with QuestCancelled (F6 0F).</summary>
+        public Task<bool> SendQuestCancelRequestAsync(ushort questNumber, ushort questGroup)
+            => SendSimplePacketAsync($"QuestCancelRequest (F6 0F) {questGroup}/{questNumber}", () =>
+            {
+                var packet = new QuestCancelRequest(GetClearedPacketMemory(QuestCancelRequest.Length));
+                packet.QuestNumber = questNumber;
+                packet.QuestGroup = questGroup;
+                return QuestCancelRequest.Length;
+            });
+
         /// <summary>
         /// Requests the legacy quest state list (C1 A0). In the original client this is sent after entering the game world.
         /// </summary>
