@@ -927,6 +927,17 @@ namespace Client.Main.Controls.UI.Game
         private void UpdateRecipeInfo()
         {
             _evaluation = MixRecipeDatabase.EvaluateChaosMachine(_items);
+            if (_characterState?.CraftingPreview is { } preview && _evaluation?.CurrentRecipe?.MixId == preview.MixType)
+            {
+                _evaluation = new ChaosMixEvaluation
+                {
+                    CurrentRecipe = _evaluation.CurrentRecipe,
+                    MostSimilarRecipe = _evaluation.MostSimilarRecipe,
+                    SuccessRate = preview.SuccessRate,
+                    RequiredZen = preview.Price
+                };
+            }
+
             _infoLines.Clear();
 
             var recipe = _evaluation?.CurrentRecipe;

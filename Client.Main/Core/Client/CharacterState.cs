@@ -208,6 +208,10 @@ namespace Client.Main.Core.Client
         public ushort LastNpcTypeNumber { get; set; } = 0;
         public event Action VaultItemsChanged;
         public event Action ChaosMachineItemsChanged;
+        public sealed record ChaosCraftingPreview(byte MixType, byte SuccessRate, uint Price);
+
+        private volatile ChaosCraftingPreview _craftingPreview;
+        public ChaosCraftingPreview CraftingPreview => _craftingPreview;
 
         // Legacy quest state (A0/A1/A2/A3/A4) - used for class change quests (Sebina/Marlon/Devin)
         private readonly object _legacyQuestStateLock = new();
@@ -635,6 +639,7 @@ namespace Client.Main.Core.Client
             _petInfoRequests.Clear();
             SummonHealthPercent = null;
             ServerKeyConfiguration = null;
+            _craftingPreview = null;
             _logger.LogDebug("Transient session state reset after disconnect.");
         }
 
@@ -865,6 +870,7 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void ClearChaosMachineItems()
         {
+            _craftingPreview = null;
             _chaosMachineItems.Clear();
             ChaosMachineItemsChanged?.Invoke();
             _logger.LogTrace("ChaosMachineItemsChanged raised after ClearChaosMachineItems.");
@@ -872,12 +878,20 @@ namespace Client.Main.Core.Client
 
         public void AddOrUpdateChaosMachineItem(byte slot, byte[] itemData)
         {
+            _craftingPreview = null;
             _chaosMachineItems[slot] = itemData;
         }
 
         public void RemoveChaosMachineItem(byte slot)
         {
+            _craftingPreview = null;
             _chaosMachineItems.TryRemove(slot, out _);
+        }
+
+        public void UpdateCraftingPreview(byte mixType, byte successRate, uint price)
+        {
+            _craftingPreview = mixType == 0 ? null : new ChaosCraftingPreview(mixType, successRate, price);
+            RaiseChaosMachineItemsChanged();
         }
 
         public void RaiseChaosMachineItemsChanged()

@@ -147,6 +147,18 @@ var chaosItems = (List<InventoryItem>)typeof(ChaosMixControl)
     .GetField("_items", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(chaosMix)!;
 Check(chaosItems.Count == 1 && chaosItems[0].Durability == 10 && chaosItems[0].Details.Level == 0,
       "Chaos mix refresh uses the extended durability byte for the stack size");
+int previewChanges = 0;
+state.ChaosMachineItemsChanged += () => previewChanges++;
+await Route(C1(0x88, 3, 73, 0, 0, 0, 0x80, 0x96, 0x98, 0));
+Check(state.CraftingPreview is { MixType: 3, SuccessRate: 73, Price: 10_000_000 } && previewChanges == 1,
+      "88 crafting preview reads the server's rate and 32-bit Zen price");
+await Route(C1(0x88, 3, 99));
+Check(state.CraftingPreview?.SuccessRate == 73 && previewChanges == 1,
+      "88 truncated crafting preview keeps the last valid preview");
+state.RemoveChaosMachineItem(0);
+Check(state.CraftingPreview == null, "Changing the mix box invalidates the previous crafting preview");
+await Route(C1(0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+Check(state.CraftingPreview == null, "88 zero mix type is the server's no-match marker");
 state.ClearChaosMachineItems();
 dispatcher.ProcessPending();
 

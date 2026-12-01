@@ -459,6 +459,18 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             return Task.CompletedTask;
         }
 
+        [PacketHandler(0x88, PacketRouter.NoSubCode)]
+        public Task HandleCraftingPreviewAsync(Memory<byte> packet)
+        {
+            if (_targetVersion == TargetProtocolVersion.Season6 && packet.Length == ItemCraftingPreviewExtended.Length)
+            {
+                ItemCraftingPreviewExtended preview = packet;
+                _characterState.UpdateCraftingPreview(preview.MixType, preview.SuccessRate, preview.Price);
+            }
+
+            return Task.CompletedTask;
+        }
+
         /// <summary>
         /// Handle 0x32 (Buy) results. For this family, some packets have no subcode (ItemBought),
         /// and failure (NpcItemBuyFailed) is a short 4-byte packet which some servers send with subcode.
