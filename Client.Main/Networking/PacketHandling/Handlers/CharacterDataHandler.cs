@@ -5,6 +5,7 @@ using System;
 using System.Buffers.Binary;
 using System.Threading.Tasks;
 using Client.Main.Core.Utilities;
+using Client.Main.Core.Utilities.ItemTooltip;
 using Client.Main.Core.Client;
 using Client.Main.Controllers;
 using Client.Main.Controls;
@@ -331,45 +332,45 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                // Defaults
-                byte x = 0, y = 0, mapNumber = 0, direction = 0;
-                ushort currentHp = 0, currentMana = 0, currentAbility = 0;
-                uint experience = 0, money = 0;
-                ushort mapId = 0;
+                byte x, y, mapId, direction;
+                uint currentHp, currentMana, currentAbility = 0, money;
+                uint currentShield = _characterState.MaximumShield;
+                ulong experience;
+                bool reportsClassExperience = false;
 
-                // Parse based on version
-                if ((_targetVersion == TargetProtocolVersion.Season6 || _targetVersion == TargetProtocolVersion.Version097)
-                    && packet.Length >= RespawnAfterDeath095.Length)
+                if (_targetVersion == TargetProtocolVersion.Season6 && packet.Length == RespawnAfterDeathExtended.Length)
+                {
+                    var respawn = new RespawnAfterDeathExtended(packet);
+                    (x, y, mapId, direction) = (respawn.PositionX, respawn.PositionY, respawn.MapNumber, respawn.Direction);
+                    (currentHp, currentMana, currentShield, currentAbility) =
+                        (respawn.CurrentHealth, respawn.CurrentMana, respawn.CurrentShield, respawn.CurrentAbility);
+                    (experience, money) = (respawn.Experience, respawn.Money);
+                    reportsClassExperience = true;
+                }
+                else if (_targetVersion == TargetProtocolVersion.Season6 && packet.Length == RespawnAfterDeath.Length)
+                {
+                    var respawn = new RespawnAfterDeath(packet);
+                    (x, y, mapId, direction) = (respawn.PositionX, respawn.PositionY, respawn.MapNumber, respawn.Direction);
+                    (currentHp, currentMana, currentShield, currentAbility) =
+                        (respawn.CurrentHealth, respawn.CurrentMana, respawn.CurrentShield, respawn.CurrentAbility);
+                    (experience, money) = (respawn.Experience, respawn.Money);
+                    reportsClassExperience = true;
+                }
+                else if ((_targetVersion == TargetProtocolVersion.Season6 || _targetVersion == TargetProtocolVersion.Version097)
+                         && packet.Length == RespawnAfterDeath095.Length)
                 {
                     var respawn = new RespawnAfterDeath095(packet);
-                    x = respawn.PositionX;
-                    y = respawn.PositionY;
-                    mapNumber = respawn.MapNumber;
-                    direction = respawn.Direction;
-                    currentHp = respawn.CurrentHealth;
-                    currentMana = respawn.CurrentMana;
-                    currentAbility = respawn.CurrentAbility;
-                    experience = respawn.Experience;
-                    money = respawn.Money;
-                    _logger.LogInformation(
-                        "🔄 Respawn (0.95+): Pos=({X},{Y}), Map={Map}, HP={HP}, MP={MP}, AG={AG}",
-                        x, y, mapNumber, currentHp, currentMana, currentAbility);
+                    (x, y, mapId, direction) = (respawn.PositionX, respawn.PositionY, respawn.MapNumber, respawn.Direction);
+                    (currentHp, currentMana, currentAbility) = (respawn.CurrentHealth, respawn.CurrentMana, respawn.CurrentAbility);
+                    (experience, money) = (respawn.Experience, respawn.Money);
                 }
                 else if (_targetVersion == TargetProtocolVersion.Version075
-                         && packet.Length >= RespawnAfterDeath075.Length)
+                         && packet.Length == RespawnAfterDeath075.Length)
                 {
                     var respawn = new RespawnAfterDeath075(packet);
-                    x = respawn.PositionX;
-                    y = respawn.PositionY;
-                    mapNumber = respawn.MapNumber;
-                    direction = respawn.Direction;
-                    currentHp = respawn.CurrentHealth;
-                    currentMana = respawn.CurrentMana;
-                    experience = respawn.Experience;
-                    money = respawn.Money;
-                    _logger.LogInformation(
-                        "🔄 Respawn (0.75): Pos=({X},{Y}), Map={Map}, HP={HP}, MP={MP}",
-                        x, y, mapNumber, currentHp, currentMana);
+                    (x, y, mapId, direction) = (respawn.PositionX, respawn.PositionY, respawn.MapNumber, respawn.Direction);
+                    (currentHp, currentMana) = (respawn.CurrentHealth, respawn.CurrentMana);
+                    (experience, money) = (respawn.Experience, respawn.Money);
                 }
                 else
                 {
@@ -379,23 +380,27 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     return Task.CompletedTask;
                 }
 
-                mapId = mapNumber;
-
-                // Update state
+                _logger.LogInformation(
+                    "🔄 Respawn: Pos=({X},{Y}), Map={Map}, HP={HP}, MP={MP}, SD={SD}, AG={AG}",
+                    x, y, mapId, currentHp, currentMana, currentShield, currentAbility);
                 _characterState.UpdatePosition(x, y);
                 _characterState.UpdateMap(mapId);
                 _characterState.UpdateDirection(direction);
-                _characterState.UpdateCurrentHealthShield(currentHp, _characterState.MaximumShield);
+                _characterState.UpdateCurrentHealthShield(currentHp, currentShield);
                 _characterState.UpdateCurrentManaAbility(currentMana, currentAbility);
-                _characterState.Experience = experience;
+                // OpenMU puts master experience in the Season 6 field for evolved classes.
+                if (reportsClassExperience && ItemTooltipHero.IsThirdClass((int)_characterState.Class))
+                    _characterState.MasterExperience = experience;
+                else
+                    _characterState.Experience = experience;
                 _characterState.UpdateInventoryZen(money);
 
                 // Trigger UI update
                 _networkManager.ProcessCharacterRespawn(mapId, x, y, direction);
 
-            // As InitGame() in the original WSclient.cpp: entering a map ends any NPC conversation.
-            // OpenMU keeps the NPC dialog state across warps, which would block talking to the next NPC.
-            _ = _networkManager.GetCharacterService()?.SendCloseNpcRequestAsync();
+                // As InitGame() in the original WSclient.cpp: entering a map ends any NPC conversation.
+                // OpenMU keeps the NPC dialog state across warps, which would block talking to the next NPC.
+                _ = _networkManager.GetCharacterService()?.SendCloseNpcRequestAsync();
 
                 // Heuristic: Some servers don't send CharacterInformation after selection
                 if (_networkManager.CurrentState == ClientConnectionState.SelectingCharacter)

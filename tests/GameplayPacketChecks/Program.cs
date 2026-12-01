@@ -11,10 +11,13 @@ using Client.Main.Configuration;
 using Client.Main.Controllers;
 using Client.Main.Core.Client;
 using Client.Main.Core.Models;
+using Client.Main.Core.Utilities;
 using Client.Main.Networking;
 using Client.Main.Networking.PacketHandling;
 using Client.Main.Objects;
+using Client.Main.Objects.Monsters;
 using Microsoft.Extensions.Logging.Abstractions;
+using CharacterClassNumber = MUnique.OpenMU.Network.Packets.CharacterClassNumber;
 
 var logs = NullLoggerFactory.Instance;
 var settings = new MuOnlineSettings { ProtocolVersion = "Season6" };
@@ -61,6 +64,76 @@ byte[] C2(byte code, byte[] body)
 var hitProbe = new HitReactionProbe();
 hitProbe.UpdateHealthFractions(0.75f, 0.50f, 10, 5);
 Check(hitProbe.ReactionCount == 0, "HP and shield updates do not duplicate monster hit reactions");
+
+// F3/04 from OpenMU's Season 6 respawn plugins: widened resources, then the
+// original 16-bit layout with its big-endian master experience field.
+state.Class = CharacterClassNumber.DarkKnight;
+state.MasterExperience = 123;
+var respawn = new byte[36];
+respawn[0] = 0xC3; respawn[1] = 36; respawn[2] = 0xF3; respawn[3] = 0x04;
+respawn[4] = 125; respawn[5] = 96; respawn[7] = 3;
+BinaryPrimitives.WriteUInt32LittleEndian(respawn.AsSpan(8), 70_001);
+BinaryPrimitives.WriteUInt32LittleEndian(respawn.AsSpan(12), 80_002);
+BinaryPrimitives.WriteUInt32LittleEndian(respawn.AsSpan(16), 90_003);
+BinaryPrimitives.WriteUInt32LittleEndian(respawn.AsSpan(20), 100_004);
+BinaryPrimitives.WriteUInt64LittleEndian(respawn.AsSpan(24), 5_000_000_001);
+BinaryPrimitives.WriteUInt32LittleEndian(respawn.AsSpan(32), 3_000_007);
+await Route(respawn);
+Check(state.CurrentHealth == 70_001 && state.CurrentMana == 80_002 &&
+      state.CurrentShield == 90_003 && state.CurrentAbility == 100_004 &&
+      state.InventoryZen == 3_000_007 && state.PositionX == 125 && state.PositionY == 96 && state.Direction == 3,
+      "F3/04 extended respawn reads 32-bit resources and restores position");
+Check(state.Experience == 5_000_000_001 && state.MasterExperience == 123,
+      "F3/04 extended respawn updates regular experience for a base class");
+
+state.Class = CharacterClassNumber.BladeMaster;
+var standardRespawn = C1(0xF3, 0x04, 125, 96, 0, 3, 0xD2, 0x04, 0x2C, 0x01, 100, 0, 50, 0,
+    0, 0, 0, 1, 0x2A, 0x05, 0xF2, 0x02, 0xC0, 0xC6, 0x2D, 0);
+await Route(standardRespawn);
+Check(state.MasterExperience == 5_000_000_002 && state.Experience == 5_000_000_001 &&
+      state.CurrentHealth == 1234 && state.CurrentMana == 300 && state.CurrentShield == 100 &&
+      state.CurrentAbility == 50 && state.InventoryZen == 3_000_000,
+      "F3/04 standard Season 6 respawn updates master experience separately");
+var legacyRespawn = C1(0xF3, 0x04, 125, 96, 0, 3, 0xD2, 0x04, 0x2C, 0x01, 50, 0,
+    0x15, 0xCD, 0x5B, 0x07, 0x40, 0x42, 0x0F, 0);
+state.Class = CharacterClassNumber.DarkKnight;
+await Route(legacyRespawn);
+Check(state.Experience == 123_456_789 && state.InventoryZen == 1_000_000 && state.CurrentAbility == 50,
+      "F3/04 legacy layout retains its original experience and Zen fields");
+await Route(new byte[] { 0xC3, 35, 0xF3, 0x04 }.Concat(respawn[4..35]).ToArray());
+Check(state.Experience == 123_456_789 && state.InventoryZen == 1_000_000,
+      "F3/04 truncated extended respawn leaves character state intact");
+
+// A3 carries the authoritative class, left shifted by three by the server.
+await Route(C1(0xA3, 0x80, 0x42, 201, 6 << 3));
+Check(state.Class == CharacterClassNumber.BladeKnight, "A3 class-change reward takes effect immediately");
+await Route(C1(0xA3, 0, 0x43, 204, 7 << 3));
+await Route(C1(0xA3, 0, 0x42, 204, 6 << 3));
+Check(state.Class == CharacterClassNumber.BladeKnight, "A3 ignores another player and rejects an invalid evolution stage");
+await Route(C1(0xA3, 0, 0x42, 204, 7 << 3));
+Check(state.Class == CharacterClassNumber.BladeMaster, "A3 master-class reward takes effect immediately");
+state.Class = CharacterClassNumber.MagicGladiator;
+await Route(C1(0xA3, 0, 0x42, 204, 13 << 3));
+Check(state.Class == CharacterClassNumber.DuelMaster, "A3 master-class reward supports classes without a second job");
+state.Class = CharacterClassNumber.DarkWizard;
+
+// OpenMU's Kalima1-7 spawn tables reuse the same six monster families.
+(Type Family, ushort[] Ids)[] kalimaFamilies =
+[
+    (typeof(DeathAngel), [174, 182, 190, 260, 268, 334]),
+    (typeof(BloodSoldier), [176, 184, 192, 262, 270, 333]),
+    (typeof(Aegis), [177, 185, 193, 263, 271, 331]),
+    (typeof(LordCenturion), [148, 178, 186, 194, 264, 272, 332]),
+    (typeof(Necron), [179, 187, 195, 265, 273, 335]),
+    (typeof(Schriker), [180, 188, 196, 266, 274, 337]),
+];
+foreach (var (family, ids) in kalimaFamilies)
+{
+    var unresolved = ids.Where(id => !NpcDatabase.TryGetNpcType(id, out var type) ||
+        !family.IsAssignableFrom(type) || Activator.CreateInstance(type) is not MonsterObject monster ||
+        (family == typeof(LordCenturion) && monster.Scale != 1f)).ToArray();
+    Check(unresolved.Length == 0, $"Kalima variants resolve to {family.Name}", string.Join(", ", unresolved));
+}
 
 // F3/51 MasterCharacterLevelUpdate (normal, 20 bytes): level 7, +1 point, 5 points, max HP 1234.
 var master = C1(0xF3, 0x51, 7, 0, 1, 0, 5, 0, 200, 0, 0xD2, 0x04, 0x2C, 0x01, 0x64, 0, 0x32, 0);

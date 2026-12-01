@@ -9,6 +9,7 @@ using Client.Main.Controls.UI.Game.Quest;
 using Client.Main.Controllers;
 using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
+using Client.Main.Core.Utilities.ItemTooltip;
 using Client.Main.Models;
 using Client.Main.Networking.Services;
 using Client.Main.Scenes;
@@ -181,6 +182,9 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0xA3, PacketRouter.NoSubCode)] // LegacyQuestReward
         public Task HandleLegacyQuestRewardAsync(Memory<byte> packet)
         {
+            if (packet.Length < LegacyQuestReward.Length)
+                return Task.CompletedTask;
+
             try
             {
                 var reward = new LegacyQuestReward(packet);
@@ -207,8 +211,24 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     LegacyQuestReward.QuestRewardType.ComboSkill or
                     LegacyQuestReward.QuestRewardType.CharacterEvolutionSecondToThird;
 
+                int expectedClassStep = reward.Reward switch
+                {
+                    LegacyQuestReward.QuestRewardType.CharacterEvolutionFirstToSecond => 2,
+                    LegacyQuestReward.QuestRewardType.CharacterEvolutionSecondToThird => 3,
+                    _ => 0
+                };
+                // OpenMU and WSclient.cpp encode the new server class in the upper five bits.
+                var newClass = (CharacterClassNumber)(reward.Count >> 3);
+
                 MuGame.ScheduleOnMainThread(() =>
                 {
+                    if (expectedClassStep != 0 && newClass != _characterState.Class &&
+                        System.Enum.IsDefined(newClass) && ItemTooltipHero.GetStepClass((int)newClass) == expectedClassStep)
+                    {
+                        _characterState.Class = newClass;
+                        _characterState.RaiseEquipmentChanged();
+                    }
+
                     var scene = MuGame.Instance?.ActiveScene as GameScene;
                     scene?.ChatLog?.AddMessage("System", msg, MessageType.System);
                     if (scene?.Hero != null && playRewardSound)
