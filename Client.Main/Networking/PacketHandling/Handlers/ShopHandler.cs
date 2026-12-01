@@ -267,6 +267,14 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 {
                     MuGame.ScheduleOnMainThread(() => DelgadoLuckyCoinWindow.Instance.Open());
                 }
+                else if (resp.Window == NpcWindowResponse.NpcWindow.CastleSeniorNPC)
+                {
+                    MuGame.ScheduleOnMainThread(() => Controls.UI.Game.CastleSiege.CastleSiegeSeniorWindow.Instance.Show());
+                }
+                else if (resp.Window == NpcWindowResponse.NpcWindow.CastleSiegeGuardsman)
+                {
+                    MuGame.ScheduleOnMainThread(() => Controls.UI.Game.CastleSiege.CastleSiegeWindow.Instance.Show());
+                }
                 else
                 {
                     _logger.LogInformation("NPC window {Window} ({Id}) has no client UI yet; closing the NPC dialog.", resp.Window, (byte)resp.Window);

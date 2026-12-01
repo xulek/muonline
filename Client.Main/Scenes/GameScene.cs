@@ -19,6 +19,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Controls.UI.Game.Guild;
 using Client.Main.Controls.UI.Game.Gens;
+using Client.Main.Controls.UI.Game.CastleSiege;
 using Client.Main.Controls.UI.Game.Friends;
 using Client.Main.Controls.UI.Game.Map;
 using Client.Main.Controls.UI.Game.Party;
@@ -286,6 +287,10 @@ namespace Client.Main.Scenes
             Controls.Add(GoldenArcherWindow.Instance);
             Controls.Add(InstancedEventHud.Instance);
             Controls.Add(InstancedEventResultWindow.Instance);
+            Controls.Add(CastleSiegeHud.Instance);
+            Controls.Add(CastleSiegeWindow.Instance);
+            Controls.Add(CastleSiegeSeniorWindow.Instance);
+            Controls.Add(CastleSiegeMachineWindow.Instance);
             Controls.Add(BloodCastleResultControl.Instance);
             PlayerShop = new PlayerShopControl();
             PlayerShop.ShopClosed += (ownerId, ownerName) =>

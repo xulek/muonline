@@ -6,6 +6,7 @@ using Client.Main.Core.Models;
 using Client.Main.Networking.PacketHandling;
 using Client.Main.Networking.Services;
 using Client.Main.Scenes;
+using Client.Main.Worlds;
 using Microsoft.Extensions.Logging;
 using Microsoft.Xna.Framework;
 using MUnique.OpenMU.Network;
@@ -46,6 +47,8 @@ namespace Client.Main.Networking
         private readonly PartyManager _partyManager;
         private readonly GuildManager _guildManager;
         private readonly GensManager _gensManager = new();
+        private readonly CastleSiegeManager _castleSiegeManager = new();
+        private readonly CastleSiegeService _castleSiegeService;
         private readonly FriendManager _friendManager;
         private readonly ScopeManager _scopeManager;
         private readonly Dictionary<byte, byte> _serverDirectionMap;
@@ -87,6 +90,8 @@ namespace Client.Main.Networking
         public PartyManager GetPartyManager() => _partyManager;
         public GuildManager GetGuildManager() => _guildManager;
         public GensManager GetGensManager() => _gensManager;
+        public CastleSiegeManager GetCastleSiegeManager() => _castleSiegeManager;
+        public CastleSiegeService GetCastleSiegeService() => _castleSiegeService;
 
         /// <summary>Diagnostics only (offline stress scenes): routes a server packet as if it was received.</summary>
         internal Task InjectPacketForDiagnosticsAsync(byte[] packet)
@@ -119,6 +124,7 @@ namespace Client.Main.Networking
             var targetVersion = System.Enum.Parse<TargetProtocolVersion>(settings.ProtocolVersion, ignoreCase: true);
 
             _connectionManager = new ConnectionManager(loggerFactory, EncryptKeys, DecryptKeys);
+            _castleSiegeService = new CastleSiegeService(_connectionManager, loggerFactory.CreateLogger<CastleSiegeService>());
 
             _loginService = new LoginService(_connectionManager, _loggerFactory.CreateLogger<LoginService>(), clientVersionBytes, clientSerialBytes, Xor3Keys);
             _characterService = new CharacterService(_connectionManager, _loggerFactory.CreateLogger<CharacterService>())
@@ -782,6 +788,9 @@ namespace Client.Main.Networking
             {
                 _packetRouter.QuestLog.Reset();
                 _gensManager.Reset();
+                _castleSiegeManager.Reset();
+                if (ValleyOfLorenWorld.CastleSiegeBattleActive)
+                    ValleyOfLorenWorld.SetCastleSiegeBattleActive(false);
                 KanturuEventState.Reset();
                 CrywolfEventState.SetState(0, 0);
                 RaklionEventState.SetState(0, 0);

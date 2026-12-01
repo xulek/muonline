@@ -46,6 +46,7 @@ namespace Client.Main.Networking.PacketHandling
         private readonly BloodCastleHandler _bloodCastleHandler;
         private readonly MiniGameHandler _miniGameHandler;
         private readonly EventZoneHandler _eventZoneHandler = new();
+        private readonly CastleSiegeHandler _castleSiegeHandler;
         private readonly InstancedEventHandler _instancedEventHandler;
         private readonly GuildHandler _guildHandler;
         private readonly GensHandler _gensHandler;
@@ -107,6 +108,7 @@ namespace Client.Main.Networking.PacketHandling
             _bloodCastleHandler = new BloodCastleHandler(loggerFactory, characterState, networkManager);
             _miniGameHandler = new MiniGameHandler(loggerFactory, characterState, characterService);
             _instancedEventHandler = new InstancedEventHandler(characterState);
+            _castleSiegeHandler = new CastleSiegeHandler(loggerFactory, networkManager.GetCastleSiegeManager());
             _guildHandler = new GuildHandler(loggerFactory, characterState, characterService, networkManager);
             _gensHandler = new GensHandler(loggerFactory, networkManager);
             _messengerHandler = new MessengerHandler(loggerFactory, characterService, networkManager);
@@ -286,6 +288,7 @@ namespace Client.Main.Networking.PacketHandling
                 _bloodCastleHandler,
                 _miniGameHandler,
                 _eventZoneHandler,
+                _castleSiegeHandler,
                 _instancedEventHandler,
                 _guildHandler,
                 _gensHandler,

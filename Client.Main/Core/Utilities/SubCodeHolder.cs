@@ -50,6 +50,9 @@ namespace Client.Main.Core.Utilities
             0xF7, // Empire Guardian Enter Response - Empire Guardian event enter response
             0xF8, // Gens Join/Leave/Reward/Ranking Response - Gens system related responses
             0xBD, // Crywolf Info/Contract/Benefit - Crywolf Fortress event information and status packets
+            0xB2, // Castle Siege status, registration, defenses, gates, and taxes
+            0xB7, // Castle Siege machine interface and attack
+            0xB9, // Castle Siege owner logo and Land of Trials
         };
 
         /// <summary>
