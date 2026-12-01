@@ -96,11 +96,9 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     }
                 }
 
-                // Queue for UI-thread processing in GameScene
-                if (serverMsg.Type != ServerMessage.MessageType.BlueNormal)
-                {
-                    scene.ShowNotificationMessage(serverMsg.Type, cleaned);
-                }
+                // Queue for UI-thread processing in GameScene: blue messages go to the chat log
+                // (e.g. the answers of chat commands like /help), the others are notifications.
+                scene.ShowNotificationMessage(serverMsg.Type, cleaned);
 
                 // Also print to console with prefix based on message type
                 string prefix = serverMsg.Type switch
