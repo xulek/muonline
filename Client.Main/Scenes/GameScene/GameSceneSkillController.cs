@@ -787,6 +787,9 @@ namespace Client.Main.Scenes
             return true;
         }
 
+        internal bool CastSkillOnPlayer(Core.Client.SkillEntryState skill, PlayerObject target) =>
+            UseSkillOnPlayerTarget(skill, target);
+
         private bool UseSkillOnPlayerTarget(Core.Client.SkillEntryState skill, PlayerObject target)
         {
             var hero = _scene.Hero;

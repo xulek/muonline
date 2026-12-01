@@ -20,6 +20,7 @@ using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Controls.UI.Game.Guild;
 using Client.Main.Controls.UI.Game.Gens;
 using Client.Main.Controls.UI.Game.CastleSiege;
+using Client.Main.Controls.UI.Game.CashShop;
 using Client.Main.Controls.UI.Game.Friends;
 using Client.Main.Controls.UI.Game.Map;
 using Client.Main.Controls.UI.Game.Party;
@@ -71,6 +72,8 @@ namespace Client.Main.Scenes
         internal FriendListWindow FriendList { get; private set; }
         internal QuestJournalWindow QuestJournal { get; private set; }
         internal GensWindow GensInfo { get; private set; }
+        internal CashShopWindow CashShopWindow { get; private set; }
+        internal GameSceneMuHelperController MuHelper { get; private set; }
         internal LetterReadWindow LetterRead { get; private set; }
         internal LetterComposeWindow LetterCompose { get; private set; }
         internal MiniGameScoreWindow MiniGameScore { get; private set; }
@@ -360,6 +363,9 @@ namespace Client.Main.Scenes
                 Controls.Add(QuestJournal);
                 GensInfo = new GensWindow(MuGame.Network.GetGensManager());
                 Controls.Add(GensInfo);
+                CashShopWindow = new CashShopWindow(MuGame.Network.GetCashShopManager());
+                Controls.Add(CashShopWindow);
+                MuHelper = new GameSceneMuHelperController(this);
             }
             LetterRead = new LetterReadWindow(friendManager);
             Controls.Add(LetterRead);
@@ -926,6 +932,7 @@ namespace Client.Main.Scenes
 
             long skillUpdateStarted = UpdatePassProfiler.Start();
             _skillController?.Update();
+            MuHelper?.Update(gameTime);
             UpdatePassProfiler.AddGameSkillUpdate(skillUpdateStarted);
 
             long attackInputStarted = UpdatePassProfiler.Start();

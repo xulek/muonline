@@ -50,6 +50,8 @@ namespace Client.Main.Networking.PacketHandling
         private readonly InstancedEventHandler _instancedEventHandler;
         private readonly GuildHandler _guildHandler;
         private readonly GensHandler _gensHandler;
+        private readonly CashShopHandler _cashShopHandler;
+        private readonly MuHelperHandler _muHelperHandler;
         private readonly MessengerHandler _messengerHandler;
         private readonly GameplayHandler _gameplayHandler;
         private readonly PetHandler _petHandler;
@@ -111,6 +113,8 @@ namespace Client.Main.Networking.PacketHandling
             _castleSiegeHandler = new CastleSiegeHandler(loggerFactory, networkManager.GetCastleSiegeManager());
             _guildHandler = new GuildHandler(loggerFactory, characterState, characterService, networkManager);
             _gensHandler = new GensHandler(loggerFactory, networkManager);
+            _cashShopHandler = new CashShopHandler(loggerFactory, networkManager);
+            _muHelperHandler = new MuHelperHandler(loggerFactory, characterState);
             _messengerHandler = new MessengerHandler(loggerFactory, characterService, networkManager);
             _gameplayHandler = new GameplayHandler(loggerFactory, characterState, targetVersion);
             _petHandler = new PetHandler(loggerFactory);
@@ -292,6 +296,8 @@ namespace Client.Main.Networking.PacketHandling
                 _instancedEventHandler,
                 _guildHandler,
                 _gensHandler,
+                _cashShopHandler,
+                _muHelperHandler,
                 _messengerHandler,
                 _gameplayHandler,
                 _petHandler

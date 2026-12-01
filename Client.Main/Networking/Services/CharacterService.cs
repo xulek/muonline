@@ -659,6 +659,23 @@ namespace Client.Main.Networking.Services
                 return CancelGuildCreation.Length;
             });
 
+        /// <summary>Starts (<paramref name="pause"/> false) or stops the MU Helper (0xBF 0x51); answered by MuHelperStatusUpdate.</summary>
+        public Task<bool> SendMuHelperStatusChangeAsync(bool pause)
+            => SendSimplePacketAsync($"MU Helper status change (pause={pause})", () =>
+            {
+                new MuHelperStatusChangeRequest(GetClearedPacketMemory(MuHelperStatusChangeRequest.Length)).PauseStatus = pause;
+                return MuHelperStatusChangeRequest.Length;
+            });
+
+        /// <summary>Saves the 257-byte MU Helper configuration (0xAE); the server echoes it with MuHelperConfigurationData.</summary>
+        public Task<bool> SendMuHelperSaveDataAsync(byte[] data)
+            => SendSimplePacketAsync("MU Helper configuration", () =>
+            {
+                var packet = new MuHelperSaveDataRequest(GetClearedPacketMemory(MuHelperSaveDataRequest.Length));
+                data.AsSpan(0, Math.Min(data.Length, packet.HelperData.Length)).CopyTo(packet.HelperData);
+                return MuHelperSaveDataRequest.Length;
+            });
+
         /// <summary>Requests to join a gens at the opened gens NPC (0xF8 01).</summary>
         public Task<bool> SendGensJoinRequestAsync(GensType gens)
             => SendSimplePacketAsync("gens join request", () =>

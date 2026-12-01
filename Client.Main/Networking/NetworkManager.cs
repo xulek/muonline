@@ -2,6 +2,7 @@ using Client.Main.Configuration;
 using Client.Main.Controllers;
 using Client.Main.Controls;
 using Client.Main.Core.Client;
+using Client.Main.Core.Client.CashShop;
 using Client.Main.Core.Models;
 using Client.Main.Networking.PacketHandling;
 using Client.Main.Networking.Services;
@@ -47,6 +48,8 @@ namespace Client.Main.Networking
         private readonly PartyManager _partyManager;
         private readonly GuildManager _guildManager;
         private readonly GensManager _gensManager = new();
+        private readonly CashShopManager _cashShopManager = new();
+        private readonly CashShopService _cashShopService;
         private readonly CastleSiegeManager _castleSiegeManager = new();
         private readonly CastleSiegeService _castleSiegeService;
         private readonly FriendManager _friendManager;
@@ -90,6 +93,8 @@ namespace Client.Main.Networking
         public PartyManager GetPartyManager() => _partyManager;
         public GuildManager GetGuildManager() => _guildManager;
         public GensManager GetGensManager() => _gensManager;
+        public CashShopManager GetCashShopManager() => _cashShopManager;
+        public CashShopService GetCashShopService() => _cashShopService;
         public CastleSiegeManager GetCastleSiegeManager() => _castleSiegeManager;
         public CastleSiegeService GetCastleSiegeService() => _castleSiegeService;
 
@@ -124,6 +129,7 @@ namespace Client.Main.Networking
             var targetVersion = System.Enum.Parse<TargetProtocolVersion>(settings.ProtocolVersion, ignoreCase: true);
 
             _connectionManager = new ConnectionManager(loggerFactory, EncryptKeys, DecryptKeys);
+            _cashShopService = new CashShopService(_connectionManager, loggerFactory.CreateLogger<CashShopService>());
             _castleSiegeService = new CastleSiegeService(_connectionManager, loggerFactory.CreateLogger<CastleSiegeService>());
 
             _loginService = new LoginService(_connectionManager, _loggerFactory.CreateLogger<LoginService>(), clientVersionBytes, clientSerialBytes, Xor3Keys);
@@ -784,10 +790,13 @@ namespace Client.Main.Networking
         internal void ResetCharacterSession()
         {
             _characterService.ResetNpcDialog();
+            _characterState.ClearItemExpirations();
             MuGame.ScheduleOnMainThread(() =>
             {
                 _packetRouter.QuestLog.Reset();
                 _gensManager.Reset();
+                _cashShopManager.Reset();
+                MuHelperState.Reset();
                 _castleSiegeManager.Reset();
                 if (ValleyOfLorenWorld.CastleSiegeBattleActive)
                     ValleyOfLorenWorld.SetCastleSiegeBattleActive(false);

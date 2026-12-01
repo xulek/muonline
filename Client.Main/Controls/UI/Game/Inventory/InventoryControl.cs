@@ -2966,6 +2966,16 @@ namespace Client.Main.Controls.UI.Game.Inventory
             {
                 lines.Add(("Right-click or drag: add to personal shop", Theme.TextGold));
             }
+            byte tooltipSlot = (byte)(_hoveredEquipSlot >= 0
+                ? _hoveredEquipSlot
+                : InventorySlotOffsetConstant + _hoveredItem.GridPosition.Y * Columns + _hoveredItem.GridPosition.X);
+            if (_networkManager?.GetCharacterState()?.TryGetItemExpiration(tooltipSlot, out DateTime expiresAt) == true)
+            {
+                string expirationText = expiresAt <= DateTime.UtcNow
+                    ? "Expired"
+                    : $"Expires: {expiresAt.ToLocalTime():yyyy-MM-dd HH:mm}";
+                lines.Add((expirationText, Theme.TextGold));
+            }
             const float scale = 0.37f;
             const int lineSpacing = 3;
             const int paddingX = 10;

@@ -12,6 +12,7 @@ using Client.Main.Configuration;
 using Client.Main.Controls.UI.Game;
 using Client.Main.Controllers;
 using Client.Main.Core.Client;
+using Client.Main.Core.Client.CashShop;
 using Client.Main.Core.Models;
 using Client.Main.Core.Utilities;
 using Client.Main.Networking;
@@ -588,6 +589,42 @@ await network.GetCharacterService().SendConsumeItemRequestAsync(25, fruitUsage: 
 var removeFruitPacket = DrainLoginOutput();
 Check(removeFruitPacket is [0xC3, 6, 0x26, 25, 0, 1], "Fruit consumption can request removing points",
     Convert.ToHexString(removeFruitPacket));
+
+// The cash shop uses script version identifiers and separate wallet balances.
+var cashShop = network.GetCashShopManager();
+await Route(C1(0xD2, 0x0C, 1, 0, 0xEA, 0x07, 3, 0));
+Check(cashShop.ScriptVersion == (1, 2026, 3) && CashShopCatalog.ScriptFolder(1, 2026, 3) == "1.2026.003",
+    "D2/0C selects the advertised catalog version");
+var wallet = new byte[45];
+wallet[0] = 0xC1; wallet[1] = 45; wallet[2] = 0xD2; wallet[3] = 1;
+BinaryPrimitives.WriteDoubleLittleEndian(wallet.AsSpan(13), 153.5);
+BinaryPrimitives.WriteDoubleLittleEndian(wallet.AsSpan(21), 252.25);
+BinaryPrimitives.WriteDoubleLittleEndian(wallet.AsSpan(37), 321);
+await Route(wallet);
+Check(cashShop.WCoinC == 153.5 && cashShop.WCoinP == 252.25 && cashShop.GoblinPoints == 321,
+    "D2/01 stores all three wallet balances independently");
+BinaryPrimitives.WriteDoubleLittleEndian(wallet.AsSpan(37), double.NaN);
+await Route(wallet);
+Check(cashShop.GoblinPoints == 321, "An invalid balance leaves the last server wallet intact");
+await Route(C1(0xD2, 0x02, 0));
+Check(!cashShop.IsOpen, "D2/02 rejects access to the shop");
+await Route(C1(0xD2, 0x02, 1));
+Check(cashShop.IsOpen, "D2/02 grants access to the shop");
+
+var packageFields = Enumerable.Repeat(string.Empty, 26).ToArray();
+packageFields[0] = "1"; packageFields[2] = "7"; packageFields[3] = "Test package";
+packageFields[5] = "25"; packageFields[8] = "182"; packageFields[9] = "184"; packageFields[19] = "10";
+packageFields[23] = "12"; packageFields[25] = "508";
+var catalog = CashShopCatalog.Parse(["1@Supplies@0@0@0@1"], [string.Join('@', packageFields)], ["10@Test item@@1@Day(s)@25@12"]);
+Check(catalog.GetPackages(1).Single() is { Seq: 7, IsGiftable: true } &&
+      catalog.DescribePriceOption(12) == "25 - 1 Day(s)", "Cash shop script links packages to their item price options");
+var periodItem = C1(0xD2, 0x12, 0, 0, 25, 0, 0, 0, 0, 0);
+BinaryPrimitives.WriteUInt32LittleEndian(periodItem.AsSpan(8), 2_000_000_000);
+await Route(periodItem);
+Check(state.TryGetItemExpiration(25, out var end) && end == DateTimeOffset.FromUnixTimeSeconds(2_000_000_000).UtcDateTime,
+    "D2/12 records a period item's expiry against its inventory slot");
+state.RemoveInventoryItem(25);
+Check(!state.TryGetItemExpiration(25, out _), "A removed period item does not leave an expiry on the slot");
 
 // Nothing of the above may end up as unhandled.
 var unhandled = router.GetUnhandledPacketCounts();

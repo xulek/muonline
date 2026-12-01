@@ -188,6 +188,10 @@ namespace Client.Main.Core.Client
 
         // Inventory and Money
         private readonly ConcurrentDictionary<byte, byte[]> _inventoryItems = new();
+        private readonly ConcurrentDictionary<byte, DateTime> _itemExpirations = new();
+        internal void ClearItemExpirations() => _itemExpirations.Clear();
+        internal void SetItemExpiration(byte slot, DateTime expiresAtUtc) => _itemExpirations[slot] = expiresAtUtc;
+        public bool TryGetItemExpiration(byte slot, out DateTime expiresAtUtc) => _itemExpirations.TryGetValue(slot, out expiresAtUtc);
         public byte InventoryExpansionState { get; set; } = 0;
         public uint InventoryZen { get; set; } = 0;
         public event Action MoneyChanged;
@@ -621,6 +625,7 @@ namespace Client.Main.Core.Client
         public void ResetAfterDisconnect()
         {
             IsInGame = false;
+            ClearItemExpirations();
             lock (_playerShopMoveLock)
             {
                 _pendingPlayerShopMove = null;
@@ -1685,6 +1690,7 @@ namespace Client.Main.Core.Client
             }
             SetPlayerShopOpen(false);
             _inventoryItems.Clear();
+            ClearItemExpirations();
             InventoryChanged?.Invoke();
             _logger.LogDebug("Inventory cleared.");
         }
@@ -1717,6 +1723,7 @@ namespace Client.Main.Core.Client
         public void RemoveInventoryItem(byte slot)
         {
             bool removed = _inventoryItems.TryRemove(slot, out _);
+            _itemExpirations.TryRemove(slot, out _);
             if (removed)
             {
                 InventoryChanged?.Invoke();
