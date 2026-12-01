@@ -2,6 +2,7 @@
 // through the real PacketRouter (so code/sub-code registration is covered) and the resulting client state is checked.
 using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -18,6 +19,7 @@ using Client.Main.Networking.PacketHandling;
 using Client.Main.Objects;
 using Client.Main.Objects.Monsters;
 using Microsoft.Extensions.Logging.Abstractions;
+using MUnique.OpenMU.Network;
 using CharacterClassNumber = MUnique.OpenMU.Network.Packets.CharacterClassNumber;
 
 var logs = NullLoggerFactory.Instance;
@@ -522,6 +524,62 @@ foreach (bool useLegacy in new[] { false, true })
         $"CB chat invitation matches the {expected.Length}-byte format", Convert.ToHexString(receivedInvitation));
 }
 
+// The game server allows retries after a rejection and one successful login per connection.
+var loginOutput = new Pipe();
+var loginConnection = new Connection(new LoginTestPipe(new Pipe().Reader, loginOutput.Writer), null, null,
+    NullLogger<Connection>.Instance);
+var connectionManager = typeof(NetworkManager).GetField("_connectionManager", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .GetValue(network)!;
+connectionManager.GetType().GetField("_connection", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(connectionManager, loginConnection);
+
+byte[] DrainLoginOutput()
+{
+    if (!loginOutput.Reader.TryRead(out var result))
+        return [];
+
+    var bytes = result.Buffer.ToArray();
+    loginOutput.Reader.AdvanceTo(result.Buffer.End);
+    return bytes;
+}
+
+await Route(C1(0xF1, 0x00, 1, 0, 0x42, 0, 0, 0, 0, 0));
+await network.SendLoginRequestAsync("test", "example");
+var firstLogin = DrainLoginOutput();
+Check(firstLogin.Length > 2 && firstLogin[2] == 0xF1 && network.CurrentState == ClientConnectionState.Authenticating,
+    "Submitting credentials sends the game server a login request");
+await network.SendLoginRequestAsync("test", "example");
+Check(DrainLoginOutput().Length == 0, "A pending login accepts only one submit");
+await Route(C1(0xF1, 0x01, 0));
+await network.SendLoginRequestAsync("test", "example");
+Check(DrainLoginOutput().Length == firstLogin.Length && network.CurrentState == ClientConnectionState.Authenticating,
+    "A rejected login can be retried on the same connection");
+await Route(C1(0xF1, 0x01, 1));
+Check(DrainLoginOutput() is [0xC1, 5, 0xF3, 0x00, _],
+    "Successful login requests the character list once");
+await network.SendLoginRequestAsync("test", "example");
+await Route(C1(0xF1, 0x01, 1));
+Check(DrainLoginOutput().Length == 0 && network.CurrentState == ClientConnectionState.ConnectedToGameServer,
+    "An accepted login ignores another submit and a duplicate reply");
+
+var logoutNotifications = new List<string>();
+network.LogoutResponseReceived += (_, type) => logoutNotifications.Add(type.ToString());
+network.CharacterListReceived += (_, _) => logoutNotifications.Add("CharacterList");
+await Route(C1(0xF1, 0x02, 1));
+Check(!state.IsInGame && DrainLoginOutput() is [0xC1, 5, 0xF3, 0x00, _],
+    "A server-initiated return to character selection refreshes the list on the same session");
+await Route(C1(0xF3, 0x00, 0, 0, 0, 0));
+Check(logoutNotifications.SequenceEqual(new[] { "BackToCharacterSelection", "CharacterList" }),
+    "Character selection is notified of logout before the refreshed list");
+await network.SendLoginRequestAsync("test", "example");
+Check(DrainLoginOutput().Length == 0, "Returning to character selection keeps the account authenticated");
+typeof(NetworkManager).GetMethod("UpdateState", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .Invoke(network, [ClientConnectionState.Disconnected]);
+await Route(C1(0xF1, 0x00, 1, 0, 0x42, 0, 0, 0, 0, 0));
+await network.SendLoginRequestAsync("test", "example");
+Check(DrainLoginOutput().Length == firstLogin.Length && network.CurrentState == ClientConnectionState.Authenticating,
+    "A new game-server session can authenticate after disconnecting");
+
 // Nothing of the above may end up as unhandled.
 var unhandled = router.GetUnhandledPacketCounts();
 Check(unhandled.Count == 0, "All packets were routed to a handler", string.Join(", ", unhandled.Select(u => $"{u.Key.Code:X2}-{u.Key.SubCode:X2}")));
@@ -534,3 +592,5 @@ sealed class HitReactionProbe : MonsterObject
     public int ReactionCount { get; private set; }
     public override void OnReceiveDamage() => ReactionCount++;
 }
+
+sealed record LoginTestPipe(PipeReader Input, PipeWriter Output) : IDuplexPipe;

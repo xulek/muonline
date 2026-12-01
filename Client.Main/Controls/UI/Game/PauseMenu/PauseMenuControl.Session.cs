@@ -315,6 +315,21 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
             }
         }
 
+        internal void HandleServerLogout(object sender, LogOutType type)
+        {
+            if (type != LogOutType.BackToCharacterSelection || sender is not NetworkManager net ||
+                _characterListHandler != null)
+                return;
+
+            _characterListHandler = (_, list) =>
+            {
+                UnsubscribeCharacterListHandler(net);
+                if (MuGame.Instance?.ActiveScene is GameScene gameScene && ReferenceEquals(gameScene.PauseMenu, this))
+                    MuGame.Instance.ChangeScene(new SelectCharacterScene(list, net));
+            };
+            net.CharacterListReceived += _characterListHandler;
+        }
+
         private void UnsubscribeCharacterListHandler(NetworkManager net)
         {
             if (net != null && _characterListHandler != null)

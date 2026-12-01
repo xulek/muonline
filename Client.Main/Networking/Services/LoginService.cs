@@ -44,30 +44,33 @@ namespace Client.Main.Networking.Services
         /// </summary>
         /// <param name="username">The account username.</param>
         /// <param name="password">The account password.</param>
-        public async Task SendLoginRequestAsync(string username, string password)
+        public async Task<bool> SendLoginRequestAsync(string username, string password)
         {
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("No connection – cannot send login packet.");
-                return;
+                return false;
             }
 
             _logger.LogInformation("Sending login packet for user '{Username}'...", username);
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
+                var connection = _connectionManager.Connection;
+                await connection.SendAsync(() =>
                     PacketBuilder.BuildLoginPacket(
-                        _connectionManager.Connection.Output,
+                        connection.Output,
                         username,
                         password,
                         _clientVersion,
                         _clientSerial,
                         _xor3Keys));
                 _logger.LogInformation("Login packet sent.");
+                return true;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error while sending login packet.");
+                return false;
             }
         }
     }

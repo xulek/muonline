@@ -52,6 +52,8 @@ namespace Client.Main.Networking
         private readonly Ping _pingSender = new Ping();
 
         private ClientConnectionState _currentState = ClientConnectionState.Initial;
+        private readonly object _loginSync = new();
+        private bool _loginAccepted;
         private List<ServerInfo> _serverList = new();
         private List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> _lastCharacterList;
         private CancellationTokenSource _managerCts;
@@ -374,14 +376,22 @@ namespace Client.Main.Networking
         /// <param name="password">Password from UI.</param>
         public async Task SendLoginRequestAsync(string username, string password)
         {
-            if (_currentState != ClientConnectionState.ConnectedToGameServer && _currentState != ClientConnectionState.Authenticating) // Allow retry in Authenticating state
+            lock (_loginSync)
             {
-                OnErrorOccurred($"Cannot send login request in state: {_currentState}");
-                return;
+                if (_currentState == ClientConnectionState.Authenticating || _loginAccepted)
+                    return;
+
+                if (_currentState != ClientConnectionState.ConnectedToGameServer)
+                {
+                    OnErrorOccurred($"Cannot send login request in state: {_currentState}");
+                    return;
+                }
+
+                UpdateState(ClientConnectionState.Authenticating);
             }
-            _logger.LogInformation("Sending login request for user: {Username}", username);
-            UpdateState(ClientConnectionState.Authenticating);
-            await _loginService.SendLoginRequestAsync(username, password);
+
+            if (!await _loginService.SendLoginRequestAsync(username, password))
+                ProcessLoginResponse(LoginResponse.LoginResult.ConnectionError);
         }
 
         public async Task SendSelectCharacterRequestAsync(string characterName)
@@ -518,6 +528,21 @@ namespace Client.Main.Networking
 
         internal void UpdateState(ClientConnectionState newState)
         {
+            if (newState is ClientConnectionState.Disconnected or ClientConnectionState.ConnectingToGameServer)
+            {
+                lock (_loginSync)
+                {
+                    _loginAccepted = false;
+                    SetConnectionState(newState);
+                }
+                return;
+            }
+
+            SetConnectionState(newState);
+        }
+
+        private void SetConnectionState(ClientConnectionState newState)
+        {
             if (_currentState != newState)
             {
                 var oldState = _currentState;
@@ -642,11 +667,16 @@ namespace Client.Main.Networking
         internal void ProcessGameServerEntered()
         {
             _logger.LogInformation(">>> ProcessGameServerEntered: Received welcome packet. Calling UpdateState(ConnectedToGameServer)...");
-            UpdateState(ClientConnectionState.ConnectedToGameServer);
+            lock (_loginSync)
+            {
+                if (_currentState == ClientConnectionState.Authenticating || _loginAccepted)
+                    return;
+                UpdateState(ClientConnectionState.ConnectedToGameServer);
+            }
             _logger.LogInformation("<<< ProcessGameServerEntered: UpdateState called.");
         }
 
-        internal void ProcessLoginSuccess()
+        private void ProcessLoginSuccess()
         {
             _logger.LogInformation(">>> ProcessLoginSuccess: Login OK. Updating state back to ConnectedToGameServer and requesting character list...");
             // Change state back to allow character selection
@@ -660,12 +690,18 @@ namespace Client.Main.Networking
 
         internal void ProcessLoginResponse(LoginResponse.LoginResult result)
         {
-            if (result == LoginResponse.LoginResult.Okay)
+            lock (_loginSync)
             {
-                ProcessLoginSuccess();
-            }
-            else
-            {
+                if (_currentState != ClientConnectionState.Authenticating)
+                    return;
+
+                if (result == LoginResponse.LoginResult.Okay)
+                {
+                    _loginAccepted = true;
+                    ProcessLoginSuccess();
+                    return;
+                }
+
                 string reasonString = result.ToString();
                 _logger.LogError("Login failed: {ReasonString}", reasonString);
                 OnErrorOccurred($"Login failed: {reasonString}");
@@ -690,6 +726,7 @@ namespace Client.Main.Networking
             {
                 case LogOutType.BackToCharacterSelection:
                     UpdateState(ClientConnectionState.ConnectedToGameServer);
+                    QueueLogoutResponse(type);
                     try
                     {
                         await _characterService.RequestCharacterListAsync();
@@ -698,7 +735,7 @@ namespace Client.Main.Networking
                     {
                         _logger.LogWarning(ex, "Error requesting character list after logout response.");
                     }
-                    break;
+                    return;
 
                 case LogOutType.BackToServerSelection:
                     try
@@ -718,6 +755,11 @@ namespace Client.Main.Networking
                     break;
             }
 
+            QueueLogoutResponse(type);
+        }
+
+        private void QueueLogoutResponse(LogOutType type)
+        {
             MuGame.ScheduleOnMainThread(() =>
             {
                 try
@@ -729,8 +771,6 @@ namespace Client.Main.Networking
                     _logger.LogError(ex, "Error notifying LogoutResponseReceived subscribers.");
                 }
             });
-
-            _logger.LogInformation("<<< ProcessLogoutResponse: Handled logout response type {Type}", type);
         }
 
         internal void ProcessCharacterInformation()
