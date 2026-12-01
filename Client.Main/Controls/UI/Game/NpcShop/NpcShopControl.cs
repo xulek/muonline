@@ -1080,7 +1080,7 @@ namespace Client.Main.Controls.UI.Game
                 var item = new InventoryItem(def, new Point(gridX, gridY), data);
                 if (data.Length > 2)
                 {
-                    item.Durability = data[2];
+                    item.Durability = ItemDatabase.GetItemDurability(data);
                 }
 
                 _items.Add(item);

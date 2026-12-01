@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Text;
 using Client.Main;
 using Client.Main.Configuration;
+using Client.Main.Controls.UI.Game;
 using Client.Main.Controllers;
 using Client.Main.Core.Client;
 using Client.Main.Core.Models;
@@ -134,6 +135,20 @@ foreach (var (family, ids) in kalimaFamilies)
         (family == typeof(LordCenturion) && monster.Scale != 1f)).ToArray();
     Check(unresolved.Length == 0, $"Kalima variants resolve to {family.Name}", string.Join(", ", unresolved));
 }
+
+// OpenMU ItemSerializerExtended writes the level at offset 2 and the stack count
+// at offset 3. The chaos mix UI must preserve both for recipe matching.
+var chaosMix = (ChaosMixControl)Activator.CreateInstance(typeof(ChaosMixControl),
+    BindingFlags.Instance | BindingFlags.NonPublic, null, [network, logs], null)!;
+state.AddOrUpdateChaosMachineItem(0, [0xE0, 0x0D, 0, 10, 0]);
+state.RaiseChaosMachineItemsChanged();
+dispatcher.ProcessPending();
+var chaosItems = (List<InventoryItem>)typeof(ChaosMixControl)
+    .GetField("_items", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(chaosMix)!;
+Check(chaosItems.Count == 1 && chaosItems[0].Durability == 10 && chaosItems[0].Details.Level == 0,
+      "Chaos mix refresh uses the extended durability byte for the stack size");
+state.ClearChaosMachineItems();
+dispatcher.ProcessPending();
 
 // F3/51 MasterCharacterLevelUpdate (normal, 20 bytes): level 7, +1 point, 5 points, max HP 1234.
 var master = C1(0xF3, 0x51, 7, 0, 1, 0, 5, 0, 200, 0, 0xD2, 0x04, 0x2C, 0x01, 0x64, 0, 0x32, 0);

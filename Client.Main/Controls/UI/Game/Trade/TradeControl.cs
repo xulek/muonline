@@ -1639,7 +1639,7 @@ namespace Client.Main.Controls.UI.Game.Trade
                 var item = new InventoryItem(def, new Point(gridX, gridY), data);
                 if (data.Length > 2)
                 {
-                    item.Durability = data[2];
+                    item.Durability = ItemDatabase.GetItemDurability(data);
                 }
 
                 _partnerItems.Add(item);
@@ -1664,7 +1664,7 @@ namespace Client.Main.Controls.UI.Game.Trade
                 var item = new InventoryItem(def, new Point(gridX, gridY), data);
                 if (data.Length > 2)
                 {
-                    item.Durability = data[2];
+                    item.Durability = ItemDatabase.GetItemDurability(data);
                 }
 
                 _myItems.Add(item);
