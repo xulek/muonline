@@ -4,8 +4,8 @@ Punkt odniesienia to `c5168716bbcb469a8aaab10c3200fbd1b76a204a`. Porównałem pu
 
 | Fork | Gałąź w audycie | Wynik |
 | --- | --- | --- |
-| [Andrey759](https://github.com/Andrey759/muonline/tree/48d793465414064c915caf09b25eda5fa67b369e) | `feat/openmu-packets-0.11`, 23 zmiany | Przeniesione odrodzenie, awans klasy, komunikaty serwera i poprawne liczenie trwałości oraz stosów. |
-| [keeepsimple](https://github.com/keeepsimple/muonline/tree/407a3b7b089fcb6d10e27a0c997553ee7a2b7e52) | `main`, 4 duże commity | Przeniesiony dziennik i protokół zadań Season 6, podgląd mieszania oraz 37 wariantów potworów Kalimy. |
+| [Andrey759](https://github.com/Andrey759/muonline/tree/48d793465414064c915caf09b25eda5fa67b369e) | `feat/openmu-packets-0.11`, 23 zmiany | Poprawki sesji, Blood Castle, ekwipunku, doświadczenia i obiektów na ziemi oraz pakowanie i rozpakowywanie klejnotów u Lahapa. |
+| [keeepsimple](https://github.com/keeepsimple/muonline/tree/407a3b7b089fcb6d10e27a0c997553ee7a2b7e52) | `main`, 4 duże commity | Zadania, gildie, Gens, eventy, oblężenie, MU Helper, Cash Shop, rzemiosło, teleporty, modele i efekty walki. |
 | [bachtuan469-dev](https://github.com/bachtuan469-dev/muonline/tree/8415e6c8) | `main`, 5 zmian | OpenMU 0.11.0, nazwy rodzajów obrażeń i odczyt kierunku są już w `main`. Pozostałe zmiany dotyczyły obejścia dla starszych bibliotek i adresu serwera. |
 
 Próby pełnego scalenia wykazały konflikty w renderowaniu modeli, dźwięku i testach. Diff `keeepsimple` obejmuje też funkcje, które korzystają z nowych pakietów lub wymagają sprawdzenia zachowania na mapie. Zmiany poniżej mają niezależne commity. Integracja obejmuje kod klienta, testy i ten audyt.
@@ -25,36 +25,58 @@ Próby pełnego scalenia wykazały konflikty w renderowaniu modeli, dźwięku i 
 
 Nowsze kontrakty serwera porównano z [OpenMU przy 526ced72](https://github.com/MUnique/OpenMU/tree/526ced72f0671ddee40ee4f8d1d1d8c7d7ea9c94/src) i z definicjami pakietów w zależności 0.11.0. Lokalne katalogi `OpenMU` i `SourceMain5.2` posłużyły jako źródła odniesienia.
 
-## Pozostałe zmiany
+## Dalsza integracja
 
-| Zakres | Powód odłożenia |
+| Zmiana | Pochodzenie | Weryfikacja |
+| --- | --- | --- |
+| Jedno żądanie logowania i powrót do wyboru postaci | [58c35a60](https://github.com/Andrey759/muonline/commit/58c35a60), [7df2e4ea](https://github.com/Andrey759/muonline/commit/7df2e4ea) | Test połączenia sprawdza duplikaty, ponowienie logowania po odmowie oraz wylogowanie zainicjowane przez serwer bez zrywania sesji konta. |
+| Cele, most i brama w Blood Castle | [48d79346](https://github.com/Andrey759/muonline/commit/48d79346) | Kolejność celów i stan bramy pochodzą z OpenMU. Pakiet `46` aktualizuje przejścia, a test sprawdza osobno blokady braku gruntu i ruchu. |
+| Gens, wojny gildii, sojusze i Battle Soccer | [3cebc49a](https://github.com/keeepsimple/muonline/commit/3cebc49a), [c8b2a854](https://github.com/keeepsimple/muonline/commit/c8b2a854) | Testy routingu obejmują ranking, członkostwo, znaczniki Gens, sojusze, czas i wyniki rozgrywek. `F9` obsługuje wspólny dialog zadań i Gens. |
+| Kanturu, Crywolf, Raklion, Illusion Temple, Doppelganger, Imperial Guardian, event chips i Lucky Coins | [3cebc49a](https://github.com/keeepsimple/muonline/commit/3cebc49a), [c8b2a854](https://github.com/keeepsimple/muonline/commit/c8b2a854), [407a3b7b](https://github.com/keeepsimple/muonline/commit/407a3b7b) | Ramki sprawdzają okna wejścia, odmowy, rundy, czas, wyniki i żądania gracza. Kliknięcie ołtarza Crywolf prowadzi do właściwego pola i wysyła `BD/03` z ID NPC, tak jak wymaga `CrywolfContractRequestHandlerPlugIn`. |
+| Castle Siege i Land of Trials | [3cebc49a](https://github.com/keeepsimple/muonline/commit/3cebc49a), [c8b2a854](https://github.com/keeepsimple/muonline/commit/c8b2a854), [407a3b7b](https://github.com/keeepsimple/muonline/commit/407a3b7b) | Testy rejestracji, obrony, podatków, bram, korony i dostępu. OpenMU wykrywa gracza przy koronie i przełącznikach na podstawie pozycji. |
+| MU Helper, Cash Shop i daty ważności przedmiotów | [3cebc49a](https://github.com/keeepsimple/muonline/commit/3cebc49a), [c8b2a854](https://github.com/keeepsimple/muonline/commit/c8b2a854) | Sprawdzono stan pomocnika, układ jego ustawień, dostęp do Cash Shop, trzy salda, wybór wersji katalogu i usuwanie daty ważności po zniknięciu przedmiotu. Pełny katalog korzysta z lokalnego `InGameShopScript` w wersji wskazanej przez serwer. |
+| Ekwipunek, owoce i rzemiosło | [dea4f3e2](https://github.com/Andrey759/muonline/commit/dea4f3e2), [28cde962](https://github.com/Andrey759/muonline/commit/28cde962), [f5ec25d9](https://github.com/Andrey759/muonline/commit/f5ec25d9), [3cebc49a](https://github.com/keeepsimple/muonline/commit/3cebc49a) | Zakładanie z magazynu i Chaos Mix, użycie owoców `C3 26`, właściwy typ magazynu u NPC rzemiosła, wybór gniazda w recepturach 44 i 45 oraz podstawowe operacje Lahapa `BC`. Opłaty i ID klejnotów zweryfikowano w `ItemStackAction` i konfiguracji Season 6. |
+| Formuła doświadczenia i podnoszenie przedmiotów | [f5ec25d9](https://github.com/Andrey759/muonline/commit/f5ec25d9) | Krzywa z `GameConfigurationInitializerBase` OpenMU oraz test usunięcia i ponownego użycia ID przed końcem ładowania modelu. |
+| Rozszerzona lista teleportów | [3cebc49a](https://github.com/keeepsimple/muonline/commit/3cebc49a) | `F5/09` i `F5/0B` z `ShowWarpListExtendedPlugIn`. Klient uwzględnia poziom mistrzowski, pokazuje wymaganą liczbę resetów i wraca do listy lokalnej po zamknięciu sesji postaci. Resety sprawdza serwer. |
+| Umiejętności i efekty walki | [8c93d058](https://github.com/keeepsimple/muonline/commit/8c93d058), [407a3b7b](https://github.com/keeepsimple/muonline/commit/407a3b7b) | Umiejętności Illusion Temple używają `BF/02`, punktów eventu i właściwej kolejności bajtów. Testy obejmują także atak Rage Fightera, animacje umiejętności mistrzowskich i czas życia efektów Mayi. Rozmieszczenie i czas trwania efektów Mayi w MonoGame różnią się od tych w oryginalnym kliencie. |
+| Kolejne 70 identyfikatorów potworów, NPC i obiektów | [407a3b7b](https://github.com/keeepsimple/muonline/commit/407a3b7b) | 39 NPC i potworów z map, 14 przeciwników Chaos Castle, 10 obiektów Crywolf, oblężenia i Battle Soccer oraz 7 wariantów Aida/Kanturu. `Monsters.json`, `Models.json` i `ZzzOpenData.cpp` z SourceMain5.2 przypisują m.in. Scout Hero do `Monster99.bmd`, Chaos Castle do modeli 71–73 i piłkę do `Skill/Ball01.bmd`. Ścieżki zasobów sprawdzono w lokalnym archiwum 1.20.61. |
+
+## Decyzje o pozostałych zmianach
+
+| Zakres | Decyzja |
 | --- | --- |
-| Blood Castle i powrót do wyboru postaci po poleceniu serwera | Zmianę kolizji z `48d79346` trzeba ograniczyć do właściwych map i przejść po etapach eventu. Zmiana sesji z `7df2e4ea` wymaga sprawdzenia zarówno wymuszonego, jak i ręcznego wylogowania. |
-| Logowanie, sortowanie, wyposażanie z magazynu i zmiany w Chaos Mix | Poprawki UI z Andrey759 są wymieszane ze zmianami prywatnego serwera. Sortowanie i przenoszenie wymagają prób z odpowiedziami serwera, pełnym ekwipunkiem i odrzuconym ruchem. Automatyczne logowanie, dziesięć zakładek magazynu i receptury owoców z prywatnego serwera pozostały poza integracją. |
-| Wojny gildii, sojusze, oblężenia, Gens, eventy instancjonowane, Cash Shop i MU Helper | `3cebc49a` i `c8b2a854` dodają całe przepływy UI i sieci. Trzeba sprawdzić je osobno z transportem oraz konfiguracją serwera, w tym warunki wejścia, zmianę stanu i odrzucanie żądań. |
-| Pozostałe potwory, NPC, efekty, umiejętności i audio | W `8c93d058` i `407a3b7b` występują różnice względem obecnych efektów. Przykładowo fork bazuje Scout Hero na Lance Scout, podczas gdy `GMCrywolf1st.cpp` wybiera osobny `MONSTER_MODEL_SCOUT`. Pozostałe mapowania i dźwięki potrzebują porównania z klientem oraz uruchomienia na mapach. |
+| Prywatny protokół i ustawienia Andrey759 | Sortowanie `F3/60`, dziesięć zakładek magazynu, prywatne receptury owoców, adres serwera i automatyczne logowanie z hasłem w konfiguracji wymagają innego kontraktu albo zmieniają sposób przechowywania danych użytkownika. |
+| Równoległy auto-farm i zmiany renderowania | Oficjalny MU Helper pokrywa podstawowe zadania auto-farmu. Zmiany animacji ruchu, renderowania addytywnego i obrysów z forka dotykają nowszej implementacji klienta. Skróty szybkiej sprzedaży i przenoszenia wymagają prób w grze, w tym odrzuconych żądań. |
+| Receptury i wymuszony czas pracy Chaos Mix | Receptury oraz wynik określa serwer. Opóźnianie żądania o czas trwania pliku audio wydłuża obsługę i utrudnia rozpoznanie braku odpowiedzi. |
+| Opcjonalne pakiety `F5` | Metadane komend, linkowanie Discorda i RTT wymagają kompletnego przepływu UI lub inicjowania żądań. Domyślna obsługa czatu OpenMU przekazuje wiadomości z Discorda zwykłą ścieżką, gdy klient nie zamawia rozszerzenia. |
+| Dźwięk i efekty bossów | Bieżące mapy mają własną logikę audio i animacji. Heurystyka podziału pięter Lost Tower według współrzędnych nie identyfikuje piętra w całym obszarze. Nightmare i Maya dostały potwierdzone ścieżki pakietów. |
 
 ## Wyniki weryfikacji offline
 
 | Zestaw | Zaliczono |
 | --- | ---: |
-| GameplayPacketChecks | 82 |
+| GameplayPacketChecks | 115 |
 | QuestPacketChecks | 35 |
-| EventPacketChecks | 111 |
+| GuildWarPacketChecks | 33 |
+| CastleSiegePacketChecks | 33 |
+| EventPacketChecks | 254 |
 | ItemTooltipChecks | 19 |
-| SkillEffectsChecks | 53 |
-| Łącznie | 300 |
+| SkillEffectsChecks | 130 |
+| MuHelperChecks | 30 |
+| Łącznie | 649 |
 
-Build Release przeszedł na WindowsDX oraz DesktopGL.
+`PlayerShopProtocolChecks` i `PlayerShopIntegrationChecks` także zakończyły się powodzeniem. Te programy raportują wynik całego zestawu bez licznika. Build Debug przeszedł na WindowsDX i DesktopGL.
 
 ```powershell
-dotnet run --project tests/GameplayPacketChecks -c Release -p:RestoreMonoGameTools=false
-dotnet run --project tests/QuestPacketChecks -c Release -p:RestoreMonoGameTools=false
-dotnet run --project tests/EventPacketChecks -c Release -p:RestoreMonoGameTools=false
-dotnet run --project tests/ItemTooltipChecks -c Release -p:RestoreMonoGameTools=false
-dotnet run --project tests/SkillEffectsChecks -c Release -p:RestoreMonoGameTools=false
-dotnet build MuWinDX/MuWinDX.csproj -c Release -m:1 -p:RestoreMonoGameTools=false -p:MonoGameFramework=MonoGame.Framework.WindowsDX
-dotnet build MuWinGL/MuWinGL.csproj -c Release -m:1 -p:RestoreMonoGameTools=false
+$checks = 'GameplayPacketChecks', 'QuestPacketChecks', 'GuildWarPacketChecks',
+    'CastleSiegePacketChecks', 'EventPacketChecks', 'ItemTooltipChecks', 'SkillEffectsChecks',
+    'MuHelperChecks', 'PlayerShopProtocolChecks', 'PlayerShopIntegrationChecks'
+foreach ($check in $checks) {
+    dotnet run --project "tests/$check" -c Release -p:RestoreMonoGameTools=false
+    if ($LASTEXITCODE -ne 0) { throw "$check failed" }
+}
+dotnet build MuWinDX/MuWinDX.csproj -c Debug -m:1 -p:RestoreMonoGameTools=false -p:MonoGameFramework=MonoGame.Framework.WindowsDX
+dotnet build MuWinGL/MuWinGL.csproj -c Debug -m:1 -p:RestoreMonoGameTools=false -p:MonoGameFramework=MonoGame.Framework.DesktopGL
 ```
 
-Weryfikacja obejmuje zachowanie klienta po zasileniu `PacketRouter` ramkami zgodnymi z kontraktem oraz porównanie bajtów wysyłanych przez `CharacterService`. Pełna próba z działającą instancją OpenMU, w tym wygląd i sterowanie dziennikiem, pozostaje do wykonania. Podczas audytu lokalny Connect Server i Game Server nie nasłuchiwały.
+Weryfikacja obejmuje `PacketRouter`, bajty żądań klienta, dane zasobów z archiwum 1.20.61 oraz ścieżki ruchu i cykl życia efektów w testach offline. Lokalny Connect Server i Game Server nie nasłuchiwały. Nadal brakuje próby obu klientów na żywym OpenMU z pełnym przepływem wydarzeń, rzemiosła, dziennika i zakupów. W lokalnym archiwum zabrakło `InGameShopScript` do wizualnej próby pełnego katalogu.
