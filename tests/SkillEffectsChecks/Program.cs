@@ -217,7 +217,7 @@ Check(mesh0 != null && mesh1 != null &&
     "shared U scroll still composes with mesh-specific V scroll");
 
 Type blurType = assembly.GetType("Client.Main.Objects.Effects.Joints.SourceObjectBlur")!;
-object blur = Activator.CreateInstance(blurType, nonPublic: true)!;
+object blur = Activator.CreateInstance(blurType, 600)!;
 var add = blurType.GetMethod("Add")!;
 var move = blurType.GetMethod("Move")!;
 var count = blurType.GetField("_count", BindingFlags.Instance | BindingFlags.NonPublic)!;
