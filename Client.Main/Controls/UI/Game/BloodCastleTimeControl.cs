@@ -17,7 +17,7 @@ namespace Client.Main.Controls.UI.Game
     /// </summary>
     public sealed class BloodCastleTimeControl : UIControl
     {
-        private const int WINDOW_WIDTH = 200;
+        private const int WINDOW_WIDTH = 220;
         private const int WINDOW_HEIGHT = 100;
         private const int TIME_STATE_NORMAL = 1;
         private const int TIME_STATE_URGENT = 2;
@@ -42,14 +42,8 @@ namespace Client.Main.Controls.UI.Game
         private int _remainingTimeSeconds;
         private int _timeState = TIME_STATE_NORMAL;
         private int _killedMonsters;
-        private int _maxMonsters = 65535; // Default max (means not set)
         private string _timeText = "00:00:00";
-
-        /// <summary>
-        /// Indicates if Blood Castle event is currently active (bridge is open).
-        /// When true, players can cross the normally-blocked bridge area.
-        /// </summary>
-        public static bool IsEventActive { get; private set; }
+        internal string Objective { get; private set; }
 
         private BloodCastleTimeControl()
         {
@@ -112,13 +106,10 @@ namespace Client.Main.Controls.UI.Game
                 DrawTextWithShadow(sb, _font, remainText, rect.X + (rect.Width - remainSize.X) / 2f, y, scale, Theme.TextNormal);
                 y += _font.LineSpacing * scale + 4;
             }
-            // Monster count (if set)
-            else if (_maxMonsters != 65535)
+            else if (!string.IsNullOrEmpty(Objective))
             {
-                string monsterText = $"Monsters: {_killedMonsters} / {_maxMonsters}";
-                Vector2 monsterSize = _font.MeasureString(monsterText) * scale;
-                float monsterX = rect.X + (rect.Width - monsterSize.X) / 2f;
-                DrawTextWithShadow(sb, _font, monsterText, monsterX, y, scale, Theme.TextNormal);
+                Vector2 objectiveSize = _font.MeasureString(Objective) * scale;
+                DrawTextWithShadow(sb, _font, Objective, rect.X + (rect.Width - objectiveSize.X) / 2f, y, scale, Theme.TextNormal);
                 y += _font.LineSpacing * scale + 4;
             }
 
@@ -147,17 +138,12 @@ namespace Client.Main.Controls.UI.Game
             _timeState = minutes < 5 ? TIME_STATE_URGENT : TIME_STATE_NORMAL;
         }
 
-        public void SetKillMonsterStatus(int killed, int maxKill)
+        public void ShowWindow(string objective, int remainingSeconds)
         {
-            _killedMonsters = killed;
-            _maxMonsters = maxKill;
-        }
-
-        public void ShowWindow()
-        {
+            Objective = objective;
             Visible = true;
             _chaosCastleMode = false;
-            IsEventActive = true; // Open the bridge when event starts
+            SetTime(remainingSeconds);
         }
 
         private bool _chaosCastleMode;
@@ -167,6 +153,7 @@ namespace Client.Main.Controls.UI.Game
         {
             Visible = true;
             _chaosCastleMode = true;
+            Objective = null;
             _killedMonsters = remainingObjects;
             SetTime(remainingSeconds);
         }
@@ -175,10 +162,9 @@ namespace Client.Main.Controls.UI.Game
         {
             Visible = false;
             _chaosCastleMode = false;
-            IsEventActive = false; // Close the bridge when event ends
+            Objective = null;
             _remainingTimeSeconds = 0;
             _killedMonsters = 0;
-            _maxMonsters = 65535;
             _timeState = TIME_STATE_NORMAL;
         }
 

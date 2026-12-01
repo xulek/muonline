@@ -72,19 +72,19 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                         case 1: // Playing - phase 1
                         case 4: // Playing - phase 2
-                            var timeControl = BloodCastleTimeControl.Instance;
-                            if (timeControl != null)
+                            bool hasCarrier = questItemCarrierIndex is not (0x00FF or 0xFFFF) && questItemType != 0xFF;
+                            string objective = playState switch
                             {
-                                if (!timeControl.Visible)
-                                {
-                                    timeControl.ShowWindow();
-                                }
-                                timeControl.SetTime(remainSec);
-                                timeControl.SetKillMonsterStatus(curKillMonster, maxKillMonster);
-                            }
+                                1 when maxKillMonster > 1 => $"Kill monsters: {curKillMonster}/{maxKillMonster}",
+                                1 => "Destroy the castle gate",
+                                _ when maxKillMonster > 0 => $"Kill sorcerers: {curKillMonster}/{maxKillMonster}",
+                                _ when hasCarrier => "Bring weapon to the Archangel",
+                                _ when questItemType != 0xFF => "Pick up the weapon",
+                                _ => "Destroy the statue",
+                            };
+                            BloodCastleTimeControl.Instance.ShowWindow(objective, remainSec);
 
-                            // Handle quest item carrier display
-                            if (questItemCarrierIndex != 0xFFFF && questItemType != 0xFF)
+                            if (hasCarrier)
                             {
                                 ushort maskedIndex = (ushort)(questItemCarrierIndex & 0x7FFF);
                                 _logger.LogDebug("Quest item carrier: Index={Index}, Type={Type}", maskedIndex, questItemType);

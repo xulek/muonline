@@ -669,10 +669,9 @@ namespace Client.Main.Controls.UI.Game
 
         private bool IsSpecialClass(CharacterClassNumber characterClass)
         {
-            // Dark Lord, Dark (Dark Wizard), Rage Fighter use special level ranges
-            // Based on SourceMain5.2 logic: CLASS_DARK, CLASS_DARK_LORD, CLASS_RAGEFIGHTER
-            int baseClass = (int)characterClass >> 3;
-            return baseClass == 2 || baseClass == 3 || baseClass == 6; // Dark Wizard=1, Dark Lord=3, Rage Fighter=6
+            // OpenMU stores the base class in bits 2–4.
+            int baseClass = ((int)characterClass >> 2) & 7;
+            return baseClass is 3 or 4 or 6;
         }
 
         private void RefreshTicketStatus()

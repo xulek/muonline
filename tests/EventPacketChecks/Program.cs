@@ -4,7 +4,10 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Reflection;
 using System.Text;
+using Client.Data.ATT;
 using Client.Main;
+using Client.Main.Controls;
+using Client.Main.Controls.Terrain;
 using Client.Main.Controls.UI.Game;
 using Client.Main.Configuration;
 using Client.Main.Controllers;
@@ -91,6 +94,46 @@ Check(hud.Visible, "9B ChaosCastleStageTwo keeps the HUD");
 cc[3] = 7;
 await Route(cc);
 Check(!hud.Visible, "9B ChaosCastleEnded hides the HUD");
+
+// 0x9B from OpenMU uses state 1 before the gate, state 4 afterward, and 0x00FF without a carrier.
+await Route(C1(0x9B, 1, 0, 0, 40, 0, 12, 0, 0xFF, 0, 0xFF));
+string? Objective() => typeof(BloodCastleTimeControl).GetProperty("Objective", BindingFlags.Instance | BindingFlags.NonPublic)
+    ?.GetValue(hud) as string;
+Check(hud.Visible && Objective() == "Kill monsters: 12/40", "9B shows the bridge objective and its kill count");
+await Route(C1(0x9B, 1, 0, 0, 1, 0, 0, 0, 0xFF, 0, 0xFF));
+Check(Objective() == "Destroy the castle gate", "9B switches to the gate after the bridge opens");
+await Route(C1(0x9B, 4, 0, 0, 6, 0, 3, 0, 0xFF, 0, 0xFF));
+Check(Objective() == "Kill sorcerers: 3/6", "9B shows the sorcerer count after the gate");
+await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0xFF, 0, 0xFF));
+Check(Objective() == "Destroy the statue", "9B points to the statue after the sorcerers");
+await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0xFF, 0, 1));
+Check(Objective() == "Pick up the weapon", "9B recognizes OpenMU's empty carrier after the statue");
+await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0x42, 0, 1));
+Check(Objective() == "Bring weapon to the Archangel", "9B points the carrier back to the Archangel");
+hud.HideWindow();
+
+// The world and terrain constructors read the live viewport. Supply the terrain
+// directly so the test exercises the same collision code without graphics.
+var castleWorld = (WorldControl)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
+    typeof(Client.Main.Worlds.BloodCastle1World));
+var castleTerrainControl = (TerrainControl)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
+    typeof(TerrainControl));
+typeof(WorldControl).GetField("<Terrain>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(castleWorld, castleTerrainControl);
+var castleTerrain = new TerrainData { Attributes = new TerrainAttribute() };
+typeof(TerrainControl).GetField("_data", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(castleWorld.Terrain, castleTerrain);
+typeof(TerrainControl).GetField("_physics", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(castleWorld.Terrain, new TerrainPhysics(castleTerrain, null));
+var bridgeTile = new Vector2(13, 70);
+var gateTile = new Vector2(13, 76);
+castleWorld.Terrain.ApplyAttributeChange(TWFlags.NoGround, false, [(13, 70, 15, 75)]);
+castleWorld.Terrain.ApplyAttributeChange(TWFlags.NoMove, false, [(13, 76, 15, 79)]);
+Check(!castleWorld.IsWalkable(bridgeTile) && !castleWorld.IsWalkable(gateTile),
+    "Blood Castle bridge and gate both block movement while closed");
+castleWorld.Terrain.ApplyAttributeChange(TWFlags.NoGround, true, [(13, 70, 15, 75)]);
+Check(castleWorld.IsWalkable(bridgeTile) && !castleWorld.IsWalkable(gateTile),
+    "Opening the bridge does not also clear the gate");
 
 // AF/01 ChaosCastleEnterResult and 0x93 score packets must reach their handlers.
 await Route(C1(0xAF, 0x01, 2));

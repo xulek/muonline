@@ -202,6 +202,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     }
 
                     int changed = world.Terrain.ApplyAttributeChange(flag, remove, areas);
+                    if (remove && flag == TWFlags.NoGround && changed > 0)
+                        Client.Main.Objects.Worlds.BloodCastle.BloodCastleObject.BeginBridgeOpening(world);
                     _logger.LogInformation(
                         "Terrain attribute {Flag} {Action} on {Areas} area(s), {Changed} tile(s) changed.",
                         flag, remove ? "removed" : "added", areas.Count, changed);
