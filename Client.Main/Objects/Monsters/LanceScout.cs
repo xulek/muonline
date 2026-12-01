@@ -10,6 +10,8 @@ namespace Client.Main.Objects.Monsters
     [NpcInfo(311, "Lance Scout")]
     public class LanceScout : SoundMonsterObject
     {
+        protected virtual string ModelPath => "Monster/Monster98.bmd";
+
         protected override string DeathSoundPath => "Sound/w35/ww_s1_death.wav";
 
         protected override string GetMoveSoundPath() =>
@@ -24,7 +26,7 @@ namespace Client.Main.Objects.Monsters
 
         public override async Task Load()
         {
-            Model = await BMDLoader.Instance.Prepare($"Monster/Monster98.bmd");
+            Model = await BMDLoader.Instance.Prepare(ModelPath);
             await base.Load();
         }
     }

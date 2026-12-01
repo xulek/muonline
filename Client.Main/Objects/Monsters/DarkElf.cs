@@ -10,6 +10,8 @@ namespace Client.Main.Objects.Monsters
     [NpcInfo(340, "Dark Elf")]
     public class DarkElf : SoundMonsterObject
     {
+        protected virtual string ModelPath => "Monster/Monster127.bmd";
+
         protected override string AttackSoundPath => "Sound/w35/darkelf_at1.wav";
         protected override string DeathSoundPath => "Sound/w35/darkelf_death.wav";
 
@@ -30,7 +32,7 @@ namespace Client.Main.Objects.Monsters
 
         public override async Task Load()
         {
-            Model = await BMDLoader.Instance.Prepare($"Monster/Monster127.bmd");
+            Model = await BMDLoader.Instance.Prepare(ModelPath);
             await base.Load();
         }
     }

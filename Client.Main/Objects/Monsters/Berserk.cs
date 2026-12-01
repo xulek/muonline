@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 
 namespace Client.Main.Objects.Monsters
 {
+    [NpcInfo(435, "Berserk")]
     public class Berserk : SoundMonsterObject
     {
         protected override string AttackSoundPath => "Sound/w37/ber_attack-01.wav";
