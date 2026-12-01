@@ -970,10 +970,11 @@ Check(!CrywolfEventState.Active && CrywolfEventState.Heroes.Count == 0, "BD/00 E
           && InstancedEventHandler.DescribeIllusionTempleEnter(4) == "The Illusion Temple is full."
           && InstancedEventHandler.DescribeIllusionTempleEnter(7)!.Contains("Player killers"),
           "BF/00 shows the Illusion Temple refusals the server does not explain");
-    Check(await RouteCounting(C1(0xBF, 0x02, 1, 0x00, 0xD2, 0, 0x42, 0x00, 0x43, 0x00)) == 1
+    Check(await RouteCounting(C1(0xBF, 0x02, 1, 0x00, 0xD2, 0, 0x42, 0x00, 0x43, 0x00)) == 2
+          && await RouteCounting(C1(0xBF, 0x02, 0, 0x00, 0xD2, 0, 0x42, 0x00, 0x43, 0x00)) == 1
           && await RouteCounting(C1(0xBF, 0x02, 0, 0x00, 0xD2, 0, 0x77, 0x00, 0x43, 0x00)) == 0
           && InstancedEventHandler.IllusionTempleSkillName(210) == "Order of Protection",
-          "BF/02 reports the own skill usage result only");
+          "BF/02 schedules visuals only after a successful cast and reports the own result");
     byte[] NpcWindow(NpcWindowResponse.NpcWindow window, byte extra = 0)
     {
         var data = new byte[NpcWindowResponse.Length];
@@ -990,8 +991,8 @@ Check(!CrywolfEventState.Active && CrywolfEventState.Heroes.Count == 0, "BD/00 E
     Check(temples.ButtonText(1) == "TEMPLE 1 (1)" && temples.ButtonText(6) == "TEMPLE 6 (6)", "BF/03 shows the players per temple in the entry dialog");
     await Route(C1(0xBF, 0x00, 0));
     Check(!temples.Visible, "BF/00 success closes the Illusion Temple entry dialog");
-    Check(await RouteCounting(C1(0xBF, 0x07, 0x00, 0xD3, 0x42, 0x00)) == 1 && await RouteCounting(C1(0xBF, 0x07, 0x00, 0xD3, 0x50, 0x00)) == 0,
-          "BF/07 reports a skill that wore off on the own character");
+    Check(await RouteCounting(C1(0xBF, 0x07, 0x00, 0xD3, 0x42, 0x00)) == 2 && await RouteCounting(C1(0xBF, 0x07, 0x00, 0xD3, 0x50, 0x00)) == 1,
+          "BF/07 clears the visual for either target and reports expiry on the own character");
     Check(InstancedEventHandler.DescribeDoppelgangerEnter(2)!.Contains("commenced") && InstancedEventHandler.DescribeDoppelgangerEnter(4) == null
           && InstancedEventHandler.DescribeDoppelgangerEnter(3)!.Contains("Outlaw"),
           "BF/0E shows the Doppelganger refusals");
@@ -1060,6 +1061,11 @@ Check(!CrywolfEventState.Active && CrywolfEventState.Heroes.Count == 0, "BD/00 E
           "DoppelgangerEnterRequest bytes");
     Check(Written(8, d => CharacterService.WriteIllusionTempleEnterRequest(d, 3, 0xFF)).SequenceEqual(new byte[] { 0xC1, 6, 0xBF, 0x00, 3, 0xFF }),
           "IllusionTempleEnterRequest bytes");
+    Check(Written(9, d => CharacterService.WriteIllusionTempleSkillRequest(d, 211, 0x9245, 6)).SequenceEqual(new byte[] { 0xC1, 9, 0xBF, 0x02, 0, 211, 0x12, 0x45, 6 }),
+          "Illusion Temple sends a full masked target ID in big-endian order");
+    Check(IllusionTempleSkillBar.CanAfford(210, 5) && !IllusionTempleSkillBar.CanAfford(212, 5)
+          && IllusionTempleSkillBar.CanAfford(212, 10) && IllusionTempleSkillBar.NeedsTarget(211),
+          "Illusion Temple uses OpenMU's skill costs and targeted skills");
     Check(Written(8, d => CharacterService.WriteLuckyCoinCountRequest(d)).SequenceEqual(new byte[] { 0xC1, 4, 0xBF, 0x0B })
           && Written(8, d => CharacterService.WriteLuckyCoinRegistrationRequest(d)).SequenceEqual(new byte[] { 0xC1, 4, 0xBF, 0x0C }),
           "LuckyCoinCount/RegistrationRequest bytes");
@@ -1073,6 +1079,23 @@ Check(!CrywolfEventState.Active && CrywolfEventState.Heroes.Count == 0, "BD/00 E
     var missed = router.GetUnhandledPacketCounts().Keys.Where(k => mine.Contains((k.Code, k.SubCode))).ToList();
     Check(missed.Count == 0, "Event map and event item packets were routed", string.Join(", ", missed.Select(k => $"{k.Code:X2}-{k.SubCode:X2}")));
 }
+
+// OpenMU's map and event definitions supply these IDs. All must resolve in the
+// same registry used to instantiate incoming NPC and monster scope entries.
+foreach (ushort id in new ushort[] { 314, 315, 316, 317, 409, 410, 411, 412, 434, 435, 436, 437, 438, 439, 440 })
+{
+    Check(NpcDatabase.TryGetNpcType(id, out var type) && Activator.CreateInstance(type) is MonsterObject,
+        $"New event monster {id} can be created from its server ID");
+}
+
+foreach (ushort id in new ushort[] { 220, 380, 381, 382, 383, 384, 415, 417, 452, 453, 467, 468, 469, 470, 471, 472, 473, 474, 475, 478, 522, 545, 546, 547 })
+{
+    Check(NpcDatabase.TryGetNpcType(id, out var type) && Activator.CreateInstance(type) is Client.Main.Objects.NPCS.TalkNpc,
+        $"New NPC {id} can be created from its server ID");
+}
+Check(new Client.Main.Objects.NPCS.Delgado().ModelPath == "NPC/npc_mulyak.bmd" &&
+      new Client.Main.Objects.NPCS.CastleGuard().ModelPath == "Monster/Monster78.bmd",
+      "Delgado and the Land of Trials guard use the models from SourceMain5.2");
 
 var unhandled = router.GetUnhandledPacketCounts();
 Check(unhandled.Count == 0, "All event packets were routed to a handler", string.Join(", ", unhandled.Select(u => $"{u.Key.Code:X2}-{u.Key.SubCode:X2}")));

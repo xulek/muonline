@@ -15,7 +15,6 @@ namespace Client.Main.Objects.Effects.Skills
     public static class SkillVisualEffectRegistry
     {
         private static readonly Dictionary<ushort, ISkillVisualEffect> _effects = new();
-        private static readonly Dictionary<ushort, ushort> _masterSkillReplaces = new();
         private static readonly ILogger? _logger;
         private static bool _initialized;
 
@@ -35,7 +34,6 @@ namespace Client.Main.Objects.Effects.Skills
 
             _initialized = true;
             DiscoverEffects();
-            BuildMasterSkillFallbacks();
         }
 
         /// <summary>
@@ -136,7 +134,7 @@ namespace Client.Main.Objects.Effects.Skills
                 if (_effects.TryGetValue(current, out factory!))
                     return true;
 
-                if (!_masterSkillReplaces.TryGetValue(current, out ushort replaced) || replaced == current)
+                if (!SkillDatabase.TryGetMasterSkillReplacement(current, out ushort replaced))
                     break;
 
                 current = replaced;
@@ -144,15 +142,6 @@ namespace Client.Main.Objects.Effects.Skills
 
             factory = null!;
             return false;
-        }
-
-        private static void BuildMasterSkillFallbacks()
-        {
-            foreach (var entry in ServerMasterSkills.All)
-            {
-                if (entry.Replaced != 0)
-                    _masterSkillReplaces[entry.Number] = entry.Replaced;
-            }
         }
 
         private static void DiscoverEffects()

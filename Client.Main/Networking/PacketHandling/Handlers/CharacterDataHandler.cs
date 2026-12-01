@@ -1330,12 +1330,18 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             return Task.CompletedTask;
         }
 
+        [PacketHandler(0x4A, PacketRouter.NoSubCode)] // RageAttack
+        public Task HandleRageAttackAsync(Memory<byte> packet) =>
+            _targetVersion == TargetProtocolVersion.Season6 && packet.Length == RageAttack.Length
+                ? HandleSkillAnimationAsync(packet)
+                : Task.CompletedTask;
+
         [PacketHandler(0x19, PacketRouter.NoSubCode)] // SkillAnimation (Targeted)
         public Task HandleSkillAnimationAsync(Memory<byte> packet)
         {
             try
             {
-                var skillAnim = new SkillAnimation(packet);
+                SkillAnimation skillAnim = packet;
                 ushort playerId = skillAnim.PlayerId;
                 ushort skillId = skillAnim.SkillId;
                 ushort targetId = skillAnim.TargetId;
@@ -1712,6 +1718,11 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     monster.ApplyAreaAttack(skillId, targetPosition.Value, now, rotation.Value / 255f * 360f);
                 else
                     monster.ApplyTargetedAttack(skillId, targetId, now, target);
+
+                // Monster-only skill visuals; other monster skills keep their per-monster attack effects.
+                if (skillId == Objects.Effects.Skills.DoppelgangerSelfExplosionSkillEffect.SkillId)
+                    Objects.Effects.Skills.SkillVisualEffectRegistry.SpawnInWorld(skillId,
+                        new Objects.Effects.Skills.SkillEffectContext { Caster = monster, TargetId = targetId, SkillId = skillId, World = world }, world);
                 return;
             }
 

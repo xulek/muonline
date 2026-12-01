@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Client.Data.ATT;
 using Client.Main.Controls;
+using Client.Main.Controls.UI.Game;
 using Client.Main.Controls.UI.Game.Hud;
 using Client.Main.Controls.UI.Game.Skills;
 using Client.Main.Core.Utilities;
@@ -114,6 +115,13 @@ namespace Client.Main.Scenes
 
             if (IsMouseOverUi())
                 return;
+
+            if (rightJustPressed && IllusionTempleSkillBar.Instance is { Visible: true, ArmedSkill: > 0 } templeBar)
+            {
+                TryCastIllusionTempleSkill(templeBar.ArmedSkill);
+                _scene.SetMouseInputConsumed();
+                return;
+            }
 
             // Allow continuous skill usage while holding right mouse button
             // The cooldown system (TryConsumeSkillDelay) will rate-limit the casting
@@ -764,6 +772,45 @@ namespace Client.Main.Scenes
             }
 
             return target != null && UseSkillOnTarget(skill, target);
+        }
+
+        internal void TryCastIllusionTempleSkill(ushort skill)
+        {
+            var bar = IllusionTempleSkillBar.Instance;
+            var hud = InstancedEventHud.Instance;
+            var network = MuGame.Network;
+            var hero = _scene.Hero;
+            var state = network?.GetCharacterState();
+            if (hero == null || hero.IsDead || state == null ||
+                !IllusionTempleSkillBar.IsShown(hud.Mode, state.MapId) ||
+                !IllusionTempleSkillBar.CanAfford(skill, hud.SkillPoints))
+            {
+                bar.ArmedSkill = 0;
+                return;
+            }
+
+            ushort targetId = state.Id;
+            byte distance = 0;
+            if (IllusionTempleSkillBar.NeedsTarget(skill))
+            {
+                var target = GetHoveredSkillTarget();
+                if (_scene.MouseHoverObject is PlayerObject player && player != hero &&
+                    !player.IsDead && player.World == _scene.World)
+                    target = player;
+
+                if (target == null)
+                {
+                    bar.ArmedSkill = skill;
+                    return;
+                }
+
+                hero.FaceTowardsObject(target, immediate: true);
+                targetId = target.NetworkId;
+                distance = (byte)Math.Min(byte.MaxValue, Vector2.Distance(hero.Location, target.Location));
+            }
+
+            bar.ArmedSkill = 0;
+            _ = network.GetCharacterService().SendIllusionTempleSkillRequestAsync(skill, targetId, distance);
         }
 
         private bool UseSelfSkill(Core.Client.SkillEntryState skill, PlayerObject hero)

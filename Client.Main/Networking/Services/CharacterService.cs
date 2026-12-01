@@ -2108,6 +2108,21 @@ namespace Client.Main.Networking.Services
             return IllusionTempleEnterRequestRef.Length;
         }
 
+        public const int IllusionTempleSkillRequestLength = 9;
+
+        // The 0.11.0 packet definition omits the opcode. OpenMU reads both IDs in big-endian order.
+        public static int WriteIllusionTempleSkillRequest(Span<byte> span, ushort skill, ushort targetId, byte distance)
+        {
+            span[0] = 0xC1;
+            span[1] = IllusionTempleSkillRequestLength;
+            span[2] = 0xBF;
+            span[3] = 0x02;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(span[4..], skill);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(span[6..], (ushort)(targetId & 0x7FFF));
+            span[8] = distance;
+            return IllusionTempleSkillRequestLength;
+        }
+
         /// <summary>LuckyCoinCountRequest (0xBF/0x0B).</summary>
         public static int WriteLuckyCoinCountRequest(Span<byte> span)
         {
@@ -2141,6 +2156,9 @@ namespace Client.Main.Networking.Services
 
         public Task<bool> SendIllusionTempleEnterRequestAsync(byte temple, byte ticketSlot = 0xFF)
             => SendSimplePacketAsync("illusion temple enter request", () => WriteIllusionTempleEnterRequest(GetClearedPacketMemory(IllusionTempleEnterRequestRef.Length).Span, temple, ticketSlot));
+
+        public Task<bool> SendIllusionTempleSkillRequestAsync(ushort skill, ushort targetId, byte distance)
+            => SendSimplePacketAsync("illusion temple skill request", () => WriteIllusionTempleSkillRequest(GetClearedPacketMemory(IllusionTempleSkillRequestLength).Span, skill, targetId, distance));
 
         public Task<bool> SendLuckyCoinCountRequestAsync()
             => SendSimplePacketAsync("lucky coin count request", () => WriteLuckyCoinCountRequest(GetClearedPacketMemory(LuckyCoinCountRequestRef.Length).Span));

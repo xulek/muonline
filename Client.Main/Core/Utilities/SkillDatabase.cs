@@ -19,6 +19,12 @@ namespace Client.Main.Core.Utilities
 
         /// <summary>Lookup cache: SkillId → skill definition.</summary>
         private static Dictionary<int, SkillBMD> _skillDefinitions = [];
+        private static readonly Lazy<Dictionary<ushort, ushort>> MasterSkillReplacements = new(() =>
+            ServerMasterSkills.All.Where(e => e.Replaced != 0 && e.Replaced != e.Number)
+                .ToDictionary(e => e.Number, e => e.Replaced));
+
+        internal static bool TryGetMasterSkillReplacement(ushort skillId, out ushort replacement) =>
+            MasterSkillReplacements.Value.TryGetValue(skillId, out replacement);
 
         public static async Task Initialize()
         {
@@ -71,8 +77,18 @@ namespace Client.Main.Core.Utilities
         /// Gets animation ID for skill by skill ID.
         /// Returns -1 if no specific animation.
         /// </summary>
-        public static int GetSkillAnimation(int skillId) =>
-            SkillDefinitions.GetSkillAnimation(skillId);
+        public static int GetSkillAnimation(int skillId)
+        {
+            for (int depth = 0; depth < 4; depth++)
+            {
+                int animation = SkillDefinitions.GetSkillAnimation(skillId);
+                if (animation >= 0 || (uint)skillId > ushort.MaxValue ||
+                    !TryGetMasterSkillReplacement((ushort)skillId, out ushort replaced))
+                    return animation;
+                skillId = replaced;
+            }
+            return -1;
+        }
 
         /// <summary>
         /// Checks if skill is area type.

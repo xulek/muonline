@@ -289,6 +289,7 @@ namespace Client.Main.Scenes
             Controls.Add(DelgadoLuckyCoinWindow.Instance);
             Controls.Add(GoldenArcherWindow.Instance);
             Controls.Add(InstancedEventHud.Instance);
+            Controls.Add(IllusionTempleSkillBar.Instance);
             Controls.Add(InstancedEventResultWindow.Instance);
             Controls.Add(CastleSiegeHud.Instance);
             Controls.Add(CastleSiegeWindow.Instance);

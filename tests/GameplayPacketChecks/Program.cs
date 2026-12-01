@@ -626,6 +626,8 @@ Check(state.TryGetItemExpiration(25, out var end) && end == DateTimeOffset.FromU
 state.RemoveInventoryItem(25);
 Check(!state.TryGetItemExpiration(25, out _), "A removed period item does not leave an expiry on the slot");
 
+await Route([0xC3, 9, 0x4A, 0x01, 0x0E, 0, 0x42, 0x80, 0x43]);
+
 // Nothing of the above may end up as unhandled.
 var unhandled = router.GetUnhandledPacketCounts();
 Check(unhandled.Count == 0, "All packets were routed to a handler", string.Join(", ", unhandled.Select(u => $"{u.Key.Code:X2}-{u.Key.SubCode:X2}")));
