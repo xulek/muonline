@@ -10,6 +10,7 @@ using Client.Main.Controls.UI.Game;
 using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
 using Client.Main.Models;
+using Client.Main.Objects;
 using Client.Main.Objects.Effects;
 using Client.Main.Objects.Monsters;
 using Client.Main.Scenes;
@@ -112,25 +113,24 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0xD1, 0x06)] // KanturuMayaWideAreaAttack (S2C): cosmetic, 0 = storm, 1 = stone rain
         public Task HandleKanturuMayaWideAreaAttackAsync(Memory<byte> packet)
         {
-            if (packet.Length < 7) return Task.CompletedTask;
+            if (packet.Length < 7 || packet.Span[6] > 1) return Task.CompletedTask;
             bool storm = packet.Span[6] == 0;
             Logger.LogDebug("Maya wide-area attack: {Type}", storm ? "storm" : "stone rain");
             MuGame.ScheduleOnMainThread(() =>
             {
                 try
                 {
-                    // ponytail: only the Maya body attack animation; the storm / stone rain particles are not ported.
-                    int animated = 0;
-                    if (MuGame.Instance?.ActiveScene?.World is WorldControl world)
-                    {
-                        double now = MuGame.Instance.GameTime?.TotalGameTime.TotalSeconds ?? 0;
-                        var action = storm ? MonsterActionType.Attack1 : MonsterActionType.Attack2;
-                        foreach (var maya in world.Objects.OfType<Maya>().ToList())
-                            if (maya.ApplyMonsterSkill(action, 0, 0, now, null)) animated++;
-                    }
+                    if (MuGame.Instance?.ActiveScene?.World is not WalkableWorldControl { MapId: 39, Walker: { } hero } world)
+                        return;
 
-                    if (animated == 0)
-                        ShowSystemMessage(storm ? "Maya unleashes a storm!" : "Maya calls down a rain of stones!");
+                    double now = MuGame.Instance.GameTime?.TotalGameTime.TotalSeconds ?? 0;
+                    var action = storm ? MonsterActionType.Attack1 : MonsterActionType.Attack2;
+                    foreach (var maya in world.Objects.OfType<Maya>())
+                        maya.ApplyMonsterSkill(action, 0, 0, now, null);
+
+                    WorldObject effect = storm ? new MayaStormEffect(hero) : new MayaStoneRainEffect(hero);
+                    world.Objects.Add(effect);
+                    _ = effect.Load();
                 }
                 catch (Exception ex)
                 {

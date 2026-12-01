@@ -409,4 +409,26 @@ Check(Client.Main.Core.Utilities.SkillDatabase.GetSkillAnimation(326) == Client.
     "master Cyclone Strengthener uses the Cyclone animation");
 Check(Client.Main.Core.Utilities.SkillDatabase.GetSkillAnimation(328) == Client.Main.Core.Utilities.SkillDatabase.GetSkillAnimation(19),
     "master Falling Slash Strengthener uses the Falling Slash animation");
+{
+    var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+    var hero = new PlayerObject { NetworkId = 0x70 };
+    foreach (string name in new[] { "MayaStormEffect", "MayaStoneRainEffect" })
+    {
+        var type = typeof(PlayerObject).Assembly.GetType($"Client.Main.Objects.Effects.{name}")!;
+        var effect = (WorldObject)Activator.CreateInstance(type, hero, false)!;
+        var active = type.GetMethod("HasActiveContent", flags)!;
+        var tick = type.GetMethod("OnTick", flags)!;
+        type.GetMethod("OnStart", flags)!.Invoke(effect, null);
+        int ticks = 0;
+        while (ticks < 400 && (bool)active.Invoke(effect, null)!)
+        {
+            tick.Invoke(effect, new object[] { 1f });
+            ticks++;
+        }
+
+        Check(ticks is > 20 and < 400, $"{name} plays and expires without leaving its particles active");
+        effect.Dispose();
+        Check(effect.Status == GameControlStatus.Disposed, $"{name} disposes its render resources");
+    }
+}
 return failures == 0 ? 0 : 1;
