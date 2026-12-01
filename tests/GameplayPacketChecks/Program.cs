@@ -21,6 +21,7 @@ using Client.Main.Objects.Monsters;
 using Microsoft.Extensions.Logging.Abstractions;
 using MUnique.OpenMU.Network;
 using CharacterClassNumber = MUnique.OpenMU.Network.Packets.CharacterClassNumber;
+using FruitUsage = MUnique.OpenMU.Network.Packets.ClientToServer.ConsumeItemRequest.FruitUsage;
 
 var logs = NullLoggerFactory.Instance;
 var settings = new MuOnlineSettings { ProtocolVersion = "Season6" };
@@ -579,6 +580,14 @@ await Route(C1(0xF1, 0x00, 1, 0, 0x42, 0, 0, 0, 0, 0));
 await network.SendLoginRequestAsync("test", "example");
 Check(DrainLoginOutput().Length == firstLogin.Length && network.CurrentState == ClientConnectionState.Authenticating,
     "A new game-server session can authenticate after disconnecting");
+await network.GetCharacterService().SendConsumeItemRequestAsync(25, fruitUsage: FruitUsage.AddPoints);
+var addFruitPacket = DrainLoginOutput();
+Check(addFruitPacket is [0xC3, 6, 0x26, 25, 0, 0], "Fruit consumption requests adding points on right-click",
+    Convert.ToHexString(addFruitPacket));
+await network.GetCharacterService().SendConsumeItemRequestAsync(25, fruitUsage: FruitUsage.RemovePoints);
+var removeFruitPacket = DrainLoginOutput();
+Check(removeFruitPacket is [0xC3, 6, 0x26, 25, 0, 1], "Fruit consumption can request removing points",
+    Convert.ToHexString(removeFruitPacket));
 
 // Nothing of the above may end up as unhandled.
 var unhandled = router.GetUnhandledPacketCounts();

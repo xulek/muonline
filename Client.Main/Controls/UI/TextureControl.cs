@@ -69,7 +69,15 @@ namespace Client.Main.Controls.UI
                 return; // Do not attempt to load if path is invalid
             }
 
-            Texture = await TextureLoader.Instance.PrepareAndGetTexture(TexturePath);
+            // Discard a completed load if the control requested another texture in the meantime.
+            string path = TexturePath;
+            var texture = await TextureLoader.Instance.PrepareAndGetTexture(path);
+            if (!string.Equals(path, TexturePath, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            Texture = texture;
 
             if (Texture == null)
             {

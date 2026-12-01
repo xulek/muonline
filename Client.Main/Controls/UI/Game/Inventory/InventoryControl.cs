@@ -21,6 +21,7 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using MUnique.OpenMU.Network.Packets;
+using FruitUsage = MUnique.OpenMU.Network.Packets.ClientToServer.ConsumeItemRequest.FruitUsage;
 using Client.Main.Controls.UI;
 using Client.Main.Controls.UI.Ornate;
 
@@ -1666,6 +1667,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
                         return;
                     }
 
+                    if (TryUseFruit(_hoveredItem))
+                    {
+                        Scene?.SetMouseInputConsumed();
+                        return;
+                    }
+
                     if (_hoveredItem.Definition?.IsConsumable() == true)
                     {
                         if (_hoveredItem.Definition.IsUpgradeJewel())
@@ -3142,6 +3149,49 @@ namespace Client.Main.Controls.UI.Game.Inventory
         private Point GetSlotAtScreenPosition(Point screenPos)
         {
             return ItemGridRenderHelper.GetSlotAtScreenPosition(LayoutRectangle, _gridRect, Columns, Rows, INVENTORY_SQUARE_WIDTH, INVENTORY_SQUARE_HEIGHT, screenPos);
+        }
+
+        /// <summary>
+        /// The free equipment slot under the mouse, for items dropped from another window (vault, chaos machine),
+        /// or -1. Whether the item may be worn there is decided by the server.
+        /// </summary>
+        internal int GetFreeEquipSlotAtScreenPosition(Point screenPos)
+        {
+            if (!Visible) return -1;
+            int slot = GetEquipSlotAtScreenPosition(ToLayout(screenPos));
+            return slot >= 0 && !_equippedItems.ContainsKey((byte)slot) ? slot : -1;
+        }
+
+        private bool TryUseFruit(InventoryItem item)
+        {
+            if (item.Definition is not { Group: 13, Id: 15 } ||
+                _networkManager?.GetCharacterService() is not { } service)
+                return false;
+
+            var keyboard = MuGame.Instance.Keyboard;
+            bool remove = keyboard.IsKeyDown(Keys.LeftShift) || keyboard.IsKeyDown(Keys.RightShift);
+            byte slot = (byte)(InventorySlotOffsetConstant + item.GridPosition.Y * Columns + item.GridPosition.X);
+
+            void UseFruit()
+            {
+                var inventory = _networkManager.GetCharacterState().GetInventoryItems();
+                if (!inventory.TryGetValue(slot, out var current) || !current.AsSpan().SequenceEqual(item.RawData))
+                    return;
+
+                SoundController.Instance.PlayBuffer("Sound/pEatApple.wav");
+                _ = service.SendConsumeItemRequestAsync(slot, fruitUsage: remove ? FruitUsage.RemovePoints : FruitUsage.AddPoints);
+            }
+
+            if (remove)
+            {
+                RequestDialog.Show("Use this fruit to remove stat points?", onAccept: UseFruit,
+                    acceptText: "Remove", rejectText: "Cancel");
+            }
+            else
+            {
+                UseFruit();
+            }
+            return true;
         }
 
         private int GetEquipSlotAtScreenPosition(Point screenPos)

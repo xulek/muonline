@@ -768,7 +768,15 @@ namespace Client.Main.Controls.UI.Game
         private bool IsMouseOverDragArea(Point mousePos)
         {
             var header = Translate(new Rectangle(0, 0, ControlSize.X, HEADER_HEIGHT));
-            return header.Contains(mousePos);
+            if (!header.Contains(mousePos))
+                return false;
+
+            for (var hovered = Scene?.MouseHoverControl; hovered != null; hovered = hovered.Parent)
+            {
+                if (hovered == this)
+                    return true;
+            }
+            return Scene?.MouseHoverControl == null;
         }
 
         private void HandleMouseInput(Point mousePos, bool leftJustPressed)
@@ -809,7 +817,7 @@ namespace Client.Main.Controls.UI.Game
             int chance = _evaluation.SuccessRate;
             uint cost = _evaluation.RequiredZen;
 
-            string message = $"Proceed with mix?\\nChance: {chance}%\\nCost: {FormatZen(cost)} Zen\\n\\nFailure may destroy items.";
+            string message = $"Proceed with mix?\nChance: {chance}%\nCost: {FormatZen(cost)} Zen\n\nFailure may destroy items.";
 
             RequestDialog.Show(
                 message,
@@ -1331,6 +1339,11 @@ namespace Client.Main.Controls.UI.Game
                 }
                 dropped = true;
             }
+            else if (inventory != null && inventory.GetFreeEquipSlotAtScreenPosition(mousePos) is int equipSlot && equipSlot >= 0)
+            {
+                MoveItemToInventorySlot((byte)equipSlot, inventory);
+                dropped = true;
+            }
             else if (inventory != null && inventory.Visible && inventory.DisplayRectangle.Contains(mousePos))
             {
                 Point invSlot = inventory.GetSlotAtScreenPositionPublic(mousePos);
@@ -1389,11 +1402,16 @@ namespace Client.Main.Controls.UI.Game
 
         private void MoveItemToInventory(Point targetSlot, InventoryControl inventory)
         {
+            MoveItemToInventorySlot((byte)(InventoryControl.InventorySlotOffsetConstant +
+                                           (targetSlot.Y * InventoryControl.Columns) + targetSlot.X), inventory);
+        }
+
+        /// <summary>Moves the dragged item to an inventory slot; slots 0-11 put it on.</summary>
+        private void MoveItemToInventorySlot(byte toSlot, InventoryControl inventory)
+        {
             if (_draggedItem == null) return;
 
             byte fromSlot = (byte)(_draggedOriginalSlot.Y * Columns + _draggedOriginalSlot.X);
-            byte toSlot = (byte)(InventoryControl.InventorySlotOffsetConstant +
-                                 (targetSlot.Y * InventoryControl.Columns) + targetSlot.X);
 
             var svc = _networkManager?.GetCharacterService();
             var state = _networkManager?.GetCharacterState();

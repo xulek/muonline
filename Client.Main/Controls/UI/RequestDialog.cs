@@ -234,35 +234,33 @@ namespace Client.Main.Controls.UI
 
             float scale = _label.FontSize / Constants.BASE_FONT_SIZE;
             float maxWidth = BASE_BG_WIDTH - SIDE_PAD * 2;
-            var words = _rawText.Split(' ');
-            var sb = new StringBuilder();
-            var current = new StringBuilder();
-
-            foreach (var w in words)
+            // Explicit line breaks are kept; each paragraph is wrapped on its own.
+            var lines = new List<string>();
+            foreach (var paragraph in (_rawText ?? string.Empty).Replace("\r", string.Empty).Split('\n'))
             {
-                string test = (current.Length == 0) ? w : current + " " + w;
-                float tw = font.MeasureString(test).X * scale;
+                var current = new StringBuilder();
+                foreach (var w in paragraph.Split(' '))
+                {
+                    string test = (current.Length == 0) ? w : current + " " + w;
+                    float tw = font.MeasureString(test).X * scale;
 
-                if (tw <= maxWidth)
-                {
-                    current.Clear();
-                    current.Append(test);
+                    if (tw <= maxWidth || current.Length == 0)
+                    {
+                        current.Clear();
+                        current.Append(test);
+                    }
+                    else
+                    {
+                        lines.Add(current.ToString());
+                        current.Clear();
+                        current.Append(w);
+                    }
                 }
-                else
-                {
-                    if (sb.Length > 0) sb.Append('\n');
-                    sb.Append(current);
-                    current.Clear();
-                    current.Append(w);
-                }
-            }
-            if (current.Length > 0)
-            {
-                if (sb.Length > 0) sb.Append('\n');
-                sb.Append(current);
+
+                lines.Add(current.ToString());
             }
 
-            _label.Text = sb.ToString();
+            _label.Text = string.Join("\n", lines);
         }
 
         private static ButtonControl MakeButton(string text,

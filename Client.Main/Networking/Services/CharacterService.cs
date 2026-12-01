@@ -1279,7 +1279,8 @@ namespace Client.Main.Networking.Services
         /// <summary>
         /// Sends a consume item request packet to the server (potions, jewels, etc.).
         /// </summary>
-        public async Task SendConsumeItemRequestAsync(byte itemSlot, byte targetSlot = 0)
+        public async Task SendConsumeItemRequestAsync(byte itemSlot, byte targetSlot = 0,
+            ConsumeItemRequest.FruitUsage fruitUsage = default)
         {
             if (!_connectionManager.IsConnected)
             {
@@ -1293,7 +1294,7 @@ namespace Client.Main.Networking.Services
 
             try
             {
-                await _connectionManager.Connection.SendConsumeItemRequestAsync(itemSlot, targetSlot, default);
+                await _connectionManager.Connection.SendConsumeItemRequestAsync(itemSlot, targetSlot, fruitUsage);
 
                 _logger.LogInformation("Consume item request sent: ItemSlot={ItemSlot}, TargetSlot={TargetSlot}.", itemSlot, targetSlot);
             }
