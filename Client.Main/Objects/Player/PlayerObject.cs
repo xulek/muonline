@@ -121,8 +121,8 @@ namespace Client.Main.Objects.Player
         private const float FenrirSpeedExcellent = 19f;
         private const float CursedTempleQuicknessSpeedUnits = 20f;
 
-        private const float NpcInteractionRangeTiles = 4f;
         private const int NpcApproachSearchRadius = 6;
+        private static readonly Vector2[] NpcAdjacentTiles = { Vector2.UnitX, -Vector2.UnitX, Vector2.UnitY, -Vector2.UnitY };
         private ushort _pendingNpcNetworkId;
         private CancellationTokenSource _npcApproachCancellation;
 
@@ -3570,7 +3570,7 @@ namespace Client.Main.Objects.Player
             ClearPendingNpcInteraction();
 
             float distance = Vector2.Distance(Location, npc.Location);
-            if (distance <= NpcInteractionRangeTiles)
+            if (distance <= npc.InteractionRangeTiles)
                 return false;
 
             _pendingNpcNetworkId = npc.NetworkId;
@@ -3597,6 +3597,7 @@ namespace Client.Main.Objects.Player
                 start,
                 npcTile,
                 npcNetworkId,
+                npc.InteractionRangeTiles,
                 world,
                 cancellation);
         }
@@ -3605,6 +3606,7 @@ namespace Client.Main.Objects.Player
             Vector2 start,
             Vector2 npcTile,
             ushort npcNetworkId,
+            float interactionRange,
             WalkableWorldControl world,
             CancellationTokenSource cancellation)
         {
@@ -3612,7 +3614,7 @@ namespace Client.Main.Objects.Player
             try
             {
                 List<Vector2> path = await Pathfinding.RunBoundedAsync(
-                    ct => BuildNpcApproachPath(start, npcTile, world, ct),
+                    ct => BuildNpcApproachPath(start, npcTile, interactionRange, world, ct),
                     token).ConfigureAwait(false);
 
                 if (token.IsCancellationRequested)
@@ -3671,14 +3673,14 @@ namespace Client.Main.Objects.Player
             float distance = Vector2.Distance(Location, npc.Location);
             bool isMoving = IsMoving || (_currentPath?.Count ?? 0) > 0 || MovementIntent;
 
-            if (distance <= NpcInteractionRangeTiles && !isMoving)
+            if (distance <= npc.InteractionRangeTiles && !isMoving)
             {
                 ClearPendingNpcInteraction();
                 npc.ExecuteInteraction();
                 return;
             }
 
-            if (!isMoving && distance > NpcInteractionRangeTiles)
+            if (!isMoving && distance > npc.InteractionRangeTiles)
             {
                 ClearPendingNpcInteraction();
             }
@@ -3709,6 +3711,7 @@ namespace Client.Main.Objects.Player
         private static List<Vector2> BuildNpcApproachPath(
             Vector2 start,
             Vector2 npcTile,
+            float interactionRange,
             WalkableWorldControl world,
             CancellationToken cancellationToken)
         {
@@ -3716,15 +3719,18 @@ namespace Client.Main.Objects.Player
                 return null;
 
             var directPath = Pathfinding.FindPath(start, npcTile, world, cancellationToken);
+            if (interactionRange == 0f)
+                return directPath;
+
             if (directPath != null && directPath.Count > 0)
             {
                 TrimPathBeforeNpc(directPath, npcTile);
-                if (directPath.Count > 0)
+                if (directPath.Count > 0 && Vector2.Distance(directPath[^1], npcTile) <= interactionRange)
                     return directPath;
             }
 
-            var nearbyPath = FindPathToNearbyNpcTile(start, npcTile, world, cancellationToken);
-            if (nearbyPath != null && nearbyPath.Count > 0)
+            var nearbyPath = FindPathToNearbyNpcTile(start, npcTile, interactionRange, world, cancellationToken);
+            if (interactionRange == 1f || (nearbyPath != null && nearbyPath.Count > 0))
                 return nearbyPath;
 
             var fallback = BuildDirectPathUntilBlocked(start, npcTile, world);
@@ -3742,9 +3748,21 @@ namespace Client.Main.Objects.Player
         private static List<Vector2> FindPathToNearbyNpcTile(
             Vector2 start,
             Vector2 npcTile,
+            float interactionRange,
             WalkableWorldControl world,
             CancellationToken cancellationToken)
         {
+            if (interactionRange == 1f)
+            {
+                foreach (var direction in NpcAdjacentTiles)
+                {
+                    if (TryFindPathToCandidate(start, npcTile + direction, world, cancellationToken, out var path))
+                        return path;
+                }
+
+                return null;
+            }
+
             for (int radius = 1; radius <= NpcApproachSearchRadius; radius++)
             {
                 if (cancellationToken.IsCancellationRequested)

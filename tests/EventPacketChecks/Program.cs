@@ -1063,6 +1063,8 @@ Check(!CrywolfEventState.Active && CrywolfEventState.Heroes.Count == 0, "BD/00 E
           "IllusionTempleEnterRequest bytes");
     Check(Written(9, d => CharacterService.WriteIllusionTempleSkillRequest(d, 211, 0x9245, 6)).SequenceEqual(new byte[] { 0xC1, 9, 0xBF, 0x02, 0, 211, 0x12, 0x45, 6 }),
           "Illusion Temple sends a full masked target ID in big-endian order");
+    Check(Written(6, d => CharacterService.WriteCrywolfContractRequest(d, 0x9234)).SequenceEqual(new byte[] { 0xC1, 6, 0xBD, 0x03, 0x12, 0x34 }),
+          "Crywolf contracts the altar by its network ID in big-endian order");
     Check(IllusionTempleSkillBar.CanAfford(210, 5) && !IllusionTempleSkillBar.CanAfford(212, 5)
           && IllusionTempleSkillBar.CanAfford(212, 10) && IllusionTempleSkillBar.NeedsTarget(211),
           "Illusion Temple uses OpenMU's skill costs and targeted skills");
@@ -1096,6 +1098,28 @@ foreach (ushort id in new ushort[] { 220, 380, 381, 382, 383, 384, 415, 417, 452
 Check(new Client.Main.Objects.NPCS.Delgado().ModelPath == "NPC/npc_mulyak.bmd" &&
       new Client.Main.Objects.NPCS.CastleGuard().ModelPath == "Monster/Monster78.bmd",
       "Delgado and the Land of Trials guard use the models from SourceMain5.2");
+
+foreach (ushort id in new ushort[] { 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 426, 427 })
+{
+    bool matches = NpcDatabase.TryGetNpcType(id, out var type) &&
+        Activator.CreateInstance(type) is ChaosCastleMonster monster &&
+        (id % 2 == 0
+            ? monster.ModelPath == "Monster/Monster71.bmd" && monster.Children.Count == 2
+            : monster.ModelPath is "Monster/Monster72.bmd" or "Monster/Monster73.bmd" && monster.Children.Count == 1);
+    Check(matches, $"Chaos Castle {id} uses the SourceMain5.2 model for its combat role");
+}
+
+Check(NpcDatabase.TryGetNpcType(200, out var ballType) && Activator.CreateInstance(ballType) is SoccerBall { Scale: 1.8f },
+      "The soccer ball appears in scope as an attackable monster");
+var approach = typeof(Client.Main.Objects.Player.PlayerObject).GetMethod("BuildNpcApproachPath", BindingFlags.Static | BindingFlags.NonPublic)!;
+Vector2 objectiveTile = new(25, 80);
+List<Vector2>? PathToObjective(float range) => (List<Vector2>?)approach.Invoke(
+    null, new object[] { new Vector2(18, 83), objectiveTile, range, castleWorld, CancellationToken.None });
+var altarPath = PathToObjective(0f);
+var crownPath = PathToObjective(1f);
+Check(altarPath is { Count: > 0 } && altarPath[^1] == objectiveTile, "An altar approach ends on the exact contract tile");
+Check(crownPath is { Count: > 0 } && Vector2.Distance(crownPath[^1], objectiveTile) == 1,
+      "A crown approach stops one tile from the capture point");
 
 var unhandled = router.GetUnhandledPacketCounts();
 Check(unhandled.Count == 0, "All event packets were routed to a handler", string.Join(", ", unhandled.Select(u => $"{u.Key.Code:X2}-{u.Key.SubCode:X2}")));

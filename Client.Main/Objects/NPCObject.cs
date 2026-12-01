@@ -112,6 +112,8 @@ namespace Client.Main.Objects
             HandleClick();
         }
 
+        internal virtual float InteractionRangeTiles => 4f;
+
         internal void ExecuteInteraction()
         {
             HandleClick();

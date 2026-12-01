@@ -2123,6 +2123,12 @@ namespace Client.Main.Networking.Services
             return IllusionTempleSkillRequestLength;
         }
 
+        public static int WriteCrywolfContractRequest(Span<byte> span, ushort altarId)
+        {
+            _ = new CrywolfContractRequestRef(span) { StatueId = (ushort)(altarId & 0x7FFF) };
+            return CrywolfContractRequestRef.Length;
+        }
+
         /// <summary>LuckyCoinCountRequest (0xBF/0x0B).</summary>
         public static int WriteLuckyCoinCountRequest(Span<byte> span)
         {
@@ -2159,6 +2165,9 @@ namespace Client.Main.Networking.Services
 
         public Task<bool> SendIllusionTempleSkillRequestAsync(ushort skill, ushort targetId, byte distance)
             => SendSimplePacketAsync("illusion temple skill request", () => WriteIllusionTempleSkillRequest(GetClearedPacketMemory(IllusionTempleSkillRequestLength).Span, skill, targetId, distance));
+
+        public Task<bool> SendCrywolfContractRequestAsync(ushort altarId)
+            => SendSimplePacketAsync("Crywolf altar contract", () => WriteCrywolfContractRequest(GetClearedPacketMemory(CrywolfContractRequestRef.Length).Span, altarId));
 
         public Task<bool> SendLuckyCoinCountRequestAsync()
             => SendSimplePacketAsync("lucky coin count request", () => WriteLuckyCoinCountRequest(GetClearedPacketMemory(LuckyCoinCountRequestRef.Length).Span));
