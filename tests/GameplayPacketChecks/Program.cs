@@ -19,12 +19,16 @@ using Client.Main.Core.Utilities;
 using Client.Main.Data;
 using Client.Main.Networking;
 using Client.Main.Networking.PacketHandling;
+using Client.Main.Networking.Services;
 using Client.Main.Objects;
 using Client.Main.Objects.Monsters;
 using Microsoft.Extensions.Logging.Abstractions;
 using MUnique.OpenMU.Network;
 using CharacterClassNumber = MUnique.OpenMU.Network.Packets.CharacterClassNumber;
 using FruitUsage = MUnique.OpenMU.Network.Packets.ClientToServer.ConsumeItemRequest.FruitUsage;
+using ItemStorageKind = MUnique.OpenMU.Network.Packets.ItemStorageKind;
+using LahapJewelMixRequest = MUnique.OpenMU.Network.Packets.ClientToServer.LahapJewelMixRequest;
+using NpcWindowResponse = MUnique.OpenMU.Network.Packets.ServerToClient.NpcWindowResponse;
 
 var logs = NullLoggerFactory.Instance;
 var settings = new MuOnlineSettings { ProtocolVersion = "Season6" };
@@ -235,6 +239,46 @@ Check(state.CraftingPreview == null, "Changing the mix box invalidates the previ
 await Route(C1(0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0));
 Check(state.CraftingPreview == null, "88 zero mix type is the server's no-match marker");
 state.ClearChaosMachineItems();
+
+{
+    var window = new byte[NpcWindowResponse.Length];
+    _ = new NpcWindowResponse(window) { Window = NpcWindowResponse.NpcWindow.Lahap };
+    await Route(window);
+    Check(LahapJewelMixControl.Instance.Visible, "Lahap's NPC response opens the jewel bundle window");
+    LahapJewelMixControl.Instance.CloseWindow();
+
+    var request = new byte[7];
+    CharacterService.WriteLahapJewelMixRequest(request, LahapJewelMixRequest.MixType.Mix,
+        LahapJewelMixRequest.ItemType.JewelOfHarmony, LahapJewelMixRequest.StackSize.Thirty, 0);
+    Check(request.SequenceEqual(new byte[] { 0xC1, 7, 0xBC, 0, 6, 2, 0 }),
+          "Lahap combines thirty jewels using the server's bundle and quantity IDs");
+    CharacterService.WriteLahapJewelMixRequest(request, LahapJewelMixRequest.MixType.Unmix,
+        LahapJewelMixRequest.ItemType.JewelOfBless, LahapJewelMixRequest.StackSize.Ten, 93);
+    Check(request.SequenceEqual(new byte[] { 0xC1, 7, 0xBC, 1, 0, 0, 93 }),
+          "Lahap unpacks the specified inventory slot");
+}
+
+// Season 6 uses a dedicated storage kind for the Seed Researcher, even though its items use the mix grid.
+{
+    var window = new byte[NpcWindowResponse.Length];
+    _ = new NpcWindowResponse(window) { Window = NpcWindowResponse.NpcWindow.SeedResearcher };
+    await Route(window);
+    var mixWindow = ChaosMixControl.Instance;
+    Check(mixWindow.Visible && mixWindow.StorageKind == ItemStorageKind.SeedMountCrafting,
+          "The Seed Researcher opens its own crafting storage");
+    Check(ChaosMixControl.MixWindows[NpcWindowResponse.NpcWindow.SeedResearcher].Groups
+          .SelectMany(MixRecipeDatabase.GetRecipes).Select(recipe => recipe.MixId).ToHashSet().SetEquals([44, 45]),
+          "The Seed Researcher uses the stock mount and removal recipes");
+
+    byte[] itemData = [0xE0, 0x0D, 0, 10, 0];
+    state.AddOrUpdateInventoryItem(45, itemData);
+    state.StashPendingInventoryMove(45, 45);
+    await Route(C1([0x24, (byte)ItemStorageKind.SeedMountCrafting, 1, .. itemData]));
+    Check(state.GetInventoryItems().All(item => item.Key != 45) && state.GetChaosMachineItems().Any(item => item.Key == 1),
+          "A confirmed seed storage move updates the mix grid instead of writing to inventory slot 1");
+    mixWindow.Hide();
+    state.ClearChaosMachineItems();
+}
 dispatcher.ProcessPending();
 
 // F3/51 MasterCharacterLevelUpdate (normal, 20 bytes): level 7, +1 point, 5 points, max HP 1234.

@@ -1852,11 +1852,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     var svc = _networkManager.GetCharacterService();
                     var raw = item.RawData ?? Array.Empty<byte>();
                     var state = _networkManager.GetCharacterState();
+                    var storageKind = chaos.StorageKind;
                     state.StashPendingInventoryMove(slotIndex, slotIndex);
 
                     _ = Task.Run(async () =>
                     {
-                        await svc.SendStorageItemMoveAsync(ItemStorageKind.Inventory, slotIndex, ItemStorageKind.ChaosMachine, toSlot, _networkManager.TargetVersion, raw);
+                        await svc.SendStorageItemMoveAsync(ItemStorageKind.Inventory, slotIndex, storageKind, toSlot, _networkManager.TargetVersion, raw);
                         await Task.Delay(1200);
                         if (_networkManager != null && state.IsInventoryMovePending(slotIndex, slotIndex))
                         {

@@ -228,13 +228,17 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         scene?.InventoryControl?.Show();
                     });
                 }
-                else if (resp.Window == NpcWindowResponse.NpcWindow.ChaosMachine)
+                else if (resp.Window == NpcWindowResponse.NpcWindow.Lahap)
+                {
+                    MuGame.ScheduleOnMainThread(LahapJewelMixControl.Instance.ShowWindow);
+                }
+                else if (ChaosMixControl.MixWindows.TryGetValue(resp.Window, out var mixWindow))
                 {
                     _characterState.ClearChaosMachineItems();
                     MuGame.ScheduleOnMainThread(() =>
                     {
                         var chaos = ChaosMixControl.Instance;
-                        chaos.Show();
+                        chaos.Show(mixWindow);
 
                         var scene = MuGame.Instance?.ActiveScene as GameScene;
                         scene?.InventoryControl?.Show();

@@ -138,8 +138,10 @@ namespace Client.Main.Core.Utilities
         }
 
         public static ChaosMixEvaluation EvaluateChaosMachine(IReadOnlyList<InventoryItem> items)
+            => Evaluate(items, GetChaosMachineRecipes());
+
+        public static ChaosMixEvaluation Evaluate(IReadOnlyList<InventoryItem> items, IReadOnlyList<MixRecipe> recipes)
         {
-            var recipes = GetChaosMachineRecipes();
             if (recipes.Count == 0)
             {
                 return new ChaosMixEvaluation();

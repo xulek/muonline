@@ -49,6 +49,12 @@ namespace Client.Main.Scenes
                 }
             }
 
+            if (LahapJewelMixControl.Instance.Visible)
+            {
+                LahapJewelMixControl.Instance.CloseWindow();
+                npcClosed = true;
+            }
+
             // Any other NPC conversation the server still considers open (dialogs without a window,
             // guild master dialog, ...) ends when the hero walks away, as in the original client.
             if (!npcClosed && MuGame.Network?.GetCharacterService()?.IsNpcDialogOpen == true)
@@ -71,6 +77,9 @@ namespace Client.Main.Scenes
 
         public void OnHeroTookDamage(object sender, EventArgs e)
         {
+            if (LahapJewelMixControl.Instance.Visible)
+                LahapJewelMixControl.Instance.CloseWindow();
+
             if (VaultControl.Instance.Visible)
             {
                 _logger?.LogInformation("Hero took damage, closing Vault (storage) window.");

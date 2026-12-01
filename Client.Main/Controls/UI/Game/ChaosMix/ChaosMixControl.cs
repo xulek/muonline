@@ -102,6 +102,36 @@ namespace Client.Main.Controls.UI.Game
 
         private static ChaosMixControl _instance;
 
+        public sealed record MixWindow(string Title, ItemStorageKind StorageKind, params MixInventoryType[] Groups);
+
+        private static readonly MixWindow Goblin = new("CHAOS MIX", ItemStorageKind.ChaosMachine,
+            MixInventoryType.GoblinNormal, MixInventoryType.GoblinChaosItem, MixInventoryType.GoblinAdd380);
+
+        public static readonly IReadOnlyDictionary<NpcWindowResponse.NpcWindow, MixWindow> MixWindows =
+            new Dictionary<NpcWindowResponse.NpcWindow, MixWindow>
+            {
+                [NpcWindowResponse.NpcWindow.ChaosMachine] = Goblin,
+                [NpcWindowResponse.NpcWindow.PetTrainer] = new("PET TRAINER", ItemStorageKind.PetTrainer, MixInventoryType.Trainer),
+                [NpcWindowResponse.NpcWindow.ElphisRefinery] = new("HARMONY REFINERY", ItemStorageKind.Refinery, MixInventoryType.Elpis),
+                [NpcWindowResponse.NpcWindow.RefineStoneMaking] = new("REFINE STONE", ItemStorageKind.Smelting, MixInventoryType.Osbourne),
+                [NpcWindowResponse.NpcWindow.RemoveJohOption] = new("RESTORE ITEM", ItemStorageKind.ItemRestore, MixInventoryType.Jerridon),
+                [NpcWindowResponse.NpcWindow.ChaosCardCombination] = new("CHAOS CARD", ItemStorageKind.ChaosCardMaster, MixInventoryType.ChaosCard),
+                [NpcWindowResponse.NpcWindow.CherryBlossomBranchesAssembly] = new("CHERRY BLOSSOM", ItemStorageKind.CherryBlossomSpirit, MixInventoryType.CherryBlossom),
+                [NpcWindowResponse.NpcWindow.SeedMaster] = new("SEED MASTER", ItemStorageKind.SeedCrafting, MixInventoryType.ExtractSeed, MixInventoryType.SeedSphere),
+                [NpcWindowResponse.NpcWindow.SeedResearcher] = new("SEED RESEARCHER", ItemStorageKind.SeedMountCrafting, MixInventoryType.AttachSocket, MixInventoryType.DetachSocket),
+            };
+
+        public static bool IsMixStorage(ItemStorageKind kind) => MixWindows.Values.Any(window => window.StorageKind == kind);
+
+        private const int MountSeed = 44;
+        private const int RemoveSeed = 45;
+        private MixWindow _window = Goblin;
+        private IReadOnlyList<MixRecipe> _recipes;
+        private readonly List<byte> _socketChoices = new();
+        private byte _socketSlot;
+
+        public ItemStorageKind StorageKind => _window.StorageKind;
+
         private readonly NetworkManager _networkManager;
         private readonly ILogger<ChaosMixControl> _logger;
         private CharacterState _characterState;
@@ -180,14 +210,17 @@ namespace Client.Main.Controls.UI.Game
             InvalidateStaticSurface();
         }
 
-        public void Show()
+        public void Show(MixWindow window = null)
         {
+            _window = window ?? Goblin;
+            _recipes = _window.Groups.SelectMany(MixRecipeDatabase.GetRecipes).ToList();
+            _socketSlot = 0;
             ForceAlignNow();
             Align = ControlAlign.None;
 
             Visible = true;
             BringToFront();
-            Scene.FocusControl = this;
+            if (Scene != null) Scene.FocusControl = this;
 
             _closeRequestSent = false;
             _mixInProgress = false;
@@ -462,7 +495,7 @@ namespace Client.Main.Controls.UI.Game
 
             if (_font != null)
             {
-                string title = "CHAOS MIX";
+                string title = _window.Title;
                 float scale = 0.52f;
                 Vector2 size = _font.MeasureString(title) * scale;
                 Vector2 pos = new((ControlSize.X - size.X) / 2, (HEADER_HEIGHT - size.Y) / 2 + 3);
@@ -788,6 +821,14 @@ namespace Client.Main.Controls.UI.Game
 
             if (_draggedItem == null)
             {
+                if (_socketChoices.Count > 1 && Translate(_infoRect).Contains(mousePos))
+                {
+                    _socketSlot = _socketChoices[(_socketChoices.IndexOf(_socketSlot) + 1) % _socketChoices.Count];
+                    UpdateRecipeInfo();
+                    Scene?.SetMouseInputConsumed();
+                    return;
+                }
+
                 if (_hoveredItem != null)
                 {
                     BeginDrag(_hoveredItem);
@@ -814,20 +855,34 @@ namespace Client.Main.Controls.UI.Game
             }
 
             int mixId = _evaluation.CurrentRecipe.MixId;
+            if ((mixId is MountSeed or RemoveSeed) && _socketChoices.Count == 0)
+            {
+                RequestDialog.ShowInfo(mixId == MountSeed ? "The item has no free socket." : "No seed sphere is mounted on the item.");
+                return;
+            }
+
             int chance = _evaluation.SuccessRate;
             uint cost = _evaluation.RequiredZen;
+            byte socketSlot = _socketSlot;
+            var window = _window;
 
-            string message = $"Proceed with mix?\nChance: {chance}%\nCost: {FormatZen(cost)} Zen\n\nFailure may destroy items.";
+            string socket = mixId is MountSeed or RemoveSeed ? $"\nSocket: {socketSlot + 1}" : string.Empty;
+            string message = $"Proceed with mix?\nChance: {chance}%\nCost: {FormatZen(cost)} Zen{socket}\n\nFailure may destroy items.";
 
             RequestDialog.Show(
                 message,
-                onAccept: () => SendMixRequest(mixId),
+                onAccept: () =>
+                {
+                    if (Visible && _window == window && _evaluation?.CurrentRecipe?.MixId == mixId &&
+                        (mixId is not (MountSeed or RemoveSeed) || _socketChoices.Contains(socketSlot)))
+                        SendMixRequest(mixId, socketSlot);
+                },
                 onReject: null,
                 acceptText: "Mix",
                 rejectText: "Cancel");
         }
 
-        private void SendMixRequest(int mixId)
+        private void SendMixRequest(int mixId, byte socketSlot)
         {
             var svc = _networkManager?.GetCharacterService();
             if (svc == null)
@@ -842,7 +897,7 @@ namespace Client.Main.Controls.UI.Game
             {
                 try
                 {
-                    await svc.SendChaosMachineMixRequestAsync(mixId, socketSlot: 0);
+                    await svc.SendChaosMachineMixRequestAsync(mixId, socketSlot);
                 }
                 catch (Exception ex)
                 {
@@ -934,7 +989,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void UpdateRecipeInfo()
         {
-            _evaluation = MixRecipeDatabase.EvaluateChaosMachine(_items);
+            _evaluation = MixRecipeDatabase.Evaluate(_items, _recipes ??= MixRecipeDatabase.GetChaosMachineRecipes());
             if (_characterState?.CraftingPreview is { } preview && _evaluation?.CurrentRecipe?.MixId == preview.MixType)
             {
                 _evaluation = new ChaosMixEvaluation
@@ -950,12 +1005,18 @@ namespace Client.Main.Controls.UI.Game
 
             var recipe = _evaluation?.CurrentRecipe;
             var similar = _evaluation?.MostSimilarRecipe;
+            UpdateSocketChoices(recipe?.MixId ?? 0);
 
             if (recipe != null)
             {
                 _infoLines.Add($"Mix: {FormatMixType(recipe.MixId)}");
                 _infoLines.Add($"Chance: {_evaluation.SuccessRate}%");
                 _infoLines.Add($"Cost: {FormatZen(_evaluation.RequiredZen)} Zen");
+                if (recipe.MixId is MountSeed or RemoveSeed)
+                {
+                    _infoLines.Add(_socketChoices.Count == 0 ? "No eligible socket"
+                        : $"Socket: {_socketSlot + 1}" + (_socketChoices.Count > 1 ? " (click to change)" : string.Empty));
+                }
                 _infoLines.Add(string.Empty);
             }
             else
@@ -986,6 +1047,31 @@ namespace Client.Main.Controls.UI.Game
             }
 
             _warningLine = "Failure may destroy items.";
+        }
+
+        private void UpdateSocketChoices(int mixId)
+        {
+            _socketChoices.Clear();
+            if (mixId is MountSeed or RemoveSeed)
+            {
+                foreach (var item in _items)
+                {
+                    if (!ItemDataParser.TryParseExtendedItemData(item.RawData, out var data) || data.SocketCount == 0)
+                        continue;
+
+                    var sockets = item.RawData.AsSpan(data.Length - data.SocketCount, data.SocketCount);
+                    for (int i = 0; i < sockets.Length; i++)
+                    {
+                        const byte empty = Core.Utilities.ItemTooltip.SourceSocketItems.SOCKET_EMPTY;
+                        if (mixId == MountSeed ? sockets[i] == empty : sockets[i] < empty)
+                            _socketChoices.Add((byte)i);
+                    }
+                    break;
+                }
+            }
+
+            if (!_socketChoices.Contains(_socketSlot))
+                _socketSlot = _socketChoices.Count > 0 ? _socketChoices[0] : (byte)0;
         }
 
         private static string FormatZen(uint value)
@@ -1380,12 +1466,13 @@ namespace Client.Main.Controls.UI.Game
 
             var raw = _draggedItem?.RawData ?? Array.Empty<byte>();
             var version = _networkManager.TargetVersion;
+            var storageKind = StorageKind;
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await svc.SendStorageItemMoveAsync(ItemStorageKind.ChaosMachine, from, ItemStorageKind.ChaosMachine, to, version, raw);
+                    await svc.SendStorageItemMoveAsync(storageKind, from, storageKind, to, version, raw);
                 }
                 catch (Exception ex)
                 {
@@ -1417,6 +1504,7 @@ namespace Client.Main.Controls.UI.Game
             var state = _networkManager?.GetCharacterState();
             var version = _networkManager?.TargetVersion ?? TargetProtocolVersion.Season6;
             var raw = _draggedItem.RawData ?? Array.Empty<byte>();
+            var storageKind = StorageKind;
 
             if (svc != null && state != null)
             {
@@ -1426,7 +1514,7 @@ namespace Client.Main.Controls.UI.Game
                 {
                     try
                     {
-                        await svc.SendStorageItemMoveAsync(ItemStorageKind.ChaosMachine, fromSlot, ItemStorageKind.Inventory, toSlot, version, raw);
+                        await svc.SendStorageItemMoveAsync(storageKind, fromSlot, ItemStorageKind.Inventory, toSlot, version, raw);
                     }
                     catch (Exception ex)
                     {

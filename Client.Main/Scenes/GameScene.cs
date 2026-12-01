@@ -281,6 +281,7 @@ namespace Client.Main.Scenes
             Controls.Add(QuestDialogControl.Instance);
             Controls.Add(DevilSquareEnterControl.Instance);
             Controls.Add(BloodCastleEnterControl.Instance);
+            Controls.Add(LahapJewelMixControl.Instance);
             Controls.Add(BloodCastleTimeControl.Instance);
             Controls.Add(EventZoneHudControl.Instance);
             Controls.Add(KanturuGatewayWindow.Instance);

@@ -1785,6 +1785,26 @@ namespace Client.Main.Networking.Services
             }
         }
 
+        public static int WriteLahapJewelMixRequest(Span<byte> span, LahapJewelMixRequest.MixType operation,
+            LahapJewelMixRequest.ItemType item, LahapJewelMixRequest.StackSize stackSize, byte unmixSourceSlot)
+        {
+            _ = new LahapJewelMixRequestRef(span)
+            {
+                Operation = operation,
+                Item = item,
+                MixingStackSize = stackSize,
+                UnmixingSourceSlot = unmixSourceSlot,
+            };
+            return LahapJewelMixRequestRef.Length;
+        }
+
+        public Task<bool> SendLahapJewelMixRequestAsync(LahapJewelMixRequest.MixType operation,
+            LahapJewelMixRequest.ItemType item, LahapJewelMixRequest.StackSize stackSize, byte unmixSourceSlot)
+            => IsNpcDialogOpen
+                ? SendSimplePacketAsync("Lahap jewel mix", () => WriteLahapJewelMixRequest(
+                    GetClearedPacketMemory(LahapJewelMixRequestRef.Length).Span, operation, item, stackSize, unmixSourceSlot))
+                : Task.FromResult(false);
+
         /// <summary>
         /// Sends CraftingDialogCloseRequest (C1 87) to notify server that the crafting dialog was closed.
         /// </summary>
