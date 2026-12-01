@@ -1090,6 +1090,12 @@ foreach (ushort id in new ushort[] { 314, 315, 316, 317, 409, 410, 411, 412, 434
         $"New event monster {id} can be created from its server ID");
 }
 
+foreach (var (id, scale) in new (ushort, float)[] { (549, 1.35f), (550, 1.2f), (551, 1.4f), (553, 1.15f), (554, 1.3f), (555, 1.5f), (556, 1.35f) })
+{
+    Check(NpcDatabase.TryGetNpcType(id, out var type) && Activator.CreateInstance(type) is MonsterObject monster &&
+          monster.Scale == scale, $"Aida/Kanturu variant {id} spawns at its original scale");
+}
+
 foreach (ushort id in new ushort[] { 220, 380, 381, 382, 383, 384, 415, 417, 452, 453, 467, 468, 469, 470, 471, 472, 473, 474, 475, 478, 522, 545, 546, 547 })
 {
     Check(NpcDatabase.TryGetNpcType(id, out var type) && Activator.CreateInstance(type) is Client.Main.Objects.NPCS.TalkNpc,

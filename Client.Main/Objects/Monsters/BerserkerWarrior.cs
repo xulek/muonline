@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 
 namespace Client.Main.Objects.Monsters
 {
+    [NpcInfo(553, "Berserker Warrior")]
     public class BerserkerWarrior : MonsterObject
     {
         public BerserkerWarrior()

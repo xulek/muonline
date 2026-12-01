@@ -2622,13 +2622,14 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         private static MonsterActionType? ResolveAidaMonsterSkill(MonsterObject monster, ushort skill) => (monster, skill) switch
         {
             (HellMaine, 2) => MonsterActionType.Attack1,
-            (HellMaine, 3) or (BloodyWitchQueen, 69) => MonsterActionType.Attack2,
+            (HellMaine, 3) or (BloodyBlueGolem, 68) or (BloodyWitchQueen, 69) => MonsterActionType.Attack2,
             _ => null,
         };
 
         private static MonsterActionType? ResolveKanturuFieldMonsterSkill(MonsterObject monster, ushort skill) => (monster, skill) switch
         {
-            (Kentauros, 14) or (Persona, 15) or (TwinTail, 16) or (Dreadfear, 17) => MonsterActionType.Attack2,
+            (Kentauros or KentaurosWarrior, 14) or (Persona, 15) or (TwinTail, 16) or (Dreadfear, 17) or
+            (BerserkerWarrior, 70) or (GenociderWarrior, 71) => MonsterActionType.Attack2,
             _ => null,
         };
 

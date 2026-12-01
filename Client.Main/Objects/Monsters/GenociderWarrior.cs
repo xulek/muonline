@@ -7,10 +7,12 @@ using System.Threading.Tasks;
 
 namespace Client.Main.Objects.Monsters
 {
+    [NpcInfo(556, "Genocider Warrior")]
     public class GenociderWarrior : MonsterObject
     {
         public GenociderWarrior()
         {
+            Scale = 1.35f;
         }
 
         public override async Task Load()
