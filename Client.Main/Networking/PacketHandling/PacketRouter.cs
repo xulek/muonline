@@ -45,6 +45,8 @@ namespace Client.Main.Networking.PacketHandling
         private readonly TradeHandler _tradeHandler;
         private readonly BloodCastleHandler _bloodCastleHandler;
         private readonly MiniGameHandler _miniGameHandler;
+        private readonly EventZoneHandler _eventZoneHandler = new();
+        private readonly InstancedEventHandler _instancedEventHandler;
         private readonly GuildHandler _guildHandler;
         private readonly GensHandler _gensHandler;
         private readonly MessengerHandler _messengerHandler;
@@ -104,6 +106,7 @@ namespace Client.Main.Networking.PacketHandling
             _tradeHandler = new TradeHandler(loggerFactory, characterState, networkManager, targetVersion);
             _bloodCastleHandler = new BloodCastleHandler(loggerFactory, characterState, networkManager);
             _miniGameHandler = new MiniGameHandler(loggerFactory, characterState, characterService);
+            _instancedEventHandler = new InstancedEventHandler(characterState);
             _guildHandler = new GuildHandler(loggerFactory, characterState, characterService, networkManager);
             _gensHandler = new GensHandler(loggerFactory, networkManager);
             _messengerHandler = new MessengerHandler(loggerFactory, characterService, networkManager);
@@ -172,8 +175,7 @@ namespace Client.Main.Networking.PacketHandling
                 _characterState?.ResetAfterDisconnect();
                 _networkManager?.GetGuildManager()?.Reset();
                 _networkManager?.GetFriendManager()?.Reset();
-                MuGame.ScheduleOnMainThread(QuestLog.Reset);
-                MuGame.ScheduleOnMainThread(_networkManager.GetGensManager().Reset);
+                _networkManager?.ResetCharacterSession();
             }
 
             return Task.CompletedTask;
@@ -283,6 +285,8 @@ namespace Client.Main.Networking.PacketHandling
                 _tradeHandler,
                 _bloodCastleHandler,
                 _miniGameHandler,
+                _eventZoneHandler,
+                _instancedEventHandler,
                 _guildHandler,
                 _gensHandler,
                 _messengerHandler,

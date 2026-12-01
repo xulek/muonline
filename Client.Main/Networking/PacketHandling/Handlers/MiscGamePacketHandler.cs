@@ -318,7 +318,11 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0xBD, 0x00)] // CrywolfInfo (S2C)
         public Task HandleCrywolfInfoAsync(Memory<byte> packet)
         {
-            if (packet.Length < 6 || _characterState.MapId != 34)
+            if (packet.Length < 6)
+                return Task.CompletedTask;
+
+            EventZoneHandler.ApplyCrywolfInfo(packet.Span);
+            if (_characterState.MapId != 34)
                 return Task.CompletedTask;
 
             byte state = packet.Span[5];
@@ -369,8 +373,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             if (packet.Length < 12)
                 return Task.CompletedTask;
 
-            // This response describes the entrance NPC; only D1:02/03 set the
-            // active boss-map state in the reference client.
+            EventZoneHandler.ApplyKanturuStateInfo(packet.Span);
             return Task.CompletedTask;
         }
 
@@ -382,6 +385,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
             byte state = packet.Span[4];
             byte detailState = packet.Span[5];
+            EventZoneHandler.ApplyKanturuStateChange(packet.Span);
             MuGame.ScheduleOnMainThread(() => ApplyKanturuMusic(state, detailState));
             return Task.CompletedTask;
         }
@@ -394,6 +398,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
             byte state = packet.Span[4];
             byte detailState = packet.Span[5];
+            EventZoneHandler.ApplyKanturuStateChange(packet.Span);
             MuGame.ScheduleOnMainThread(() => ApplyKanturuMusic(state, detailState));
             return Task.CompletedTask;
         }
@@ -401,6 +406,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0xF7, 0x02)] // Empire Guardian enter response (S2C)
         public Task HandleEmpireGuardianEnterAsync(Memory<byte> packet)
         {
+            InstancedEventHandler.ApplyEmpireGuardianEnter(packet.Span);
             if (packet.Length < 12 || packet.Span[4] != 0 || packet.Span[7] > 3)
                 return Task.CompletedTask;
 
@@ -417,6 +423,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 return Task.CompletedTask;
 
             var span = packet.Span;
+            InstancedEventHandler.ApplyIllusionTempleState(span, _characterState.Id);
             int remainSec = span[4] | (span[5] << 8);
             int alliedPoint = span[10];
             int illusionPoint = span[11];
@@ -452,6 +459,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 return Task.CompletedTask;
 
             int mapId = _characterState.MapId;
+            InstancedEventHandler.ApplyIllusionTempleResult(packet.Span, _characterState.Name);
             MuGame.ScheduleOnMainThread(() =>
             {
                 if (_characterState.MapId == mapId)
@@ -468,6 +476,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
             int mapId = _characterState.MapId;
             byte state = packet.Span[5];
+            InstancedEventHandler.ApplyIllusionTemplePhase(state);
             MuGame.ScheduleOnMainThread(() =>
             {
                 if (_characterState.MapId != mapId)

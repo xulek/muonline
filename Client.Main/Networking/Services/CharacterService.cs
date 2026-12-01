@@ -1430,6 +1430,8 @@ namespace Client.Main.Networking.Services
         /// </summary>
         public bool IsNpcDialogOpen => _npcDialogOpen;
 
+        internal void ResetNpcDialog() => _npcDialogOpen = false;
+
         /// <summary>
         /// Sends a talk-to-NPC request to the server for the specified NPC network id (masked).
         /// </summary>
@@ -2035,6 +2037,105 @@ namespace Client.Main.Networking.Services
                 _logger.LogError(ex, "Error sending enter gate request for gate {GateId}.", gateId);
             }
         }
+
+        /// <summary>Sends KanturuEnterRequest (0xD1/0x01) from the Gateway Machine dialog.</summary>
+        public async Task SendKanturuEnterRequestAsync()
+        {
+            if (!_connectionManager.IsConnected) return;
+            try
+            {
+                await _connectionManager.Connection.SendAsync(() =>
+                {
+                    _ = new KanturuEnterRequest(_connectionManager.Connection.Output.GetMemory(KanturuEnterRequest.Length).Slice(0, KanturuEnterRequest.Length));
+                    return KanturuEnterRequest.Length;
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error sending Kanturu enter request.");
+            }
+        }
+
+        /// <summary>Sends CrywolfChaosRateBenefitRequest (0xBD/0x09); the server answers with the chaos rate benefit of the Crywolf result.</summary>
+        public async Task SendCrywolfChaosRateBenefitRequestAsync()
+        {
+            if (!_connectionManager.IsConnected) return;
+            try
+            {
+                await _connectionManager.Connection.SendAsync(() =>
+                {
+                    _ = new CrywolfChaosRateBenefitRequest(_connectionManager.Connection.Output.GetMemory(CrywolfChaosRateBenefitRequest.Length).Slice(0, CrywolfChaosRateBenefitRequest.Length));
+                    return CrywolfChaosRateBenefitRequest.Length;
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error sending Crywolf chaos rate benefit request.");
+            }
+        }
+
+        // Event NPC dialogs. The Write* methods build the packets into a cleared span of the packet length
+        // and are public for the offline packet checks.
+
+        /// <summary>DoppelgangerEnterRequest (0xBF/0x0E); slot 0xFF lets the server find the ticket.</summary>
+        public static int WriteDoppelgangerEnterRequest(Span<byte> span, byte ticketSlot)
+        {
+            _ = new DoppelgangerEnterRequestRef(span) { TicketItemSlot = ticketSlot };
+            return DoppelgangerEnterRequestRef.Length;
+        }
+
+        /// <summary>IllusionTempleEnterRequest (0xBF/0x00) for temple 1-6; slot 0xFF lets the server find the scroll.</summary>
+        public static int WriteIllusionTempleEnterRequest(Span<byte> span, byte temple, byte ticketSlot)
+        {
+            _ = new IllusionTempleEnterRequestRef(span) { MapNumber = temple, ItemSlot = ticketSlot };
+            return IllusionTempleEnterRequestRef.Length;
+        }
+
+        /// <summary>LuckyCoinCountRequest (0xBF/0x0B).</summary>
+        public static int WriteLuckyCoinCountRequest(Span<byte> span)
+        {
+            _ = new LuckyCoinCountRequestRef(span);
+            return LuckyCoinCountRequestRef.Length;
+        }
+
+        /// <summary>LuckyCoinRegistrationRequest (0xBF/0x0C): registers one coin of the inventory.</summary>
+        public static int WriteLuckyCoinRegistrationRequest(Span<byte> span)
+        {
+            _ = new LuckyCoinRegistrationRequestRef(span);
+            return LuckyCoinRegistrationRequestRef.Length;
+        }
+
+        /// <summary>LuckyCoinExchangeRequest (0xBF/0x0D) for 10, 20 or 30 coins.</summary>
+        public static int WriteLuckyCoinExchangeRequest(Span<byte> span, uint coinCount)
+        {
+            _ = new LuckyCoinExchangeRequestRef(span) { CoinCount = coinCount };
+            return LuckyCoinExchangeRequestRef.Length;
+        }
+
+        /// <summary>EventChipRegistrationRequest (0x95) at the Golden Archer; OpenMU ignores type and item index.</summary>
+        public static int WriteEventChipRegistrationRequest(Span<byte> span)
+        {
+            _ = new EventChipRegistrationRequestRef(span);
+            return EventChipRegistrationRequestRef.Length;
+        }
+
+        public Task<bool> SendDoppelgangerEnterRequestAsync(byte ticketSlot = 0xFF)
+            => SendSimplePacketAsync("doppelganger enter request", () => WriteDoppelgangerEnterRequest(GetClearedPacketMemory(DoppelgangerEnterRequestRef.Length).Span, ticketSlot));
+
+        public Task<bool> SendIllusionTempleEnterRequestAsync(byte temple, byte ticketSlot = 0xFF)
+            => SendSimplePacketAsync("illusion temple enter request", () => WriteIllusionTempleEnterRequest(GetClearedPacketMemory(IllusionTempleEnterRequestRef.Length).Span, temple, ticketSlot));
+
+        public Task<bool> SendLuckyCoinCountRequestAsync()
+            => SendSimplePacketAsync("lucky coin count request", () => WriteLuckyCoinCountRequest(GetClearedPacketMemory(LuckyCoinCountRequestRef.Length).Span));
+
+        public Task<bool> SendLuckyCoinRegistrationRequestAsync()
+            => SendSimplePacketAsync("lucky coin registration request", () => WriteLuckyCoinRegistrationRequest(GetClearedPacketMemory(LuckyCoinRegistrationRequestRef.Length).Span));
+
+        public Task<bool> SendLuckyCoinExchangeRequestAsync(uint coinCount)
+            => SendSimplePacketAsync("lucky coin exchange request", () => WriteLuckyCoinExchangeRequest(GetClearedPacketMemory(LuckyCoinExchangeRequestRef.Length).Span, coinCount));
+
+        public Task<bool> SendEventChipRegistrationRequestAsync()
+            => SendSimplePacketAsync("event chip registration request", () => WriteEventChipRegistrationRequest(GetClearedPacketMemory(EventChipRegistrationRequestRef.Length).Span));
 
         /// <summary>
         /// Sends a request to an NPC to receive a buff.

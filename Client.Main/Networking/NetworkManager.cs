@@ -722,8 +722,7 @@ namespace Client.Main.Networking
             _characterState.IsInGame = false;
             _guildManager.Reset();
             _friendManager.Reset();
-            MuGame.ScheduleOnMainThread(_packetRouter.QuestLog.Reset);
-            MuGame.ScheduleOnMainThread(_gensManager.Reset);
+            ResetCharacterSession();
 
             switch (type)
             {
@@ -773,6 +772,24 @@ namespace Client.Main.Networking
                 {
                     _logger.LogError(ex, "Error notifying LogoutResponseReceived subscribers.");
                 }
+            });
+        }
+
+        internal void ResetCharacterSession()
+        {
+            _characterService.ResetNpcDialog();
+            MuGame.ScheduleOnMainThread(() =>
+            {
+                _packetRouter.QuestLog.Reset();
+                _gensManager.Reset();
+                KanturuEventState.Reset();
+                CrywolfEventState.SetState(0, 0);
+                RaklionEventState.SetState(0, 0);
+                EventItemState.LuckyCoinsRegistered = 0;
+                EventItemState.EventChipsRegistered = 0;
+                EventItemState.EventChipsInInventory = 0;
+                Controls.UI.Game.InstancedEventHud.Instance.Hide();
+                Controls.UI.Game.InstancedEventResultWindow.Instance.Visible = false;
             });
         }
 

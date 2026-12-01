@@ -278,6 +278,14 @@ namespace Client.Main.Scenes
             Controls.Add(DevilSquareEnterControl.Instance);
             Controls.Add(BloodCastleEnterControl.Instance);
             Controls.Add(BloodCastleTimeControl.Instance);
+            Controls.Add(EventZoneHudControl.Instance);
+            Controls.Add(KanturuGatewayWindow.Instance);
+            Controls.Add(DoppelgangerEnterControl.Instance);
+            Controls.Add(CursedTempleEnterControl.Instance);
+            Controls.Add(DelgadoLuckyCoinWindow.Instance);
+            Controls.Add(GoldenArcherWindow.Instance);
+            Controls.Add(InstancedEventHud.Instance);
+            Controls.Add(InstancedEventResultWindow.Instance);
             Controls.Add(BloodCastleResultControl.Instance);
             PlayerShop = new PlayerShopControl();
             PlayerShop.ShopClosed += (ownerId, ownerName) =>
