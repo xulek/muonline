@@ -659,6 +659,109 @@ namespace Client.Main.Networking.Services
                 return CancelGuildCreation.Length;
             });
 
+        /// <summary>Requests to join a gens at the opened gens NPC (0xF8 01).</summary>
+        public Task<bool> SendGensJoinRequestAsync(GensType gens)
+            => SendSimplePacketAsync("gens join request", () =>
+            {
+                new GensJoinRequest(GetClearedPacketMemory(GensJoinRequest.Length)).GensType = gens;
+                return GensJoinRequest.Length;
+            });
+
+        /// <summary>Requests to leave the gens at the opened gens NPC (0xF8 03).</summary>
+        public Task<bool> SendGensLeaveRequestAsync()
+            => SendSimplePacketAsync("gens leave request", () =>
+            {
+                _ = new GensLeaveRequest(GetClearedPacketMemory(GensLeaveRequest.Length));
+                return GensLeaveRequest.Length;
+            });
+
+        /// <summary>Requests the ranking reward at the opened gens NPC (0xF8 09).</summary>
+        public Task<bool> SendGensRewardRequestAsync(GensType gens)
+            => SendSimplePacketAsync("gens reward request", () =>
+            {
+                new GensRewardRequest(GetClearedPacketMemory(GensRewardRequest.Length)).GensType = gens;
+                return GensRewardRequest.Length;
+            });
+
+        /// <summary>Requests the own gens info (0xF8 0B); OpenMU answers with GensInfo (0xF8 07).</summary>
+        public Task<bool> SendGensRankingRequestAsync()
+            => SendSimplePacketAsync("gens ranking request", () =>
+            {
+                _ = new GensRankingRequest(GetClearedPacketMemory(GensRankingRequest.Length));
+                return GensRankingRequest.Length;
+            });
+
+        /// <summary>Answers a guild war / battle soccer request of another guild master (0x61).</summary>
+        public Task<bool> SendGuildWarResponseAsync(bool accepted)
+            => SendSimplePacketAsync("guild war response", () =>
+            {
+                new GuildWarResponse(GetClearedPacketMemory(GuildWarResponse.Length)).Accepted = accepted;
+                return GuildWarResponse.Length;
+            });
+
+        public const int GuildRelationshipChangeResponseLength = 8;
+
+        /// <summary>Answers an alliance / hostility request (0xE6); type values must echo the request (0xE5).</summary>
+        public Task<bool> SendGuildRelationshipChangeResponseAsync(byte relationshipType, byte requestType, bool accepted, ushort targetPlayerId)
+            => SendSimplePacketAsync("guild relationship response", () =>
+            {
+                WriteGuildRelationshipChangeResponse(GetClearedPacketMemory(GuildRelationshipChangeResponseLength).Span,
+                    relationshipType, requestType, accepted, targetPlayerId);
+                return GuildRelationshipChangeResponseLength;
+            });
+
+        /// <summary>
+        /// Written by hand: the OpenMU 0.9.8 struct writes TargetPlayerId little endian, the server definition is ShortBigEndian.
+        /// </summary>
+        public static void WriteGuildRelationshipChangeResponse(Span<byte> packet, byte relationshipType, byte requestType, bool accepted, ushort targetPlayerId)
+        {
+            packet[0] = 0xC1;
+            packet[1] = GuildRelationshipChangeResponseLength;
+            packet[2] = 0xE6;
+            packet[3] = relationshipType;
+            packet[4] = requestType;
+            packet[5] = (byte)(accepted ? 1 : 0);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(packet[6..], targetPlayerId);
+        }
+
+        public const int GuildRelationshipChangeRequestLength = 7;
+
+        /// <summary>Asks the guild master <paramref name="targetPlayerId"/> (in scope) for an alliance / hostility change (0xE5).</summary>
+        public Task<bool> SendGuildRelationshipChangeRequestAsync(byte relationshipType, byte requestType, ushort targetPlayerId)
+            => SendSimplePacketAsync("guild relationship request", () =>
+            {
+                WriteGuildRelationshipChangeRequest(GetClearedPacketMemory(GuildRelationshipChangeRequestLength).Span,
+                    relationshipType, requestType, targetPlayerId);
+                return GuildRelationshipChangeRequestLength;
+            });
+
+        /// <summary>Written by hand for the same reason as the 0xE6 response: TargetPlayerId is ShortBigEndian on the server.</summary>
+        public static void WriteGuildRelationshipChangeRequest(Span<byte> packet, byte relationshipType, byte requestType, ushort targetPlayerId)
+        {
+            packet[0] = 0xC1;
+            packet[1] = GuildRelationshipChangeRequestLength;
+            packet[2] = 0xE5;
+            packet[3] = relationshipType;
+            packet[4] = requestType;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(packet[5..], targetPlayerId);
+        }
+
+        /// <summary>Requests the guilds of the own alliance (0xE9); answered with AllianceList.</summary>
+        public Task<bool> SendAllianceListRequestAsync()
+            => SendSimplePacketAsync("alliance list request", () =>
+            {
+                _ = new RequestAllianceList(GetClearedPacketMemory(RequestAllianceList.Length));
+                return RequestAllianceList.Length;
+            });
+
+        /// <summary>Removes a guild from the alliance (alliance master), or leaves it with the own guild name (0xEB 0x01).</summary>
+        public Task<bool> SendRemoveAllianceGuildAsync(string guildName)
+            => SendSimplePacketAsync("remove alliance guild request", () =>
+            {
+                new RemoveAllianceGuildRequest(GetClearedPacketMemory(RemoveAllianceGuildRequest.Length)).GuildName = FitField(guildName, 8);
+                return RemoveAllianceGuildRequest.Length;
+            });
+
         /// <summary>
         /// Requests the item list of another player's personal store.
         /// </summary>

@@ -184,6 +184,7 @@ namespace Client.Main.Scenes
             hotkeys.OnKeyPressed(Keys.G, ToggleGuildWindow, when: WhenNotUiInput);
             hotkeys.OnKeyPressed(Keys.F, ToggleFriendWindow, when: WhenNotUiInput);
             hotkeys.OnKeyPressed(Keys.T, ToggleQuestJournal, when: WhenNotUiInput);
+            hotkeys.OnKeyPressed(Keys.N, ToggleGensWindow, when: WhenNotUiInput);
             hotkeys.OnKeyPressed(Keys.Tab, ToggleMiniMap, when: WhenMiniMapToggle);
             hotkeys.OnKeyPressed(Keys.Enter, OpenChatInput, when: WhenNotUiInput);
         }
@@ -287,6 +288,11 @@ namespace Client.Main.Scenes
         private void ToggleQuestJournal(HotkeyContext context)
         {
             _scene.QuestJournal?.Toggle();
+        }
+
+        private void ToggleGensWindow(HotkeyContext context)
+        {
+            _scene.GensInfo?.Toggle();
         }
 
         private void ToggleGuildWindow(HotkeyContext context)

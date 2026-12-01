@@ -37,20 +37,6 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             _characterService = characterService;
         }
 
-        [PacketHandler(0xF9, 0x01)] // OpenNpcDialog
-        public async Task HandleOpenNpcDialogAsync(Memory<byte> packet)
-        {
-            if (packet.Length != OpenNpcDialog.Length)
-                return;
-
-            OpenNpcDialog dialog = packet;
-            // These dialogs belong to the Gens system.
-            if (dialog.NpcNumber is 543 or 544)
-                return;
-
-            await _characterService.SendAvailableQuestsRequestAsync();
-        }
-
         [PacketHandler(0xF6, 0x03)] // QuestEventResponse
         public Task HandleQuestEventResponseAsync(Memory<byte> packet)
         {

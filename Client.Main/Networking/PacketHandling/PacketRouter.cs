@@ -46,6 +46,7 @@ namespace Client.Main.Networking.PacketHandling
         private readonly BloodCastleHandler _bloodCastleHandler;
         private readonly MiniGameHandler _miniGameHandler;
         private readonly GuildHandler _guildHandler;
+        private readonly GensHandler _gensHandler;
         private readonly MessengerHandler _messengerHandler;
         private readonly GameplayHandler _gameplayHandler;
         private readonly PetHandler _petHandler;
@@ -104,6 +105,7 @@ namespace Client.Main.Networking.PacketHandling
             _bloodCastleHandler = new BloodCastleHandler(loggerFactory, characterState, networkManager);
             _miniGameHandler = new MiniGameHandler(loggerFactory, characterState, characterService);
             _guildHandler = new GuildHandler(loggerFactory, characterState, characterService, networkManager);
+            _gensHandler = new GensHandler(loggerFactory, networkManager);
             _messengerHandler = new MessengerHandler(loggerFactory, characterService, networkManager);
             _gameplayHandler = new GameplayHandler(loggerFactory, characterState, targetVersion);
             _petHandler = new PetHandler(loggerFactory);
@@ -171,6 +173,7 @@ namespace Client.Main.Networking.PacketHandling
                 _networkManager?.GetGuildManager()?.Reset();
                 _networkManager?.GetFriendManager()?.Reset();
                 MuGame.ScheduleOnMainThread(QuestLog.Reset);
+                MuGame.ScheduleOnMainThread(_networkManager.GetGensManager().Reset);
             }
 
             return Task.CompletedTask;
@@ -281,6 +284,7 @@ namespace Client.Main.Networking.PacketHandling
                 _bloodCastleHandler,
                 _miniGameHandler,
                 _guildHandler,
+                _gensHandler,
                 _messengerHandler,
                 _gameplayHandler,
                 _petHandler

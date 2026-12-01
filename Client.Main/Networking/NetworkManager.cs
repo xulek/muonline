@@ -45,6 +45,7 @@ namespace Client.Main.Networking
         private readonly CharacterState _characterState;
         private readonly PartyManager _partyManager;
         private readonly GuildManager _guildManager;
+        private readonly GensManager _gensManager = new();
         private readonly FriendManager _friendManager;
         private readonly ScopeManager _scopeManager;
         private readonly Dictionary<byte, byte> _serverDirectionMap;
@@ -85,6 +86,7 @@ namespace Client.Main.Networking
         public ScopeManager GetScopeManager() => _scopeManager;
         public PartyManager GetPartyManager() => _partyManager;
         public GuildManager GetGuildManager() => _guildManager;
+        public GensManager GetGensManager() => _gensManager;
 
         /// <summary>Diagnostics only (offline stress scenes): routes a server packet as if it was received.</summary>
         internal Task InjectPacketForDiagnosticsAsync(byte[] packet)
@@ -721,6 +723,7 @@ namespace Client.Main.Networking
             _guildManager.Reset();
             _friendManager.Reset();
             MuGame.ScheduleOnMainThread(_packetRouter.QuestLog.Reset);
+            MuGame.ScheduleOnMainThread(_gensManager.Reset);
 
             switch (type)
             {

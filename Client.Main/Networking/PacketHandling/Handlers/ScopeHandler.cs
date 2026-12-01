@@ -2181,6 +2181,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 objectsToRemove.Add(masked);
                 InvalidateNpcSpawnGeneration(masked);
                 _monsterNameOverrides.TryRemove(masked, out _);
+                _networkManager.GetGensManager().RemovePlayer(masked);
                 _scopeManager.RemoveObjectFromScope(masked);
             }
 

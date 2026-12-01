@@ -18,6 +18,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Controls.UI.Game.Guild;
+using Client.Main.Controls.UI.Game.Gens;
 using Client.Main.Controls.UI.Game.Friends;
 using Client.Main.Controls.UI.Game.Map;
 using Client.Main.Controls.UI.Game.Party;
@@ -68,6 +69,7 @@ namespace Client.Main.Scenes
         internal GuildCreateWindow GuildCreate { get; private set; }
         internal FriendListWindow FriendList { get; private set; }
         internal QuestJournalWindow QuestJournal { get; private set; }
+        internal GensWindow GensInfo { get; private set; }
         internal LetterReadWindow LetterRead { get; private set; }
         internal LetterComposeWindow LetterCompose { get; private set; }
         internal MiniGameScoreWindow MiniGameScore { get; private set; }
@@ -343,6 +345,8 @@ namespace Client.Main.Scenes
             {
                 QuestJournal = new QuestJournalWindow(MuGame.Network.GetQuestLog());
                 Controls.Add(QuestJournal);
+                GensInfo = new GensWindow(MuGame.Network.GetGensManager());
+                Controls.Add(GensInfo);
             }
             LetterRead = new LetterReadWindow(friendManager);
             Controls.Add(LetterRead);
@@ -448,6 +452,7 @@ namespace Client.Main.Scenes
 
             var duelHud = new DuelHudControl(characterState);
             Controls.Add(duelHud);
+            Controls.Add(new GuildWarHudControl(_guildManager));
             Controls.Add(DevilSquareCountdownControl.Instance);
 
             await MuGame.YieldToNextFrameAsync(

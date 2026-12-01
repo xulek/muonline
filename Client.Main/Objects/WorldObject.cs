@@ -408,6 +408,10 @@ namespace Client.Main.Objects
             if (string.IsNullOrEmpty(name))
                 return;
 
+            if (this is Player.PlayerObject player &&
+                MuGame.Network?.GetGensManager().TryGetPlayerGens(player.NetworkId, out var gens, out uint rank) == true)
+                name = rank == 0 ? $"{name} [{gens}]" : $"{name} [{gens} {rank}]";
+
             Vector3 anchor = new((BoundingBoxWorld.Min.X + BoundingBoxWorld.Max.X) * 0.5f,
                 (BoundingBoxWorld.Min.Y + BoundingBoxWorld.Max.Y) * 0.5f,
                 BoundingBoxWorld.Max.Z + 20f);
