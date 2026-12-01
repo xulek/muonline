@@ -15,6 +15,7 @@ using Client.Main.Core.Client;
 using Client.Main.Core.Client.CashShop;
 using Client.Main.Core.Models;
 using Client.Main.Core.Utilities;
+using Client.Main.Data;
 using Client.Main.Networking;
 using Client.Main.Networking.PacketHandling;
 using Client.Main.Objects;
@@ -62,6 +63,39 @@ byte[] C2(byte code, byte[] body)
     data[3] = code;
     body.CopyTo(data, 4);
     return data;
+}
+
+// F5 uses the server's own warp indexes. Falling back after disconnect keeps retail servers usable.
+{
+    var maps = MoveCommandDataManager.Instance;
+    var local = maps.GetMoveCommandDataList()[0];
+    var list = new byte[2 + 88];
+    list[0] = 0x09;
+    list[1] = 2;
+    BinaryPrimitives.WriteUInt16LittleEndian(list.AsSpan(2), (ushort)local.Index);
+    BinaryPrimitives.WriteUInt16LittleEndian(list.AsSpan(6), 300);
+    BinaryPrimitives.WriteUInt32LittleEndian(list.AsSpan(10), 123456);
+    Encoding.UTF8.GetBytes("Server name", list.AsSpan(14));
+    BinaryPrimitives.WriteUInt16LittleEndian(list.AsSpan(46), 50001);
+    Encoding.UTF8.GetBytes("Wieża", list.AsSpan(58));
+    await Route(C2(0xF5, list));
+    var warps = maps.GetMoveCommandDataList();
+    Check(warps.Count == 2 && warps[0].DisplayName == local.DisplayName && warps[0].RequiredLevel == 300 &&
+          warps[0].RequiredZen == 123456 && warps[1].Index == 50001 && warps[1].DisplayName == "Wieża",
+          "F5/09 replaces local warps with the server indexes, prices and UTF-8 names");
+
+    var requirements = new byte[] { 0x0B, 1, 0x51, 0xC3, 0x14, 0x01, 5, 0, 0, 0 };
+    await Route(C2(0xF5, requirements));
+    var restricted = maps.GetMoveCommandDataList()[1];
+    Check(restricted.RequiredMasterLevel == 276 && restricted.RequiredResets == 5,
+          "F5/0B joins a master level and reset requirement by server warp index");
+    await Route(C2(0xF5, new byte[] { 0x09, 1 }));
+    Check(maps.GetMoveCommandDataList().Count == 2, "A truncated warp update keeps the existing destinations");
+
+    typeof(NetworkManager).GetMethod("ResetCharacterSession", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(network, null);
+    dispatcher.ProcessPending();
+    Check(maps.GetMoveCommandDataList().All(w => w.Index != 50001),
+          "Leaving the character resets the warp list to the embedded data");
 }
 
 // A hit packet can contain both HP and shield fractions; updating those values

@@ -796,6 +796,7 @@ namespace Client.Main.Networking
                 _packetRouter.QuestLog.Reset();
                 _gensManager.Reset();
                 _cashShopManager.Reset();
+                Data.MoveCommandDataManager.Instance.ClearServerWarpList();
                 MuHelperState.Reset();
                 _castleSiegeManager.Reset();
                 if (ValleyOfLorenWorld.CastleSiegeBattleActive)

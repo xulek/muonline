@@ -187,12 +187,17 @@ namespace Client.Main.Controls.UI.Game
             _currentScrollOffset = 0;
         }
 
+        private int _warpListRevision;
+
         private void LoadMapData()
         {
             _logger.LogDebug("Loading map data...");
-            _availableMapsFullList = MoveCommandDataManager.Instance.GetMoveCommandDataList();
+            var data = MoveCommandDataManager.Instance;
+            _availableMapsFullList = data.GetMoveCommandDataList();
+            _warpListRevision = data.Revision;
             _logger.LogDebug($"Loaded {_availableMapsFullList.Count} maps from data manager.");
             FilterAndSortMaps();
+            _currentScrollOffset = Math.Min(_currentScrollOffset, Math.Max(0, _currentlyDisplayableMaps.Count - _maxVisibleItems));
             RefreshMapListUI();
             UpdateScrollbarState();
         }
@@ -211,22 +216,9 @@ namespace Client.Main.Controls.UI.Game
         private bool CanPlayerMoveTo(MoveCommandInfo mapInfo, CharacterState playerState)
         {
             if (playerState == null) return false;
-            int playerLevel = playerState.Level;
-            uint playerZen = playerState.InventoryZen;
-            int requiredLevel = mapInfo.RequiredLevel;
-            var charClass = playerState.Class;
-
-            if (charClass == CharacterClassNumber.MagicGladiator || charClass == CharacterClassNumber.DuelMaster ||
-                charClass == CharacterClassNumber.DarkLord || charClass == CharacterClassNumber.LordEmperor ||
-                charClass == CharacterClassNumber.RageFighter || charClass == CharacterClassNumber.FistMaster)
-            {
-                if (mapInfo.RequiredLevel != 400)
-                {
-                    requiredLevel = (int)(mapInfo.RequiredLevel * 2.0f / 3.0f);
-                }
-            }
-            if (playerLevel < requiredLevel) return false;
-            if (playerZen < mapInfo.RequiredZen) return false;
+            if (playerState.Level < EffectiveRequiredLevel(mapInfo, playerState)) return false;
+            if (playerState.MasterLevel < mapInfo.RequiredMasterLevel) return false;
+            if (playerState.InventoryZen < mapInfo.RequiredZen) return false;
             if (playerState.HeroState == CharacterHeroState.PlayerKiller1stStage || playerState.HeroState == CharacterHeroState.PlayerKiller2ndStage)
                 return false;
 
@@ -270,20 +262,10 @@ namespace Client.Main.Controls.UI.Game
                     ITEM_HEIGHT - 1);
                 _mapClickAreas.Add(clickArea);
 
-                int effectiveRequiredLevel = mapInfo.RequiredLevel;
-                if (playerState != null &&
-                    (playerState.Class == CharacterClassNumber.MagicGladiator || playerState.Class == CharacterClassNumber.DuelMaster ||
-                     playerState.Class == CharacterClassNumber.DarkLord || playerState.Class == CharacterClassNumber.LordEmperor ||
-                     playerState.Class == CharacterClassNumber.RageFighter || playerState.Class == CharacterClassNumber.FistMaster))
-                {
-                    if (mapInfo.RequiredLevel != 400)
-                    {
-                        effectiveRequiredLevel = (int)(mapInfo.RequiredLevel * 2.0f / 3.0f);
-                    }
-                }
+                int effectiveRequiredLevel = EffectiveRequiredLevel(mapInfo, playerState);
 
                 Color nameColor = mapInfo.CanMove ? (mapInfo.IsSelected ? Color.Gold : Color.WhiteSmoke) : new Color(100, 100, 100);
-                Color levelColor = (playerState != null && playerState.Level >= effectiveRequiredLevel) ? (mapInfo.CanMove ? new Color(180, 220, 255) : new Color(90, 90, 90)) : Color.Red;
+                Color levelColor = (playerState != null && playerState.Level >= effectiveRequiredLevel && playerState.MasterLevel >= mapInfo.RequiredMasterLevel) ? (mapInfo.CanMove ? new Color(180, 220, 255) : new Color(90, 90, 90)) : Color.Red;
                 Color zenColor = (playerState != null && playerState.InventoryZen >= mapInfo.RequiredZen) ? (mapInfo.CanMove ? new Color(180, 255, 180) : new Color(90, 90, 90)) : Color.Red;
                 if (mapInfo.IsStrifeMap && !mapInfo.CanMove) nameColor = new Color(120, 60, 60);
 
@@ -292,7 +274,7 @@ namespace Client.Main.Controls.UI.Game
                 {
                     X = PADDING_LEFT + COL_MAP_NAME_X,
                     Y = currentY,
-                    Text = mapInfo.DisplayName,
+                    Text = FormatMapName(mapInfo),
                     FontSize = 9.5f,
                     TextColor = nameColor,
                     ControlSize = new Point(COL_LEVEL_X - COL_MAP_NAME_X - 5, ITEM_HEIGHT - 1)
@@ -304,7 +286,7 @@ namespace Client.Main.Controls.UI.Game
                 {
                     X = PADDING_LEFT + COL_LEVEL_X,
                     Y = currentY,
-                    Text = effectiveRequiredLevel.ToString(),
+                    Text = FormatRequiredLevel(mapInfo, effectiveRequiredLevel),
                     FontSize = 9.5f,
                     TextColor = levelColor,
                     ControlSize = new Point(COL_ZEN_X - COL_LEVEL_X - 5, ITEM_HEIGHT - 1)
@@ -410,6 +392,8 @@ namespace Client.Main.Controls.UI.Game
         public override void Update(GameTime gameTime)
         {
             if (!Visible) return;
+            if (_warpListRevision != MoveCommandDataManager.Instance.Revision)
+                LoadMapData();
             base.Update(gameTime);
 
             var mouse = MuGame.Instance.UiMouseState;
@@ -655,16 +639,16 @@ namespace Client.Main.Controls.UI.Game
                 OrnateWidgets.RowBackground(sb, row, _currentScrollOffset + i, hover && map.CanMove, alpha);
 
                 int level = EffectiveRequiredLevel(map, state);
-                bool levelOk = state != null && state.Level >= level;
+                bool levelOk = state != null && state.Level >= level && state.MasterLevel >= map.RequiredMasterLevel;
                 bool zenOk = state != null && state.InventoryZen >= map.RequiredZen;
                 Color name = !map.CanMove ? (map.IsStrifeMap ? new Color(150, 80, 70) : OrnateStyle.TextDisabled)
                     : hover ? Color.White : OrnateStyle.TextLight;
 
                 var text = new Rectangle(row.X + 10, row.Y, row.Width - 20, row.Height);
                 var levelArea = new Rectangle(text.X, text.Y, levelRight - text.X, text.Height);
-                OrnateDraw.TextLeft(sb, map.DisplayName, new Rectangle(text.X, text.Y, levelRight - text.X - ORNATE_LEVEL_COLUMN, text.Height),
+                OrnateDraw.TextLeft(sb, FormatMapName(map), new Rectangle(text.X, text.Y, levelRight - text.X - ORNATE_LEVEL_COLUMN, text.Height),
                     12f, name, alpha, bold: hover && map.CanMove);
-                OrnateDraw.TextRight(sb, level.ToString(), levelArea, 12f, levelOk ? OrnateStyle.TextMuted : OrnateStyle.Danger, alpha);
+                OrnateDraw.TextRight(sb, FormatRequiredLevel(map, level), levelArea, 12f, levelOk ? OrnateStyle.TextMuted : OrnateStyle.Danger, alpha);
                 string zen = map.RequiredZen == 0 ? "-" : OrnateItemUi.FormatZenShort(map.RequiredZen);
                 OrnateDraw.TextRight(sb, zen, text, 12f, zenOk ? OrnateStyle.Gold : OrnateStyle.Danger, alpha);
             }
@@ -683,6 +667,12 @@ namespace Client.Main.Controls.UI.Game
             OrnateWidgets.CloseButton(sb, OrnateCloseRect, _ornateCloseHovered, alpha);
             OrnateDraw.TitlePlaque(sb, "Warp", frame.Center.X, frame.Y + 2, 40, alpha);
         }
+
+        private static string FormatMapName(MoveCommandInfo map) =>
+            map.RequiredResets == 0 ? map.DisplayName : $"{map.DisplayName} (R{map.RequiredResets})";
+
+        private static string FormatRequiredLevel(MoveCommandInfo map, int level) =>
+            map.RequiredMasterLevel == 0 ? level.ToString() : $"{level}+{map.RequiredMasterLevel}M";
 
         public void ProcessKeyInput(Keys key, bool isRepeated)
         {

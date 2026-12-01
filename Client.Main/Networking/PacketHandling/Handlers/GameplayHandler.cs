@@ -1,5 +1,7 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Text;
 using System.Threading.Tasks;
 using Client.Main.Controllers;
 using Client.Main.Controls;
@@ -7,6 +9,7 @@ using Client.Main.Controls.UI;
 using Client.Main.Controls.UI.Game;
 using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
+using Client.Main.Data;
 using Client.Main.Models;
 using Client.Main.Objects.Effects;
 using Client.Main.Scenes;
@@ -22,6 +25,57 @@ namespace Client.Main.Networking.PacketHandling.Handlers
     /// </summary>
     public class GameplayHandler : IGamePacketHandler
     {
+        [PacketHandler(0xF5, 0x09)]
+        public Task HandleWarpListExtendedAsync(Memory<byte> packet)
+        {
+            const int entrySize = 44;
+            var span = packet.Span;
+            if (span.Length < 6 || span.Length != 6 + span[5] * entrySize)
+                return Task.CompletedTask;
+
+            var warps = new List<MoveCommandInfo>(span[5]);
+            for (int i = 0; i < span[5]; i++)
+            {
+                var entry = span.Slice(6 + i * entrySize, entrySize);
+                var nameField = entry.Slice(12, 32);
+                int terminator = nameField.IndexOf((byte)0);
+                string name = Encoding.UTF8.GetString(terminator < 0 ? nameField : nameField[..terminator]);
+                int index = BinaryPrimitives.ReadUInt16LittleEndian(entry);
+                if (string.IsNullOrWhiteSpace(name)) name = $"Map {index}";
+                warps.Add(new MoveCommandInfo
+                {
+                    Index = index,
+                    ServerMapName = name,
+                    DisplayName = name,
+                    RequiredLevel = BinaryPrimitives.ReadUInt16LittleEndian(entry[4..]),
+                    RequiredZen = (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(entry[8..])),
+                });
+            }
+
+            MuGame.ScheduleOnMainThread(() => MoveCommandDataManager.Instance.SetServerWarpList(warps));
+            return Task.CompletedTask;
+        }
+
+        [PacketHandler(0xF5, 0x0B)]
+        public Task HandleWarpRequirementsExtendedAsync(Memory<byte> packet)
+        {
+            const int entrySize = 8;
+            var span = packet.Span;
+            if (span.Length < 6 || span.Length != 6 + span[5] * entrySize)
+                return Task.CompletedTask;
+
+            var requirements = new Dictionary<int, (int MasterLevel, uint Resets)>(span[5]);
+            for (int i = 0; i < span[5]; i++)
+            {
+                var entry = span.Slice(6 + i * entrySize, entrySize);
+                requirements[BinaryPrimitives.ReadUInt16LittleEndian(entry)] =
+                    (BinaryPrimitives.ReadUInt16LittleEndian(entry[2..]), BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]));
+            }
+
+            MuGame.ScheduleOnMainThread(() => MoveCommandDataManager.Instance.SetServerWarpRequirements(requirements));
+            return Task.CompletedTask;
+        }
+
         private readonly ILogger<GameplayHandler> _logger;
         private readonly CharacterState _characterState;
         private readonly TargetProtocolVersion _targetVersion;

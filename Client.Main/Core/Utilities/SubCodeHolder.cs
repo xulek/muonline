@@ -26,6 +26,7 @@ namespace Client.Main.Core.Utilities
             DuelStartResult.Code, // AA - Duel start result packet
             ChaosCastleEnterResult.Code, // AF - Chaos Castle enter result packet
             IllusionTempleEnterResult.Code, // BF - Illusion Temple enter result packet
+            0xF5, // OpenMU client extensions
             QuestEventResponse.Code, // F6 - Quest event response packet
             OpenNpcDialog.Code, // F9 - Open NPC dialog packet
             CharacterClassCreationUnlock.Code, // DE - Character class creation unlock packet
