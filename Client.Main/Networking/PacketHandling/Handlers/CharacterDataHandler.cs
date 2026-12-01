@@ -158,9 +158,10 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 switch (_targetVersion)
                 {
                     case TargetProtocolVersion.Season6:
-                        if (packet.Length >= CharacterInformationExtended.Length)
+                        // Older OpenMU sends 92 bytes without the trailing map discriminator.
+                        if (packet.Length >= 92)
                         {
-                            var info = new CharacterInformationExtended(packet);
+                            CharacterInformationExtended info = packet;
                             mapId = info.MapId; x = info.X; y = info.Y;
                             currentExp = info.CurrentExperience;
                             nextExp = info.ExperienceForNextLevel;
@@ -191,7 +192,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         }
                         else if (packet.Length >= CharacterInformation.Length)
                         {
-                            var info = new CharacterInformation(packet);
+                            CharacterInformation info = packet;
                             mapId = info.MapId; x = info.X; y = info.Y;
                             currentExp = info.CurrentExperience;
                             nextExp = info.ExperienceForNextLevel;

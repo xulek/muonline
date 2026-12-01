@@ -116,7 +116,10 @@ namespace Client.Main.Networking
             _connectionManager = new ConnectionManager(loggerFactory, EncryptKeys, DecryptKeys);
 
             _loginService = new LoginService(_connectionManager, _loggerFactory.CreateLogger<LoginService>(), clientVersionBytes, clientSerialBytes, Xor3Keys);
-            _characterService = new CharacterService(_connectionManager, _loggerFactory.CreateLogger<CharacterService>());
+            _characterService = new CharacterService(_connectionManager, _loggerFactory.CreateLogger<CharacterService>())
+            {
+                UseLegacyChatRoomInvitationFormat = settings.UseLegacyChatRoomInvitationFormat
+            };
             _connectServerService = new ConnectServerService(_connectionManager, _loggerFactory.CreateLogger<ConnectServerService>());
 
             _packetRouter = new PacketRouter(loggerFactory, _characterService, _loginService, targetVersion, this, _characterState, _scopeManager, _partyManager, _settings);
