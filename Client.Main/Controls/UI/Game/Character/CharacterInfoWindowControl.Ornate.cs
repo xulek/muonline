@@ -41,6 +41,7 @@ namespace Client.Main.Controls.UI.Game.Character
         private readonly List<OrnateStatCard> _ornateCards = new();
         private readonly List<(string Label, string Value)> _ornateCombat = new();
         private string _ornateName = string.Empty, _ornateClass = string.Empty, _ornateLevel = string.Empty, _ornateExp = string.Empty;
+        private string _ornateResets = string.Empty;
         private string _ornateEmblem = "class_knight";
         private string _ornatePoints = string.Empty;
         private float _ornateExpPct;
@@ -57,6 +58,7 @@ namespace Client.Main.Controls.UI.Game.Character
             _ornateClass = CharacterClassDatabase.GetClassName(s.Class);
             _ornateEmblem = CharacterClasses.EmblemFor(s.Class);
             _ornateLevel = s.MasterLevel > 0 ? $"Level {s.Level}   ·   Master {s.MasterLevel}" : $"Level {s.Level}";
+            _ornateResets = s.Resets is ushort resets ? $"Resets {resets}" : string.Empty;
 
             ulong previous = s.Level > 1 ? (ulong)((s.Level - 1 + 9) * (s.Level - 1) * (s.Level - 1) * 10) : 0;
             ulong inLevel = s.Experience >= previous ? s.Experience - previous : 0;
@@ -261,6 +263,8 @@ namespace Client.Main.Controls.UI.Game.Character
             int textWidth = area.Right - textX - 12;
             OrnateDraw.Text(sb, _ornateClass, new Vector2(textX, area.Y + 7), 14f, OrnateStyle.Gold, alpha, bold: true);
             OrnateDraw.Text(sb, _ornateLevel, new Vector2(textX, area.Y + 26), 12f, OrnateStyle.TextLight, alpha);
+            if (_ornateResets.Length > 0)
+                OrnateDraw.TextRight(sb, _ornateResets, new Rectangle(textX, area.Y + 7, textWidth, 16), 12f, OrnateStyle.TextLight, alpha);
 
             // Experience to the next level.
             var bar = new Rectangle(textX, area.Bottom - 16, textWidth, 8);

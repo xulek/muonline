@@ -180,6 +180,7 @@ namespace Client.Main.Core.Client
         public ushort MaxFruitPoints { get; private set; } = 0;
         public ushort UsedNegativeFruitPoints { get; private set; } = 0;
         public ushort MaxNegativeFruitPoints { get; private set; } = 0;
+        public ushort? Resets { get; internal set; }
 
         // Combat speeds (provided by server, Season 6)
         public ushort AttackSpeed { get; private set; } = 0;

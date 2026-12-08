@@ -1269,13 +1269,23 @@ namespace Client.Main
         {
             if (disposing)
             {
-                DisposeNetworkSafely();   // ← won't be called a second time
-                _taskScheduler?.Dispose();
-                DisposeTelemetrySafely();
-                AppLoggerFactory?.Dispose();
+                ReleaseOwnResources();
             }
             base.Dispose(disposing);
             Instance = null;
+        }
+
+        private int _resourcesReleased;
+
+        private void ReleaseOwnResources()
+        {
+            if (Interlocked.Exchange(ref _resourcesReleased, 1) != 0)
+                return;
+
+            DisposeNetworkSafely();
+            _taskScheduler?.Dispose();
+            DisposeTelemetrySafely();
+            AppLoggerFactory?.Dispose();
         }
 
         // Private Instance Methods
@@ -1983,13 +1993,27 @@ namespace Client.Main
             }
             else
             {
-                _graphics.PreferredBackBufferWidth = Math.Max(1, graphics.Width);
-                _graphics.PreferredBackBufferHeight = Math.Max(1, graphics.Height);
-                _graphics.IsFullScreen = graphics.IsFullScreen;
+                if (graphics.IsBorderless)
+                {
+                    if (_graphics.IsFullScreen && _graphics.HardwareModeSwitch)
+                    {
+                        // Restore the desktop mode before querying its resolution.
+                        _graphics.IsFullScreen = false;
+                        _graphics.ApplyChanges();
+                    }
 
-                // In fullscreen mode, we need HardwareModeSwitch = true to actually change resolution.
-                // In windowed/borderless mode, keep it false to avoid exclusive fullscreen.
-                _graphics.HardwareModeSwitch = graphics.IsFullScreen;
+                    var desktop = GraphicsDevice.Adapter.CurrentDisplayMode;
+                    _graphics.PreferredBackBufferWidth = Math.Max(1, desktop.Width);
+                    _graphics.PreferredBackBufferHeight = Math.Max(1, desktop.Height);
+                }
+                else
+                {
+                    _graphics.PreferredBackBufferWidth = Math.Max(1, graphics.Width);
+                    _graphics.PreferredBackBufferHeight = Math.Max(1, graphics.Height);
+                }
+
+                _graphics.IsFullScreen = graphics.IsFullScreen || graphics.IsBorderless;
+                _graphics.HardwareModeSwitch = graphics.IsFullScreen && !graphics.IsBorderless;
 
                 _graphics.ApplyChanges();
 
@@ -2329,7 +2353,7 @@ namespace Client.Main
             }
         }
 
-        public static void PersistDisplaySettings(int width, int height, bool isFullScreen)
+        public static void PersistDisplaySettings(int width, int height, bool isFullScreen, bool isBorderless)
         {
             var logger = AppLoggerFactory?.CreateLogger<MuGame>();
             try
@@ -2352,6 +2376,7 @@ namespace Client.Main
                 graphics["Width"] = width;
                 graphics["Height"] = height;
                 graphics["IsFullScreen"] = isFullScreen;
+                graphics["IsBorderless"] = isBorderless;
 
                 var options = new JsonSerializerOptions { WriteIndented = true };
                 File.WriteAllText(LocalSettingsPath, root.ToJsonString(options));
@@ -2517,8 +2542,8 @@ namespace Client.Main
         /// </summary>
         private void OnGameExiting(object sender, EventArgs e)
         {
-            // Dispose the game instance and all resources
-            DisposeInstance();
+            // The window and device are still in use by the game loop during Exiting.
+            ReleaseOwnResources();
             // Force process exit to avoid lingering background process
             Environment.Exit(0);
         }

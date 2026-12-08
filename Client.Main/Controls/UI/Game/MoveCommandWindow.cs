@@ -297,7 +297,7 @@ namespace Client.Main.Controls.UI.Game
                 {
                     X = PADDING_LEFT + COL_ZEN_X,
                     Y = currentY,
-                    Text = mapInfo.RequiredZen.ToString(),
+                    Text = OrnateItemUi.FormatZen(mapInfo.RequiredZen),
                     FontSize = 9.5f,
                     TextColor = zenColor,
                     ControlSize = new Point(mapContentWidth - COL_ZEN_X, ITEM_HEIGHT - 1)

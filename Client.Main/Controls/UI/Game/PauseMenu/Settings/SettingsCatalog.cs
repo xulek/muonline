@@ -49,7 +49,7 @@ namespace Client.Main.Controls.UI.Game.PauseMenu.Settings
             var settings = MuGame.AppSettings?.Graphics;
             if (settings != null)
             {
-                var resolutions = SettingsActions.SupportedResolutions(settings.IsFullScreen);
+                var resolutions = SettingsActions.SupportedResolutions(settings.IsFullScreen && !settings.IsBorderless);
                 var labels = resolutions.ConvertAll(r => $"{r.X} x {r.Y}");
                 list.Add(new SettingChoice
                 {
@@ -57,18 +57,21 @@ namespace Client.Main.Controls.UI.Game.PauseMenu.Settings
                     Persist = false,
                     Description = "Window or screen size. 16:9 modes keep the interface proportions intact.",
                     Choices = labels,
+                    IsAvailable = () => !settings.IsBorderless,
                     GetIndex = () => resolutions.FindIndex(r => r.X == settings.Width && r.Y == settings.Height),
                     SetIndex = i => SettingsActions.SetResolution(resolutions[i].X, resolutions[i].Y)
                 });
-                list.Add(new SettingToggle
+                list.Add(new SettingChoice
                 {
-                    Label = "Fullscreen",
+                    Label = "Window Mode",
                     Persist = false,
-                    Description = "Run the game in exclusive fullscreen instead of a window.",
-                    Get = () => settings.IsFullScreen,
-                    Set = value =>
+                    Description = "Borderless uses the monitor's desktop resolution.",
+                    Choices = new[] { "Windowed", "Borderless", "Fullscreen" },
+                    GetIndex = () => (int)(settings.IsBorderless ? WindowMode.Borderless :
+                        settings.IsFullScreen ? WindowMode.Fullscreen : WindowMode.Windowed),
+                    SetIndex = i =>
                     {
-                        SettingsActions.SetFullscreen(value);
+                        SettingsActions.SetWindowMode((WindowMode)i);
                         rebuild(); // fullscreen limits the resolution list to adapter modes
                     }
                 });

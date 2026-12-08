@@ -790,6 +790,7 @@ namespace Client.Main.Networking
         internal void ResetCharacterSession()
         {
             _characterService.ResetNpcDialog();
+            _characterState.Resets = null;
             _characterState.ClearItemExpirations();
             MuGame.ScheduleOnMainThread(() =>
             {

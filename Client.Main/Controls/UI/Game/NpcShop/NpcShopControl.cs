@@ -282,9 +282,7 @@ namespace Client.Main.Controls.UI.Game
                 if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) &&
                     MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
                 {
-                    Visible = false;
-                    HandleVisibilityLost();
-                    _wasVisible = false;
+                    CloseWindow();
                     return;
                 }
 
@@ -312,8 +310,7 @@ namespace Client.Main.Controls.UI.Game
                 // Handle close button
                 if (leftJustPressed && _closeHovered)
                 {
-                    Visible = false;
-                    HandleVisibilityLost();
+                    CloseWindow();
                     return;
                 }
 
@@ -995,6 +992,25 @@ namespace Client.Main.Controls.UI.Game
             }
 
             return null;
+        }
+
+        internal void OpenWindow(bool canRepair)
+        {
+            _closeRequestSent = false;
+            SetRepairShop(canRepair);
+            Visible = true;
+            BringToFront();
+        }
+
+        public bool CloseWindow()
+        {
+            if (!Visible && !_pendingShow)
+                return false;
+
+            Visible = false;
+            HandleVisibilityLost();
+            _wasVisible = false;
+            return true;
         }
 
         private void HandleVisibilityLost()

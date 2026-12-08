@@ -29,6 +29,36 @@ namespace Client.Main.Helpers
         /// </summary>
         public static bool BatchIsBegun => Stack.Count > 0;
 
+        /// <summary>Flushes the active batch before switching render targets and resumes it on disposal.</summary>
+        public static SuspendedBatch Suspend()
+        {
+            var stack = Stack;
+            if (stack.Count == 0)
+                return default;
+
+            var current = stack.Peek();
+            current.State.End(current.Batch);
+            _threadStack = null;
+            return new SuspendedBatch(stack);
+        }
+
+        public readonly struct SuspendedBatch : IDisposable
+        {
+            private readonly object _savedStack;
+
+            internal SuspendedBatch(object savedStack) => _savedStack = savedStack;
+
+            public void Dispose()
+            {
+                if (_savedStack is not Stack<ScopeEntry> stack)
+                    return;
+
+                _threadStack = stack;
+                var previous = stack.Peek();
+                previous.State.Begin(previous.Batch);
+            }
+        }
+
         /// <summary>
         /// Clears a corrupted nested SpriteBatch scope after a contained render exception.
         /// Only the currently active batch is ended; all bookkeeping entries are then removed

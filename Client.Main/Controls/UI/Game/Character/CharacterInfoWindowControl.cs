@@ -1045,6 +1045,9 @@ namespace Client.Main.Controls.UI.Game.Character
                 _statPointsText.Text = snapshot.LevelUpPoints > 0 ? $"Points: {snapshot.LevelUpPoints}" : string.Empty;
             }
 
+            if (snapshot.Resets is ushort resets)
+                _levelText.Text += $"   Resets: {resets}";
+
             ushort usedFruitPoints = snapshot.Level > 9 ? snapshot.UsedFruitPoints : (ushort)0;
             ushort maxFruitPoints = snapshot.Level > 9 ? snapshot.MaxFruitPoints : (ushort)0;
             ushort usedNegativeFruitPoints = snapshot.Level > 9 ? snapshot.UsedNegativeFruitPoints : (ushort)0;
@@ -1325,6 +1328,7 @@ namespace Client.Main.Controls.UI.Game.Character
                 MaxFruitPoints = state.MaxFruitPoints;
                 UsedNegativeFruitPoints = state.UsedNegativeFruitPoints;
                 MaxNegativeFruitPoints = state.MaxNegativeFruitPoints;
+                Resets = state.Resets;
 
                 var phys = GetPhysicalDamage(state);
                 PhysicalMin = phys.min;
@@ -1381,6 +1385,7 @@ namespace Client.Main.Controls.UI.Game.Character
             public readonly ushort MaxFruitPoints;
             public readonly ushort UsedNegativeFruitPoints;
             public readonly ushort MaxNegativeFruitPoints;
+            public readonly ushort? Resets;
             public readonly int PhysicalMin;
             public readonly int PhysicalMax;
             public readonly int MagicalMin;
@@ -1449,6 +1454,7 @@ namespace Client.Main.Controls.UI.Game.Character
                        MaxFruitPoints == other.MaxFruitPoints &&
                        UsedNegativeFruitPoints == other.UsedNegativeFruitPoints &&
                        MaxNegativeFruitPoints == other.MaxNegativeFruitPoints &&
+                       Resets == other.Resets &&
                        PhysicalMin == other.PhysicalMin &&
                        PhysicalMax == other.PhysicalMax &&
                        MagicalMin == other.MagicalMin &&

@@ -232,7 +232,9 @@ namespace Client.Main.Core.Utilities
                 offset += socketCount;
             }
 
-            if (offset < ExtendedItemMinLength || offset > ExtendedItemMaxLength)
+            // This method takes a complete item. A fixed-length legacy item can start
+            // with bytes that look like the header of a much shorter extended item.
+            if (offset != data.Length || offset > ExtendedItemMaxLength)
             {
                 return false;
             }

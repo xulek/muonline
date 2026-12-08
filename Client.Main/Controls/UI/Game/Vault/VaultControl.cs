@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -159,6 +160,7 @@ namespace Client.Main.Controls.UI.Game
         private GameTime _currentGameTime;
         private bool _wasVisible;
         private bool _closeRequestSent;
+        private int _contentGeneration;
         private bool _closeHovered;
         private bool _pendingShow;
         private bool _warmupComplete;
@@ -528,7 +530,8 @@ namespace Client.Main.Controls.UI.Game
 
             if (_characterState != null)
             {
-                _characterState.VaultItemsChanged -= RefreshVaultContent;
+                _characterState.VaultItemsChanged -= OnVaultItemsChanged;
+                Interlocked.Increment(ref _contentGeneration);
                 _characterState = null;
             }
 
@@ -682,17 +685,21 @@ namespace Client.Main.Controls.UI.Game
             Client.Main.Graphics.UiRenderTargetPool.Return(_staticSurface);
             _staticSurface = Client.Main.Graphics.UiRenderTargetPool.Rent(gd, WINDOW_WIDTH, WINDOW_HEIGHT);
 
+            using var suspendedBatch = SpriteBatchScope.Suspend();
             var previousTargets = gd.GetRenderTargets();
-            gd.SetRenderTarget(_staticSurface);
-            gd.Clear(Color.Transparent);
-
-            var spriteBatch = GraphicsManager.Instance.Sprite;
-            using (new SpriteBatchScope(spriteBatch, SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp))
+            try
             {
+                gd.SetRenderTarget(_staticSurface);
+                gd.Clear(Color.Transparent);
+
+                var spriteBatch = GraphicsManager.Instance.Sprite;
+                using var surfaceBatch = new SpriteBatchScope(spriteBatch, SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp);
                 DrawStaticElements(spriteBatch);
             }
-
-            gd.SetRenderTargets(previousTargets);
+            finally
+            {
+                gd.SetRenderTargets(previousTargets);
+            }
             _staticSurfaceDirty = false;
         }
 
@@ -1081,7 +1088,7 @@ namespace Client.Main.Controls.UI.Game
 
             string zenText = _isZenInputActive
                 ? $"{(_zenMoveDirection == VaultMoveMoneyRequest.VaultMoneyMoveDirection.InventoryToVault ? "IN" : "OUT")}: {(_zenInputText.Length == 0 ? "0" : _zenInputText)}{(_zenInputShowCursor ? "|" : string.Empty)}"
-                : _vaultZen.ToString();
+                : OrnateItemUi.FormatZen(_vaultZen);
             float scale = 0.35f;
             Vector2 size = _font.MeasureString(zenText) * scale;
             Vector2 pos = new(zenRect.X + 8, zenRect.Y + (zenRect.Height - size.Y) / 2);
@@ -1715,6 +1722,7 @@ namespace Client.Main.Controls.UI.Game
             CancelZenInput();
             SendCloseNpcRequest();
             _characterState?.ClearVaultItems();
+            Interlocked.Increment(ref _contentGeneration);
             _items.Clear();
             _serverSlots.Clear();
             ClearGrid();
@@ -1752,8 +1760,18 @@ namespace Client.Main.Controls.UI.Game
             _characterState = MuGame.Network?.GetCharacterState();
             if (_characterState != null)
             {
-                _characterState.VaultItemsChanged += RefreshVaultContent;
+                _characterState.VaultItemsChanged += OnVaultItemsChanged;
             }
+        }
+
+        private void OnVaultItemsChanged()
+        {
+            int generation = Volatile.Read(ref _contentGeneration);
+            MuGame.ScheduleOnMainThread(() =>
+            {
+                if (generation == Volatile.Read(ref _contentGeneration))
+                    RefreshVaultContent();
+            });
         }
 
         private void RefreshVaultContent()

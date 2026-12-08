@@ -28,6 +28,9 @@ using CharacterClassNumber = MUnique.OpenMU.Network.Packets.CharacterClassNumber
 using FruitUsage = MUnique.OpenMU.Network.Packets.ClientToServer.ConsumeItemRequest.FruitUsage;
 using ItemStorageKind = MUnique.OpenMU.Network.Packets.ItemStorageKind;
 using LahapJewelMixRequest = MUnique.OpenMU.Network.Packets.ClientToServer.LahapJewelMixRequest;
+using CharacterInformation = MUnique.OpenMU.Network.Packets.ServerToClient.CharacterInformation;
+using CharacterInformationExtended = MUnique.OpenMU.Network.Packets.ServerToClient.CharacterInformationExtended;
+using LegacyQuestState = MUnique.OpenMU.Network.Packets.LegacyQuestState;
 using NpcWindowResponse = MUnique.OpenMU.Network.Packets.ServerToClient.NpcWindowResponse;
 
 var logs = NullLoggerFactory.Instance;
@@ -704,6 +707,63 @@ await network.GetCharacterService().SendConsumeItemRequestAsync(25, fruitUsage: 
 var removeFruitPacket = DrainLoginOutput();
 Check(removeFruitPacket is [0xC3, 6, 0x26, 25, 0, 1], "Fruit consumption can request removing points",
     Convert.ToHexString(removeFruitPacket));
+
+var characterService = network.GetCharacterService();
+await Route(C1(0xA0, 7, 0xAA, 0x36));
+Check(state.HasLegacyQuestStateList &&
+      state.GetLegacyQuestState(5) == LegacyQuestState.Active &&
+      state.GetLegacyQuestState(6) == LegacyQuestState.Inactive,
+    "The legacy quest list preserves an active Barracks quest");
+await Route(C1(0xA0, 7, 0xAA, 0x1A));
+Check(state.GetLegacyQuestState(5) == LegacyQuestState.Complete &&
+      state.GetLegacyQuestState(6) == LegacyQuestState.Active,
+    "The next quest list replaces the Barracks quest with the active Refuge quest");
+
+await characterService.SendEnterOnWerewolfRequestAsync(0x9234);
+var barracksPackets = DrainLoginOutput();
+Check(barracksPackets is [0xC3, 5, 0x30, 0x12, 0x34, 0xC1, 4, 0xD0, 0x07],
+    "Barracks entry opens Quarrel's NPC dialog first so OpenMU can validate the opened NPC",
+    Convert.ToHexString(barracksPackets));
+await characterService.SendCloseNpcRequestAsync();
+_ = DrainLoginOutput();
+
+// Current and 92-byte extended character info both carry resets. Retail packets have no field.
+foreach (int length in new[] { 92, CharacterInformationExtended.Length }.Distinct())
+{
+    var info = new byte[length];
+    _ = new CharacterInformationExtended(info) { Resets = 513 };
+    info[1] = (byte)length;
+    await Route(info);
+    Check(state.Resets == 513, $"F3/03 reads the reset count from the {length}-byte extended packet");
+}
+var retailInfo = new byte[CharacterInformation.Length];
+_ = new CharacterInformation(retailInfo);
+await Route(retailInfo);
+Check(state.Resets == null, "F3/03 without a reset count clears the previous character's value");
+
+// The list carries no NPC ID. Drop responses after closing a conversation and accept fresh ones after reopening.
+var merchantWindow = new byte[NpcWindowResponse.Length];
+_ = new NpcWindowResponse(merchantWindow) { Window = NpcWindowResponse.NpcWindow.Merchant };
+var merchantItems = C2(0x31, [0, 1, 0, 0xE0, 13, 0, 1, 0]);
+await characterService.SendTalkToNpcRequestAsync(0x0011);
+await characterService.SendCloseNpcRequestAsync();
+await Route(merchantWindow);
+await Route(merchantItems);
+Check(!NpcShopControl.Instance.Visible && state.GetShopItems().Count == 0,
+    "Merchant responses after closing the conversation do not open a stale shop");
+await characterService.SendTalkToNpcRequestAsync(0x0011);
+await router.RoutePacketAsync(new ReadOnlySequence<byte>(merchantWindow));
+await router.RoutePacketAsync(new ReadOnlySequence<byte>(merchantItems));
+await characterService.SendCloseNpcRequestAsync();
+await characterService.SendTalkToNpcRequestAsync(0x0011);
+dispatcher.ProcessPending();
+Check(!NpcShopControl.Instance.Visible && state.GetShopItems().Count == 0,
+    "Queued responses from a closed conversation do not attach to its replacement");
+await Route(merchantWindow);
+await Route(merchantItems);
+Check(NpcShopControl.Instance.Visible && state.GetShopItems().ContainsKey(0),
+    "Reopening the merchant accepts the new window and item list");
+NpcShopControl.Instance.CloseWindow();
 
 // The cash shop uses script version identifiers and separate wallet balances.
 var cashShop = network.GetCashShopManager();

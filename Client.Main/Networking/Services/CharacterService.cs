@@ -1439,31 +1439,36 @@ namespace Client.Main.Networking.Services
             }
         }
 
-        private volatile bool _npcDialogOpen;
+        private object _npcDialog;
 
         /// <summary>
         /// True between a talk-to-NPC request and the next close-NPC request. The server keeps the player in
         /// its NpcDialogOpened state meanwhile, so the client has to end the conversation (e.g. when walking away).
         /// </summary>
-        public bool IsNpcDialogOpen => _npcDialogOpen;
+        public bool IsNpcDialogOpen => NpcDialog != null;
 
-        internal void ResetNpcDialog() => _npcDialogOpen = false;
+        internal object NpcDialog => System.Threading.Volatile.Read(ref _npcDialog);
+
+        internal void ResetNpcDialog() => System.Threading.Volatile.Write(ref _npcDialog, null);
 
         /// <summary>
         /// Sends a talk-to-NPC request to the server for the specified NPC network id (masked).
         /// </summary>
-        public async Task SendTalkToNpcRequestAsync(ushort npcNetworkId)
+        public async Task<bool> SendTalkToNpcRequestAsync(ushort npcNetworkId)
         {
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("Not connected - cannot send talk to NPC request.");
-                return;
+                return false;
             }
 
             // Ensure masked id (server expects 0x7FFF range)
             ushort masked = (ushort)(npcNetworkId & 0x7FFF);
 
             _logger.LogInformation("Sending TalkToNpcRequest for NPC {NpcId:X4}...", masked);
+            // A response can arrive while a talk request is still being flushed.
+            var dialog = new object();
+            System.Threading.Volatile.Write(ref _npcDialog, dialog);
             try
             {
                 await _connectionManager.Connection.SendAsync(() =>
@@ -1473,12 +1478,14 @@ namespace Client.Main.Networking.Services
                     packet.NpcId = masked; // BigEndian is handled by the struct
                     return len;
                 });
-                _npcDialogOpen = true;
                 _logger.LogInformation("TalkToNpcRequest sent for NPC {NpcId:X4}.", masked);
+                return ReferenceEquals(NpcDialog, dialog);
             }
             catch (Exception ex)
             {
+                System.Threading.Interlocked.CompareExchange(ref _npcDialog, null, dialog);
                 _logger.LogError(ex, "Error sending TalkToNpcRequest for NPC {NpcId:X4}.", masked);
+                return false;
             }
         }
 
@@ -1674,10 +1681,15 @@ namespace Client.Main.Networking.Services
         }
 
         /// <summary>
-        /// Sends EnterOnWerewolfRequest (C1 D0 07) to enter Barracks of Balgass during 3rd class quest.
+        /// Opens Werewolf Quarrel's dialog before requesting entry to the Barracks of Balgass.
         /// </summary>
-        public async Task SendEnterOnWerewolfRequestAsync()
+        public async Task SendEnterOnWerewolfRequestAsync(ushort npcNetworkId)
         {
+            if (!await SendTalkToNpcRequestAsync(npcNetworkId))
+            {
+                return;
+            }
+
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("Not connected - cannot send EnterOnWerewolfRequest.");
@@ -1732,13 +1744,13 @@ namespace Client.Main.Networking.Services
         /// </summary>
         public async Task SendCloseNpcRequestAsync()
         {
+            ResetNpcDialog();
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("Not connected - cannot send close NPC request.");
                 return;
             }
 
-            _npcDialogOpen = false;
             _logger.LogInformation("Sending CloseNpcRequest (0x31) ...");
             try
             {

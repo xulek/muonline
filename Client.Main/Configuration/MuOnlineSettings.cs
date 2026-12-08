@@ -16,6 +16,7 @@ namespace Client.Main.Configuration
         public int Width { get; set; } = 1280;
         public int Height { get; set; } = 720;
         public bool IsFullScreen { get; set; }
+        public bool IsBorderless { get; set; }
         public int UiVirtualWidth { get; set; } = 1280;
         public int UiVirtualHeight { get; set; } = 720;
         public string QualityPreset { get; set; } = "Auto";

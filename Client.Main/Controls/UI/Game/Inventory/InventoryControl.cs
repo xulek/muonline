@@ -825,7 +825,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         {
             if (_zenText != null)
             {
-                _zenText.Text = ZenAmount.ToString();
+                _zenText.Text = OrnateItemUi.FormatZen(ZenAmount);
             }
         }
 

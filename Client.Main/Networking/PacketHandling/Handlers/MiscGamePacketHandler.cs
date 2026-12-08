@@ -1300,7 +1300,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                var qList = new LegacyQuestStateList(packet);
+                LegacyQuestStateList qList = packet;
                 _characterState.SetLegacyQuestStates(qList);
                 _logger.LogInformation(
                     "Legacy quest list received: {Count} entries",

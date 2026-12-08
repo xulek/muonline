@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using MUnique.OpenMU.Network.Packets.ServerToClient;
@@ -193,7 +194,10 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                 if (resp.Window == NpcWindowResponse.NpcWindow.Merchant || resp.Window == NpcWindowResponse.NpcWindow.Merchant1)
                 {
-                    _characterState.ClearShopItems();
+                    var service = _networkManager?.GetCharacterService();
+                    var dialog = service?.NpcDialog;
+                    if (service != null && dialog == null)
+                        return Task.CompletedTask;
 
                     // Check if the NPC can repair items using the last NPC type number
                     bool canRepair = false;
@@ -206,10 +210,12 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                     MuGame.ScheduleOnMainThread(() =>
                     {
+                        if (!ReferenceEquals(dialog, service?.NpcDialog))
+                            return;
+
+                        _characterState.ClearShopItems();
                         var shop = NpcShopControl.Instance;
-                        shop.SetRepairShop(canRepair);
-                        shop.Visible = true;
-                        shop.BringToFront();
+                        shop.OpenWindow(canRepair);
 
                         // Also open the inventory side-by-side
                         var scene = MuGame.Instance?.ActiveScene as GameScene;
@@ -328,6 +334,12 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     (list.Type == StoreItemList.ItemWindow.ChaosMachine || list.Type == StoreItemList.ItemWindow.ResurrectionFailed);
                 bool toChaosMachine = _lastWindow == NpcWindowResponse.NpcWindow.ChaosMachine || isMixResultList || list.Type == StoreItemList.ItemWindow.ChaosMachine;
                 bool toVault = !toChaosMachine && _lastWindow == NpcWindowResponse.NpcWindow.VaultStorage;
+                var service = _networkManager?.GetCharacterService();
+                var dialog = service?.NpcDialog;
+                if (!toChaosMachine && !toVault && service != null && dialog == null)
+                    return Task.CompletedTask;
+
+                var shopItems = !toChaosMachine && !toVault ? new List<(byte Slot, byte[] Data)>(count) : null;
 
                 if (isMixResultList)
                 {
@@ -345,10 +357,6 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 else if (toVault)
                 {
                     _characterState.ClearVaultItems();
-                }
-                else
-                {
-                    _characterState.ClearShopItems();
                 }
 
                 int parsedItems = 0;
@@ -404,7 +412,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                         if (toChaosMachine) _characterState.AddOrUpdateChaosMachineItem(slot, data);
                         else if (toVault) _characterState.AddOrUpdateVaultItem(slot, data);
-                        else _characterState.AddOrUpdateShopItem(slot, data);
+                        else shopItems.Add((slot, data));
 
                         parsedItems++;
                     }
@@ -419,7 +427,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                         if (toChaosMachine) _characterState.AddOrUpdateChaosMachineItem(slot, data);
                         else if (toVault) _characterState.AddOrUpdateVaultItem(slot, data);
-                        else _characterState.AddOrUpdateShopItem(slot, data);
+                        else shopItems.Add((slot, data));
 
                         parsedItems++;
                     }
@@ -433,7 +441,16 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                 if (toChaosMachine) _characterState.RaiseChaosMachineItemsChanged();
                 else if (toVault) _characterState.RaiseVaultItemsChanged();
-                else _characterState.RaiseShopItemsChanged();
+                else MuGame.ScheduleOnMainThread(() =>
+                {
+                    if (!ReferenceEquals(dialog, service?.NpcDialog))
+                        return;
+
+                    _characterState.ClearShopItems();
+                    foreach (var (slot, data) in shopItems)
+                        _characterState.AddOrUpdateShopItem(slot, data);
+                    _characterState.RaiseShopItemsChanged();
+                });
             }
             catch (Exception ex)
             {

@@ -402,6 +402,8 @@ _modelObj = model;
             // Find model bounds directly from vertices
             Vector3 min = new Vector3(float.MaxValue);
             Vector3 max = new Vector3(float.MinValue);
+            Vector3 rawMin = new Vector3(float.MaxValue);
+            Vector3 rawMax = new Vector3(float.MinValue);
             bool hasVertices = false;
 
             // Build rotation matrix from model angle
@@ -425,6 +427,8 @@ _modelObj = model;
                     // Vertex position in model's local space
                     Vector3 localPos = new Vector3(vert.Position.X, vert.Position.Y, vert.Position.Z);
                     Vector3 transformedPos = Vector3.Transform(localPos, boneMatrix);
+                    rawMin = Vector3.Min(rawMin, transformedPos);
+                    rawMax = Vector3.Max(rawMax, transformedPos);
 
                     // Apply model rotation
                     Vector3 rotatedPos = Vector3.Transform(transformedPos, rotationMatrix);
@@ -445,6 +449,25 @@ _modelObj = model;
                     new Vector3(-20, -20, 0),
                     new Vector3(20, 20, 40));
                 return;
+            }
+
+            // Keep compact drops such as pets from obscuring neighbouring items.
+            float groundExtentCap = (_definition?.Width, _definition?.Height) switch
+            {
+                (1, 1) => 80f,
+                (1, 2) => 90f,
+                (2, 2) => 100f,
+                (2, 3) => 160f,
+                _ => float.MaxValue,
+            };
+            Vector3 rawSize = rawMax - rawMin;
+            float groundExtent = MathF.Max(rawSize.X, MathF.Max(rawSize.Y, rawSize.Z)) * model.Scale;
+            if (groundExtent > groundExtentCap)
+            {
+                float shrink = groundExtentCap / groundExtent;
+                model.Scale *= shrink;
+                min *= shrink;
+                max *= shrink;
             }
 
             // Move model up so its lowest point is at Z=0 (ground level)

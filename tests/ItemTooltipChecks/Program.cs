@@ -95,5 +95,19 @@ Check(raven.Any(l => l.text == GlobalText.Get(1214)), "pet tooltip header");
 var ancStyled = ItemUiHelper.BuildTooltipLines(new InventoryItem(ItemDatabase.GetItemDefinition(Item(7, 3, 6, 40, ancient: 0x11)), Point.Zero, Item(7, 3, 6, 40, ancient: 0x11), 40), new ItemTooltipContext { Character = state });
 Check(ancStyled.GetStyle(0).Background.HasValue && ancStyled.GetStyle(0).Bold, "ancient name row: bold with GREEN_BLUE background");
 
+var soulRecovery = Show("Wings of Soul with recovery and an excellent flag", Item(12, 4, 15, 255, option: 0x04, exc: 0x20));
+var soulMagic = Show("Wings of Soul with wizardry damage", Item(12, 4, 15, 255, option: 0x24));
+Check(soulRecovery.All(l => l.text != "Additional Wizardry Dmg +16") &&
+      soulMagic.Any(l => l.text == "Additional Wizardry Dmg +16"),
+    "Extended Wings of Soul use the option type even when excellent bits disagree");
+var eternalMagic = Show("Wing of Eternal with wizardry damage", Item(12, 37, 0, 255, option: 0x34));
+var eternalDefense = Show("Wing of Eternal with defense", Item(12, 37, 0, 255, option: 0x24, exc: 0x10));
+Check(eternalMagic.Any(l => l.text == "Additional Wizardry Dmg +16") &&
+      eternalDefense.Any(l => l.text == "Additional defense +16"),
+    "Extended Wing of Eternal distinguishes wizardry damage from defense");
+var legacySoul = Show("Legacy Wings of Soul with wizardry damage",
+    new byte[] { 4, 0x78, 255, 0x60, 0, 0xC0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF });
+Check(legacySoul.Any(l => l.text == "Additional Wizardry Dmg +16"), "Legacy wings still read the option type from the excellent byte");
+
 Console.WriteLine(failures == 0 ? "All item tooltip checks passed." : $"{failures} check(s) failed.");
 return failures == 0 ? 0 : 1;

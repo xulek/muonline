@@ -1,5 +1,4 @@
 using System;
-using System.Threading.Tasks;
 using Client.Main.Controls.UI.Game;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Controls.UI.Game.Trade;
@@ -21,12 +20,10 @@ namespace Client.Main.Scenes
         public void OnHeroMoved(object sender, EventArgs e)
         {
             bool npcClosed = false;
-            if (NpcShopControl.Instance.Visible)
+            if (NpcShopControl.Instance.CloseWindow())
             {
                 _logger?.LogInformation("Hero moved, closing NPC shop window.");
-                NpcShopControl.Instance.Visible = false;
                 CloseInventoryIfVisible();
-                SendCloseNpcRequestAsync();
                 npcClosed = true;
             }
 
@@ -118,7 +115,7 @@ namespace Client.Main.Scenes
             }
         }
 
-        private void SendCloseNpcRequestAsync()
+        private async void SendCloseNpcRequestAsync()
         {
             var svc = MuGame.Network?.GetCharacterService();
             if (svc == null)
@@ -126,17 +123,14 @@ namespace Client.Main.Scenes
                 return;
             }
 
-            Task.Run(async () =>
+            try
             {
-                try
-                {
-                    await svc.SendCloseNpcRequestAsync();
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogError(ex, "Failed to send close NPC request");
-                }
-            });
+                await svc.SendCloseNpcRequestAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogError(ex, "Failed to send close NPC request");
+            }
         }
     }
 }

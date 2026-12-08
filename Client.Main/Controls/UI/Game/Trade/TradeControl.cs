@@ -1,4 +1,5 @@
 using System;
+using Client.Main.Controls.UI.Ornate;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Client.Main;
@@ -925,7 +926,7 @@ namespace Client.Main.Controls.UI.Game.Trade
 
             // Partner money
             {
-                string moneyText = _partnerMoney.ToString();
+                string moneyText = OrnateItemUi.FormatZen(_partnerMoney);
                 float scale = 0.35f;
                 Vector2 pos = new(
                     DisplayRectangle.X + _partnerMoneyRect.X + 8,
@@ -951,7 +952,7 @@ namespace Client.Main.Controls.UI.Game.Trade
             {
                 string moneyText = _isMoneyInputActive
                     ? (_moneyInputText.Length == 0 ? "0" : _moneyInputText) + (_moneyInputShowCursor ? "|" : string.Empty)
-                    : _myMoney.ToString();
+                    : OrnateItemUi.FormatZen(_myMoney);
                 float scale = 0.35f;
 
                 var screenRect = Translate(_myMoneyInputRect);

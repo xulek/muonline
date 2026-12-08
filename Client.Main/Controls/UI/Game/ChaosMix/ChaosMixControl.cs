@@ -409,17 +409,21 @@ namespace Client.Main.Controls.UI.Game
             Client.Main.Graphics.UiRenderTargetPool.Return(_staticSurface);
             _staticSurface = Client.Main.Graphics.UiRenderTargetPool.Rent(gd, ControlSize.X, ControlSize.Y);
 
+            using var suspendedBatch = SpriteBatchScope.Suspend();
             var prevTargets = gd.GetRenderTargets();
-            gd.SetRenderTarget(_staticSurface);
-            gd.Clear(Color.Transparent);
-
-            var sb = GraphicsManager.Instance.Sprite;
-            using (new SpriteBatchScope(sb, SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp))
+            try
             {
+                gd.SetRenderTarget(_staticSurface);
+                gd.Clear(Color.Transparent);
+
+                var sb = GraphicsManager.Instance.Sprite;
+                using var surfaceBatch = new SpriteBatchScope(sb, SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp);
                 DrawStaticElements(sb);
             }
-
-            gd.SetRenderTargets(prevTargets);
+            finally
+            {
+                gd.SetRenderTargets(prevTargets);
+            }
             _staticSurfaceDirty = false;
         }
 
