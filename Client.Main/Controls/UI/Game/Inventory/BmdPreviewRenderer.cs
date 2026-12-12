@@ -1182,7 +1182,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 gd.RasterizerState = RasterizerState.CullNone;
                 gd.SamplerStates[0] = GraphicsManager.GetQualityLinearWrapSamplerState();
 
-                Matrix view = Matrix.CreateLookAt(new Vector3(0, 0, 40f), Vector3.Zero, Vector3.Up);
+                // The camera sits 40 units in front of the item looking straight at it, which is just a pull-back.
+                // Built directly: Matrix.CreateLookAt returned NaN in Android release builds and blanked every preview.
+                Matrix view = Matrix.CreateTranslation(0f, 0f, -40f);
                 Matrix projection = Matrix.CreatePerspectiveFieldOfView(
                     MathHelper.ToRadians(30f),
                     (float)width / height,
@@ -1240,7 +1242,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
                 // Dark-textured models disappear on the dark slot background: draw a soft light
                 // silhouette behind them (not in the original client, readability only).
-                if (IsDarkPreviewModel(bmd))
+                // Not on Android: there the pass turned these previews (potions, pets, pendants) into black squares.
+                if (!OperatingSystem.IsAndroid() && IsDarkPreviewModel(bmd))
                     RenderDarkModelOutline(gd, bmd, pose, world, view, projection, height);
 
                 bool useItemMaterial = props.ShouldUseItemMaterial &&
