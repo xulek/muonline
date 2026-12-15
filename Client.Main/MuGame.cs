@@ -1934,12 +1934,17 @@ namespace Client.Main
             // composited image much darker.
             Effect gammaEffect = null;
 
+            // Match the following UI batch on Android. Switching from CullNone
+            // on the backbuffer blit can drop the first HUD batch on ANGLE.
+            var rasterizer = OperatingSystem.IsAndroid() && ActiveScene is GameScene && destination == null
+                ? RasterizerState.CullCounterClockwise
+                : RasterizerState.CullNone;
             GraphicsManager.Instance.Sprite.Begin(
                 SpriteSortMode.Deferred,
                 BlendState.Opaque,
                 GraphicsManager.GetQualityLinearSamplerState(),
                 DepthStencilState.None,
-                RasterizerState.CullNone,
+                rasterizer,
                 gammaEffect);
 
             GraphicsManager.Instance.Sprite.Draw(sourceTarget, GraphicsDevice.Viewport.Bounds, Color.White);

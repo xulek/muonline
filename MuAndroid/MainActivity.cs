@@ -259,7 +259,6 @@ namespace MuAndroid
                 SaveCrashLog(startMsg);
 
                 _game = new Client.Main.MuGame();
-                _game.Components.Add(new GameplayCpuAffinity(_game, this));
 
                 if (!Directory.Exists(Client.Main.Constants.DataPath))
                     Directory.CreateDirectory(Client.Main.Constants.DataPath);

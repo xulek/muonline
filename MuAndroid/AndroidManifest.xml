@@ -11,6 +11,7 @@
 
   <!-- minSdk, targetSdk and version metadata are generated from MuAndroid.csproj. -->
   <application
+      android:appCategory="game"
       android:hardwareAccelerated="true"
       android:label="MuMono"
       android:icon="@mipmap/ic_launcher"
