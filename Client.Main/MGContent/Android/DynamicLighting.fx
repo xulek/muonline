@@ -121,6 +121,7 @@ float3 FogColor = float3(0.0, 0.0, 0.0);
 float FogStart = 2000.0;
 float FogEnd = 2700.0;
 float3 FogCameraPosition = float3(0.0, 0.0, 0.0);
+float4 BakedFogVector;
 
 // ============================================================================
 // PER-VERTEX HELPERS
@@ -303,6 +304,33 @@ float4 PS_Terrain(LitPixelInput input) : COLOR0
     return float4(lerp(color, FogColor, input.TexCoordFog.z), alpha);
 }
 
+// Low uses the same baked vertex colours and view-depth fog as BasicEffect.
+// Procedural UVs let it keep the terrain on the GPU even while water is moving.
+struct BakedTerrainPixelInput
+{
+    float4 Position    : POSITION0;
+    float3 TexCoordFog : TEXCOORD0;
+    float4 Color       : TEXCOORD1;
+};
+
+BakedTerrainPixelInput VS_BakedTerrain(VertexInput input)
+{
+    BakedTerrainPixelInput output;
+    float4 position = float4(input.Position, 1.0);
+    output.Position = mul(position, WorldViewProjection);
+    output.TexCoordFog = float3(CalculateProceduralUV(input.Position, input.TexCoord),
+                                saturate(dot(position, BakedFogVector)));
+    output.Color = input.Color;
+    return output;
+}
+
+float4 PS_BakedTerrain(BakedTerrainPixelInput input) : COLOR0
+{
+    float4 color = tex2D(SamplerState0, input.TexCoordFog.xy) * input.Color;
+    color.rgb = lerp(color.rgb, FogColor * color.a, input.TexCoordFog.z);
+    return color;
+}
+
 technique DynamicLighting
 {
     pass Pass1
@@ -345,6 +373,15 @@ technique DynamicLighting_Terrain_Low
     {
         VertexShader = compile VS_SHADERMODEL VS_Terrain();
         PixelShader = compile PS_SHADERMODEL PS_Terrain();
+    }
+}
+
+technique Terrain_Baked
+{
+    pass Pass1
+    {
+        VertexShader = compile VS_SHADERMODEL VS_BakedTerrain();
+        PixelShader = compile PS_SHADERMODEL PS_BakedTerrain();
     }
 }
 
@@ -550,13 +587,12 @@ float GroundHeightAt(float2 worldXY)
     int y0 = (int)floor(tile.y);
     float tx = tile.x - x0;
     float ty = tile.y - y0;
+    // Both triangles share the diagonal. Only fetch the third node of the selected triangle.
+    int right = tx >= ty ? 1 : 0;
     float h00 = GroundNodeHeight(x0, y0);
-    float h10 = GroundNodeHeight(x0 + 1, y0);
+    float edge = GroundNodeHeight(x0 + right, y0 + 1 - right);
     float h11 = GroundNodeHeight(x0 + 1, y0 + 1);
-    float h01 = GroundNodeHeight(x0, y0 + 1);
-    return tx >= ty
-        ? (1.0 - tx) * h00 + (tx - ty) * h10 + ty * h11
-        : (1.0 - ty) * h00 + tx * h11 + (ty - tx) * h01;
+    return (1.0 - max(tx, ty)) * h00 + abs(tx - ty) * edge + min(tx, ty) * h11;
 }
 
 struct ProjectedShadowOutput
@@ -580,6 +616,20 @@ float4 ProjectedShadowPS(ProjectedShadowOutput input) : COLOR0
     // The texture alpha cuts the silhouette (opaque casters are a solid shape).
     float alphaMask = max(tex2D(SamplerState0, input.TexCoord).a, step(0.5, ShadowOpaqueCaster));
     return float4(0.0, 0.0, 0.0, alphaMask * ProjectedShadowOpacity);
+}
+
+float4 ProjectedShadowOpaquePS() : COLOR0
+{
+    return float4(0.0, 0.0, 0.0, ProjectedShadowOpacity);
+}
+
+technique ProjectedShadow_Opaque
+{
+    pass Pass1
+    {
+        VertexShader = compile VS_SHADERMODEL ProjectedShadowVS();
+        PixelShader  = compile PS_SHADERMODEL ProjectedShadowOpaquePS();
+    }
 }
 
 technique ProjectedShadow

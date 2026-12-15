@@ -956,11 +956,6 @@ namespace Client.Main.Objects
                     }
                     if (gd.RasterizerState != targetRasterizer)
                         gd.RasterizerState = targetRasterizer;
-                    // The alpha-test effect only draws AlphaTest groups (fast paths); the other groups bind
-                    // their own shader per mesh, so applying it there was an extra shader/state switch.
-                    bool groupUsesAlphaTestEffect = effect != null && stateKey.ShaderKind == MeshShaderKind.AlphaTest;
-                    if (groupUsesAlphaTestEffect && effect.Texture != stateKey.Texture)
-                        effect.Texture = stateKey.Texture;
 
                     if (!isAfterDraw && stateKey.ShaderKind == MeshShaderKind.ItemMaterial && IsCompositeCoveredThisFrame)
                         continue;
@@ -979,21 +974,22 @@ namespace Client.Main.Objects
                         FlushDeferredActorAfterMeshDraws(gd);
                     }
 
-                    // Bind the alpha-test effect once per group, after the shadow/highlight passes changed the
-                    // shader. Rebind the sampler because Effect.Apply can restore the one embedded in the shader.
+                    // Transparent meshes bind their own depth/alpha settings in DrawMesh. Only the
+                    // opaque fast paths need the shared alpha-test effect applied here.
+                    bool forcePerMeshTransparency = stateKey.BlendState != BlendState.Opaque &&
+                        (!Constants.ENABLE_DYNAMIC_LIGHTING_SHADER || stateKey.ShaderKind == MeshShaderKind.AlphaTest);
+                    bool groupUsesAlphaTestEffect = !forcePerMeshTransparency && effect != null &&
+                        stateKey.ShaderKind == MeshShaderKind.AlphaTest;
                     if (groupUsesAlphaTestEffect)
                     {
+                        if (effect.Texture != stateKey.Texture)
+                            effect.Texture = stateKey.Texture;
                         var passes = effect.CurrentTechnique.Passes;
                         for (int p = 0; p < passes.Count; p++)
                             passes[p].Apply();
                         ApplyQualityModelSampler(gd);
                     }
 
-                    // Draw all meshes in this state group
-                    // Keep alpha-path transparency per mesh so depth handling and additive
-                    // coverage are applied even when only this model opts out of lighting.
-                    bool forcePerMeshTransparency = stateKey.BlendState != BlendState.Opaque &&
-                        (!Constants.ENABLE_DYNAMIC_LIGHTING_SHADER || stateKey.ShaderKind == MeshShaderKind.AlphaTest);
                     // Actor parts in the opaque world pass have one path, the deferred mesh queue (grouped by
                     // effect); the mesh batches below are for the other objects.
                     bool actorQueue = !isAfterDraw && stateKey.ShaderKind != MeshShaderKind.AlphaTest &&
@@ -1019,7 +1015,7 @@ namespace Client.Main.Objects
                         for (int n = 0; n < meshIndices.Count; n++)
                         {
                             int mi = meshIndices[n];
-                            if (NeedsSpecialShaderForMesh(mi) || forcePerMeshTransparency)
+                            if (forcePerMeshTransparency || NeedsSpecialShaderForMesh(mi))
                             {
                                 if (!isAfterDraw && TryDeferActorMeshDraw(mi, stateKey.ShaderKind, stateKey.BlendState))
                                     continue;
@@ -1028,7 +1024,7 @@ namespace Client.Main.Objects
 
                                 // Per-mesh draws can change the active shader and states; reapply the group
                                 // effect and states before any fast draws that follow.
-                                if (!forcePerMeshTransparency && groupUsesAlphaTestEffect)
+                                if (groupUsesAlphaTestEffect && n + 1 < meshIndices.Count)
                                 {
                                     SetMeshBlendState(gd, stateKey.BlendState);
                                     SetMeshRasterizerState(gd, targetRasterizer);

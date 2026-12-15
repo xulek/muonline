@@ -1878,8 +1878,12 @@ namespace Client.Main.Controls
                 return;
 
             SetDepthState(depthState);
-            bool canUseMapInstancing = depthState == DepthStateDefault && Constants.ENABLE_MAP_OBJECT_INSTANCING;
-            bool canUseWalkerCrowdInstancing = depthState == DepthStateDefault && Constants.ENABLE_WALKER_CROWD_INSTANCING;
+            // Keep sprite ordering independent of whether the loaded effects support instancing.
+            bool deferSolidSprites = depthState == DepthStateDefault &&
+                (Constants.ENABLE_MAP_OBJECT_INSTANCING || Constants.ENABLE_WALKER_CROWD_INSTANCING);
+            bool canUseMapInstancing = depthState == DepthStateDefault && ModelObject.IsStaticMapInstancingPathAvailable();
+            bool canUseWalkerCrowdInstancing = depthState == DepthStateDefault &&
+                Constants.ENABLE_WALKER_CROWD_INSTANCING && ModelObject.IsGpuSkinningBackendSupported;
             _queuedCrowdSidePasses.Clear();
             _queuedSolidStaticMapObjects.Clear();
 
@@ -1916,7 +1920,7 @@ namespace Client.Main.Controls
                     // In the opaque list a sprite would force the pending crowd and static-map instancing
                     // batches out early, once per depth bucket. Draw the sprites after the final flush instead,
                     // in their sorted order; depth testing keeps them behind nearer geometry.
-                    if (canUseWalkerCrowdInstancing || canUseMapInstancing)
+                    if (deferSolidSprites)
                     {
                         _deferredSolidSprites.Add(obj);
                         continue;
@@ -1945,7 +1949,7 @@ namespace Client.Main.Controls
                         continue;
                     }
 
-                    long staticQueueStarted = RenderPassProfiler.Enabled && obj is ModelObject { IsMapPlacementObject: true }
+                    long staticQueueStarted = canUseMapInstancing && RenderPassProfiler.Enabled && obj is ModelObject { IsMapPlacementObject: true }
                         ? RenderPassProfiler.StartCpuSection()
                         : 0;
                     var staticMapQueueResult = canUseMapInstancing
@@ -1955,7 +1959,6 @@ namespace Client.Main.Controls
 
                     if (canUseMapInstancing &&
                         staticMapQueueResult == ModelObject.StaticMapInstancingQueueResult.None &&
-                        ModelObject.IsStaticMapInstancingPathAvailable() &&
                         obj is ModelObject mapModel &&
                         mapModel.IsMapPlacementObject)
                         ModelObject.RegisterStaticMapInstancingFallback();
@@ -2177,8 +2180,9 @@ namespace Client.Main.Controls
 
             // Cutout map meshes write depth and do not depend on order, but blended meshes drawn earlier in
             // this pass do not write depth and would be overwritten by them. Queue and draw them first.
+            bool canInstanceMapMeshes = Constants.ENABLE_DYNAMIC_LIGHTING_SHADER && ModelObject.IsStaticMapInstancingPathAvailable();
             bool mapTransparentQueued = false;
-            if (Constants.ENABLE_STATIC_MAP_TRANSPARENT_INSTANCING)
+            if (canInstanceMapMeshes && Constants.ENABLE_STATIC_MAP_TRANSPARENT_INSTANCING)
             {
                 for (int i = 0; i < objCount; i++)
                 {
@@ -2234,7 +2238,7 @@ namespace Client.Main.Controls
                     SetDepthState(ResolveObjectDepthState(obj, state));
                     try
                     {
-                        if (obj is ModelObject cutout && !cutout.IsStaticTransparentQueuedThisFrame &&
+                        if (canInstanceMapMeshes && obj is ModelObject cutout && !cutout.IsStaticTransparentQueuedThisFrame &&
                             _cutoutMapBatch.TryQueue(cutout, time))
                             continue;
 

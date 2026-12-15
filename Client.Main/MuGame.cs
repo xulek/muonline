@@ -191,9 +191,9 @@ namespace Client.Main
                 HardwareModeSwitch = false // Required for dynamic resolution changes at runtime
             };
 
-#if WINDOWS_DX && !NATIVE_BACKEND
-            // UI render caches switch targets while drawing. On DX11 the preserved backbuffer can
-            // resume their drawing without the additional full-window scene copy.
+#if (WINDOWS_DX && !NATIVE_BACKEND) || ANDROID
+            // UI caches can switch targets mid-frame. Keep the scene when rebinding the backbuffer
+            // so the HUD can draw directly over it, without a second full-resolution copy.
             _graphics.PreparingDeviceSettings += (_, args) =>
                 args.GraphicsDeviceInformation.PresentationParameters.RenderTargetUsage = RenderTargetUsage.PreserveContents;
 #endif
@@ -1836,8 +1836,12 @@ namespace Client.Main
 
         private bool CanDrawInterfaceToBackBuffer()
         {
-#if WINDOWS_DX && !NATIVE_BACKEND
-            return Constants.ENABLE_DIRECT_BACKBUFFER_UI && ActiveScene is GameScene &&
+#if (WINDOWS_DX && !NATIVE_BACKEND) || ANDROID
+            // On Android, ANGLE can lose the login overlay when compositing it into the offscreen target.
+            // Both 3D menus use the same deferred UI pass as GameScene.
+            bool directScene = ActiveScene is GameScene ||
+                (OperatingSystem.IsAndroid() && ActiveScene is LoginScene or SelectCharacterScene);
+            return Constants.ENABLE_DIRECT_BACKBUFFER_UI && directScene &&
                 GraphicsDevice.PresentationParameters.RenderTargetUsage == RenderTargetUsage.PreserveContents;
 #else
             return false;
@@ -1930,12 +1934,17 @@ namespace Client.Main
             // composited image much darker.
             Effect gammaEffect = null;
 
+            // Match the following UI batch on Android. Switching from CullNone
+            // on the backbuffer blit can drop the first HUD batch on ANGLE.
+            var rasterizer = OperatingSystem.IsAndroid() && ActiveScene is GameScene && destination == null
+                ? RasterizerState.CullCounterClockwise
+                : RasterizerState.CullNone;
             GraphicsManager.Instance.Sprite.Begin(
                 SpriteSortMode.Deferred,
                 BlendState.Opaque,
                 GraphicsManager.GetQualityLinearSamplerState(),
                 DepthStencilState.None,
-                RasterizerState.CullNone,
+                rasterizer,
                 gammaEffect);
 
             GraphicsManager.Instance.Sprite.Draw(sourceTarget, GraphicsDevice.Viewport.Bounds, Color.White);

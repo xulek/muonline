@@ -847,7 +847,7 @@ namespace Client.Main.Networking
         }
 
         /// <summary>
-        /// Pings the current server.
+        /// Reports the current connection's TCP RTT on Android, or ICMP latency elsewhere.
         /// </summary>
         /// <param name="timeoutMs">The timeout for the ping in milliseconds.</param>
         /// <returns>The round-trip time in milliseconds, or null if the ping failed or host is not set.</returns>
@@ -858,6 +858,11 @@ namespace Client.Main.Networking
 
             try
             {
+                // System.Net.Ping spawns a process on Android. Even from a worker
+                // thread, the fork stalls rendering every time the HUD refreshes.
+                if (OperatingSystem.IsAndroid())
+                    return _connectionManager.GetAndroidRoundTripTimeMs();
+
                 var reply = await _pingSender.SendPingAsync(_currentHost, timeoutMs);
                 return reply.Status == System.Net.NetworkInformation.IPStatus.Success
                     ? (int?)reply.RoundtripTime
