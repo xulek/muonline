@@ -1837,7 +1837,11 @@ namespace Client.Main
         private bool CanDrawInterfaceToBackBuffer()
         {
 #if (WINDOWS_DX && !NATIVE_BACKEND) || ANDROID
-            return Constants.ENABLE_DIRECT_BACKBUFFER_UI && ActiveScene is GameScene &&
+            // On Android, ANGLE can lose the login overlay when compositing it into the offscreen target.
+            // Both 3D menus use the same deferred UI pass as GameScene.
+            bool directScene = ActiveScene is GameScene ||
+                (OperatingSystem.IsAndroid() && ActiveScene is LoginScene or SelectCharacterScene);
+            return Constants.ENABLE_DIRECT_BACKBUFFER_UI && directScene &&
                 GraphicsDevice.PresentationParameters.RenderTargetUsage == RenderTargetUsage.PreserveContents;
 #else
             return false;
