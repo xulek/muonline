@@ -205,13 +205,17 @@ namespace Client.Main.Controls.UI.Game.Hud
                 return;
 
             SpriteBatchScope? scope = null;
-            if (!SpriteBatchScope.BatchIsBegun)
+            // On ANGLE the bar can disappear with the preceding UI batch while the
+            // orbs, which use their own effect, remain visible. Isolate the HUD quads.
+            if (OperatingSystem.IsAndroid() || !SpriteBatchScope.BatchIsBegun)
             {
                 scope = new SpriteBatchScope(
                     spriteBatch,
                     SpriteSortMode.Deferred,
                     BlendState.AlphaBlend,
                     SamplerState.LinearClamp,
+                    DepthStencilState.None,
+                    OperatingSystem.IsAndroid() ? RasterizerState.CullNone : null,
                     transform: UiScaler.SpriteTransform);
             }
 

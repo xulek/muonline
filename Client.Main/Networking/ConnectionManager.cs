@@ -43,6 +43,24 @@ namespace Client.Main.Networking
         /// </summary>
         public bool IsConnected => _connection?.Connected ?? false;
 
+        internal int? GetAndroidRoundTripTimeMs()
+        {
+            var socket = _socketConnection?.Socket;
+            if (socket == null || !socket.Connected)
+                return null;
+
+            // Linux UAPI <linux/tcp.h>: the stable prefix of tcp_info ends here at
+            // tcpi_rtt, the smoothed RTT in microseconds (8 bytes + 15 uints).
+            const int tcpInfo = 11;
+            const int rttOffset = 8 + 15 * sizeof(uint);
+            Span<byte> info = stackalloc byte[rttOffset + sizeof(uint)];
+            if (socket.GetRawSocketOption((int)ProtocolType.Tcp, tcpInfo, info) < info.Length)
+                return null;
+
+            uint micros = BitConverter.ToUInt32(info[rttOffset..]);
+            return micros == 0 ? null : (int)((micros + 500L) / 1000);
+        }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="ConnectionManager"/> class.
         /// </summary>
