@@ -172,11 +172,11 @@ namespace Client.Main.Controls.Terrain
             var world = _parent.World;
             float safeDeltaTime = float.IsFinite(deltaTime) && deltaTime > 0f ? deltaTime : 0f;
 
-            // Normal object disposal removes owner lights immediately. The full orphan
-            // validation remains as a safety net, but running it every frame can become
-            // O(lights * worldObjects) because root owners use Objects.Contains().
+            // Disabled lighting keeps the refresh pending until it is re-enabled.
+            // Owner disposal still unregisters immediately, even between sweeps.
             _invalidLightSweepAccumulatorSeconds += safeDeltaTime;
-            bool shouldSweepInvalidLights = _forceSnapshotRefresh ||
+            bool shouldSweepInvalidLights = (Constants.ENABLE_DYNAMIC_LIGHTS && world != null &&
+                                             _dynamicLights.Count != 0 && _forceSnapshotRefresh) ||
                                             _invalidLightSweepAccumulatorSeconds >= InvalidLightSweepIntervalSeconds;
             if (shouldSweepInvalidLights)
             {

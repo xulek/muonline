@@ -99,7 +99,7 @@ namespace Client.Main.Controls.Terrain
                 VertexBuffer.SetData(Vertices, 0, Vertices.Length, SetDataOptions.Discard);
             }
 
-            private void BuildStaticVertices()
+            public void BuildStaticVertices()
             {
                 float halfTexelU = 0.5f / Texture.Width;
                 float halfTexelV = 0.5f / Texture.Height;
@@ -158,6 +158,8 @@ namespace Client.Main.Controls.Terrain
         public float AmbientLight { get; set; } = 0.25f;
         public HashSet<byte> GrassTextureIndices { get; } = new() { 0, 1, 2 };
         public int Flushes { get; private set; }
+        public int VertexUploads { get; private set; }
+        public int UploadedVertices { get; private set; }
         public int DrawnTriangles { get; private set; }
 
         public GrassRenderer(
@@ -277,6 +279,8 @@ namespace Client.Main.Controls.Terrain
         public void ResetMetrics()
         {
             Flushes = 0;
+            VertexUploads = 0;
+            UploadedVertices = 0;
             DrawnTriangles = 0;
         }
 
@@ -488,6 +492,15 @@ namespace Client.Main.Controls.Terrain
                     ? DepthStencilState.DepthRead
                     : DepthStencilState.Default;
 
+                // Prebuilt effects and additive maps still use the CPU path.
+                var windParameter = shadowEffect?.Parameters["GrassWind"];
+                if (windParameter != null)
+                {
+                    windParameter.SetValue(_wind.GrassWindParameters);
+                    shadowEffect.Parameters["GrassGrid"].SetValue(new Vector3(
+                        GrassHorizontalOffset, Constants.TERRAIN_SCALE, Constants.TERRAIN_SIZE));
+                }
+
                 EffectParameter grassTexture = null;
                 if (shadowEffect != null)
                 {
@@ -514,10 +527,17 @@ namespace Client.Main.Controls.Terrain
                     if (frustum.Contains(batch.Bounds) == ContainmentType.Disjoint)
                         continue;
 
-                    if (batch.LastWindVersion != windVersion)
+                    if (windParameter == null && batch.LastWindVersion != windVersion)
                     {
                         UpdateBatchWind(batch);
                         batch.LastWindVersion = windVersion;
+                    }
+                    else if (windParameter != null && batch.LastWindVersion != int.MinValue)
+                    {
+                        // Effect became available after CPU fallback. Undo baked displacement once.
+                        batch.BuildStaticVertices();
+                        UploadVertices(batch);
+                        batch.LastWindVersion = int.MinValue;
                     }
 
                     _graphicsDevice.SetVertexBuffer(batch.VertexBuffer);
@@ -627,7 +647,14 @@ namespace Client.Main.Controls.Terrain
                 batch.Vertices[vertex + 1].Position = topRight;
             }
 
+            UploadVertices(batch);
+        }
+
+        private void UploadVertices(GrassBatch batch)
+        {
             batch.VertexBuffer.SetData(batch.Vertices, 0, batch.Vertices.Length, SetDataOptions.Discard);
+            VertexUploads++;
+            UploadedVertices += batch.Vertices.Length;
         }
 
         private Vector3 CreateTerrainPosition(int tileX, int tileY, int sampleIndex)

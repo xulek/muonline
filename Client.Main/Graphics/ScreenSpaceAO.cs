@@ -35,7 +35,9 @@ namespace Client.Main.Graphics
         private int _lastRenderedFrame = int.MinValue;
         private int _frame = int.MinValue;
         private long _lastSampleTimestamp;
-        private int _lastVisibleCount;
+        private long _lastWorldId;
+        private long _lastVisibleModels;
+        private int _lastTerrainVersion;
         private float _lastIntensity;
         private float _lastRadius;
         private bool _lastCrowdDetail;
@@ -80,9 +82,10 @@ namespace Client.Main.Graphics
             float intensity = EffectiveIntensity;
             Matrix viewProjection = camera.ViewProjection;
             bool historyUsable = _historyValid && _frame == frame - 1 &&
+                world.WorldInstanceId == _lastWorldId && world.Terrain.GeometryVersion == _lastTerrainVersion &&
                 intensity == _lastIntensity && Radius == _lastRadius && world.HasCrowdedPlayers == _lastCrowdDetail;
             if (Constants.ENABLE_SSAO_FRAME_REUSE && historyUsable && sampleAge <= MaxReuseFrames &&
-                viewProjection == _prevViewProjection && world.VisibleObjects.Count == _lastVisibleCount &&
+                viewProjection == _prevViewProjection && world.VisibleModelSignature == _lastVisibleModels &&
                 Stopwatch.GetElapsedTime(_lastSampleTimestamp).TotalMilliseconds <= MaxReuseMilliseconds)
             {
                 _frame = frame;
@@ -179,7 +182,9 @@ namespace Client.Main.Graphics
                 _historyValid = true;
                 _lastRenderedFrame = frame;
                 _lastSampleTimestamp = Stopwatch.GetTimestamp();
-                _lastVisibleCount = world.VisibleObjects.Count;
+                _lastWorldId = world.WorldInstanceId;
+                _lastVisibleModels = world.VisibleModelSignature;
+                _lastTerrainVersion = world.Terrain.GeometryVersion;
                 _lastIntensity = intensity;
                 _lastRadius = Radius;
                 _lastCrowdDetail = world.HasCrowdedPlayers;

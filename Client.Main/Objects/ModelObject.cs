@@ -258,6 +258,9 @@ namespace Client.Main.Objects
         private uint _animationPoseVersion = 0;
         private uint _lastLinkedParentPoseVersion = uint.MaxValue;
         private ModelObject _lastLinkedParentModel = null;
+        private Matrix[] _lastAttachmentPalette;
+        private uint _lastAttachmentPose;
+        private int _lastAttachmentBone = -1;
         private double _lastFrameTimeMs = 0; // To track timing in methods without GameTime
         private float _drawShaderTimeSeconds = 0f;
         private int _animationSampleActionIndex = -1;
@@ -780,10 +783,26 @@ namespace Client.Main.Objects
                 }
             }
 
-            // Parts that inherit their pose only follow the parent; their animation stride is set by the walker
-            // (PlayerObject.UpdateEquipmentAnimationStride).
-            if (ParentBoneLink >= 0 || LinkParentAnimation)
+            // Position, angle, scale and parent matrix changes already propagate via
+            // WorldObject. Only a bone attachment also needs to follow pose changes.
+            if (ParentBoneLink >= 0 && Parent is ModelObject owner)
+            {
+                Matrix[] palette = owner.GetEffectiveBoneTransforms();
+                if (_lastAttachmentBone != ParentBoneLink || _lastAttachmentPose != owner.AnimationPoseVersion ||
+                    !ReferenceEquals(_lastAttachmentPalette, palette))
+                {
+                    _lastAttachmentBone = ParentBoneLink;
+                    _lastAttachmentPose = owner.AnimationPoseVersion;
+                    _lastAttachmentPalette = palette;
+                    RecalculateWorldPosition();
+                }
+            }
+            else if (_lastAttachmentBone >= 0)
+            {
+                _lastAttachmentBone = -1;
+                _lastAttachmentPalette = null;
                 RecalculateWorldPosition();
+            }
 
             base.Update(gameTime);
 
@@ -965,6 +984,8 @@ namespace Client.Main.Objects
             _animationPoseVersion = 0;
             _lastLinkedParentPoseVersion = uint.MaxValue;
             _lastLinkedParentModel = null;
+            _lastAttachmentBone = -1;
+            _lastAttachmentPalette = null;
 
             ReleaseFastMeshBatchBuffers();
             ClearMeshRenderPlans();
@@ -1162,7 +1183,9 @@ namespace Client.Main.Objects
             Matrix newWorldPosition;
             if (Parent != null)
             {
-                newWorldPosition = localMatrix * ParentBodyOrigin * Parent.WorldPosition;
+                if (ParentBoneLink >= 0)
+                    localMatrix *= ParentBodyOrigin;
+                newWorldPosition = localMatrix * Parent.WorldPosition;
             }
             else
             {

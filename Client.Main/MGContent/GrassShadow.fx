@@ -7,6 +7,8 @@
 
 float4x4 WorldViewProjection;
 float4x4 ShadowMaskViewProjection;
+float3 GrassWind; // phase, radians per tile, amplitude
+float3 GrassGrid; // top edge offset, tile scale, grid width
 float ShadowStrength;   // 0 = mask ignored, 1 = full mask darkness
 
 #if SM4 || SM6
@@ -33,6 +35,12 @@ struct VS_OUT { float4 Position : POSITION_OUT; float4 Color : COLOR0; float2 Te
 VS_OUT GrassVS(VS_IN vin)
 {
     VS_OUT o;
+    // Top vertices are offset horizontally. Wrap the last column just like WindIndex2.
+    float column = floor((vin.Position.x - GrassGrid.x) / GrassGrid.y + 0.5);
+    column -= step(GrassGrid.z, column) * GrassGrid.z;
+    float phase = GrassWind.x + column * GrassWind.y;
+    phase = (frac(phase * 0.159154943 + 0.5) - 0.5) * 6.283185307;
+    vin.Position.y += (1.0 - step(0.5, vin.Tex.y)) * sin(phase) * GrassWind.z;
     o.Position = mul(vin.Position, WorldViewProjection);
     o.Color = vin.Color;
     o.Tex = vin.Tex;

@@ -119,6 +119,7 @@ namespace Client.Main.Objects
         private readonly Stack<List<int>> _meshGroupPool = new(64);
         private uint _meshRenderPlanVersion = 1;
         private uint _builtMeshRenderPlanVersion;
+        private uint _meshRenderPlanRevision;
         private BlendState _plannedBlendState;
         private BlendState _plannedBlendMeshState;
         private bool _plannedLowQuality;
@@ -251,6 +252,8 @@ namespace Client.Main.Objects
             _plannedPreserveBlendMeshes = preserveBlendMeshes;
             _plannedShaderConfig = CurrentShaderConfig;
             _builtMeshRenderPlanVersion = _meshRenderPlanVersion;
+            // Blend state and quality can also trigger a rebuild without invalidating the model.
+            unchecked { _meshRenderPlanRevision++; }
         }
 
         // Hint for world-level batching: returns first visible mesh texture (if any)

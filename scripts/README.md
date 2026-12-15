@@ -26,6 +26,24 @@ Use a build with `-p:PerformanceRelease=false` and add `-Profile -Pairs 1` for p
 
 Add `-CompareStaticTransparentUploadCache` to toggle only the instance buffer cache with GPU models enabled in both runs. Profiles include transparent upload and reuse counts per frame, CPU time spent preparing the instance buffers, and screenshots after each measured scene.
 
+### Compare two client revisions
+
+Keep the baseline and candidate Release builds in separate folders, each with its own compiled content. Use the same adapter, resolution, data and local settings. Supply the older executable through `-BaselineGameExe`. The script alternates run order, records both client assembly hashes and reports median FPS per scenario.
+
+```powershell
+$pair = @{
+    BaselineGameExe = 'C:\MU\before\MuMono.exe'
+    GameExe = 'C:\MU\after\MuMono.exe'
+    DataDirectory = 'C:\Games\MU_Red_1_20_61_Full\Data'
+    GameOnly = $true
+}
+./scripts/measure-render-performance.ps1 @pair
+./scripts/measure-render-performance.ps1 @pair -CrowdPreset Medium
+./scripts/measure-render-performance.ps1 @pair -CrowdPreset High
+```
+
+The first command runs Low at full resolution with GPU models on both clients. For p95 and p99 presentation intervals, omit `GameOnly` and supply `-PresentMonExe` for that run. `-CrowdPreset` uses the client draw counter and compares idle against a scene with 48 additional players wearing mixed equipment and wings. Compare each scenario only against its counterpart on the other revision. Keep MSAA fixed between builds.
+
 ## GPU model rendering in Low
 
 On hardware DX11 with HiDef, enable this option in `appsettings.local.json` to try the faster model path. It can change how some models are lit.

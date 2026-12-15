@@ -12,7 +12,9 @@ param(
     [switch] $Profile,
     [switch] $Wpr,
     [switch] $GameOnly,
-    [switch] $CompareStaticTransparentUploadCache
+    [switch] $CompareStaticTransparentUploadCache,
+    [string] $BaselineGameExe,
+    [ValidateSet('Medium','High')][string] $CrowdPreset
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +24,17 @@ if (@($Position.Split(',') | Where-Object { [int]$_ -notin (4..251) }).Count) {
 }
 $gamePath = (Resolve-Path -LiteralPath $GameExe).Path
 $dataPath = (Resolve-Path -LiteralPath $DataDirectory).Path
+$baselinePath = $null
+if ($BaselineGameExe) {
+    $baselinePath = (Resolve-Path -LiteralPath $BaselineGameExe).Path
+    if ((Split-Path -Parent $baselinePath) -eq (Split-Path -Parent $gamePath) -or $CompareStaticTransparentUploadCache) {
+        throw 'Use two different client folders without -CompareStaticTransparentUploadCache.'
+    }
+    $baselineAssembly = Join-Path (Split-Path -Parent $baselinePath) 'Client.Main.dll'
+}
+if ($CrowdPreset -and (!$baselinePath -or !$GameOnly)) {
+    throw 'The crowd workload requires -BaselineGameExe and -GameOnly. Its CSV has no PresentMon timestamps.'
+}
 if (!$GameOnly) {
     $presentMonPath = if (Test-Path -LiteralPath $PresentMonExe -PathType Leaf) {
         (Resolve-Path -LiteralPath $PresentMonExe).Path
@@ -140,6 +153,7 @@ function Join-PresentCapture($gameRows, $csv, [int] $gameProcessId) {
             PresentSeconds = [Math]::Round($duration, 6)
             PresentedFps = [Math]::Round($samples.Count / $duration, 3)
             P95FrameMs = Get-Percentile $intervals 0.95
+            P99FrameMs = Get-Percentile $intervals 0.99
             GpuBusyMs = if ($gpuBusy -gt 0) { $gpuBusy }
             CpuBusyMs = Get-MeanMetric $samples 'MsCPUBusy'
             PresentApiMs = Get-MeanMetric $samples 'MsInPresentAPI'
@@ -149,6 +163,7 @@ function Join-PresentCapture($gameRows, $csv, [int] $gameProcessId) {
 }
 
 function Measure-Variant($directory, $variant) {
+    $executable = if ($variant -eq 'before') { $baselinePath } else { $gamePath }
     $gpuModels = $variant -ne 'control'
     $staticTransparentUploadCache = $variant -eq 'static-transparent-upload-cache'
     New-Item -Path $directory -ItemType Directory | Out-Null
@@ -169,6 +184,17 @@ function Measure-Variant($directory, $variant) {
         MU_STRESS_OUT = $gameCsv
         MU_STRESS_LABEL = 'low'
     }
+    if ($CrowdPreset) {
+        # The three-scene suite forces Low. The general harness runs once without
+        # players and once with a player-only wave at the preset's native scale.
+        $gameVariables.MU_STRESS_SUITE = '0'
+        $gameVariables.Remove('MU_STRESS_RENDER_SCALE')
+        $gameVariables.MU_STRESS_PRESET = $CrowdPreset
+        $gameVariables.MU_STRESS_LABEL = $CrowdPreset
+        $gameVariables.MU_STRESS_TYPES = '3'
+        $gameVariables.MU_STRESS_COUNT = '0'
+        $gameVariables.MU_STRESS_PLAYERS = '48'
+    }
     if ($Profile) {
         $gameVariables.MU_STRESS_SHOTS = Join-Path $directory 'shots'
     }
@@ -185,7 +211,7 @@ function Measure-Variant($directory, $variant) {
             if ($LASTEXITCODE -ne 0) { throw 'WPR could not start CPU and GPU profiling. Check privileges and active recordings.' }
             $wprStarted = $true
         }
-        $client = Start-CollectorProcess $gamePath (Split-Path -Parent $gamePath) @() $gameVariables
+        $client = Start-CollectorProcess $executable (Split-Path -Parent $executable) @() $gameVariables
         $gameProcessId = $client.Process.Id
         if (!$GameOnly) {
             $present = Start-CollectorProcess $presentMonPath $directory @(
@@ -245,6 +271,27 @@ function Measure-Variant($directory, $variant) {
         }
     }
 
+    $gameRows = @(Import-Csv -LiteralPath $gameCsv -Delimiter ';')
+    if ($CrowdPreset) {
+        if (($gameRows.type -join ',') -ne 'baseline,3' -or
+            [double]$gameRows[1].visible -le [double]$gameRows[0].visible) {
+            throw "Incomplete crowd workload in '$gameCsv'."
+        }
+        foreach ($scene in $gameRows) {
+            if ([double]$scene.fps -le 0) { throw "Invalid frame rate in '$gameCsv'." }
+            [pscustomobject]@{
+                Scenario = if ($scene.type -eq 'baseline') { 'idle' } else { 'players48' }
+                FpsSource = 'ClientDraw'
+                Fps = [double]$scene.fps
+                visibleObjects = $scene.visible
+                updateMs = $scene.updateMs
+                drawMs = $scene.drawMs
+                terrainMs = $scene.terrainMs
+            }
+        }
+        return
+    }
+
     $settings = Get-Content -LiteralPath (Join-Path $directory 'game.json') -Raw | ConvertFrom-Json
     if ($settings.IsVSyncEnabled -or $settings.MsaaSamples -ne 0 -or $settings.Fxaa -or $settings.Bloom -or
         $settings.Ssao -or $settings.DynamicLights -or $settings.RenderScale -ne 1 -or !$settings.GpuSkinning -or
@@ -255,7 +302,6 @@ function Measure-Variant($directory, $variant) {
         [bool]$settings.StaticTransparentUploadCache -ne $staticTransparentUploadCache) {
         throw "Unexpected transparent upload cache setting in '$directory/game.json'."
     }
-    $gameRows = @(Import-Csv -LiteralPath $gameCsv -Delimiter ';')
     if (($gameRows.scenario -join ',') -ne 'idle,walk,combat') { throw "Incomplete scenarios in '$gameCsv'." }
     $presentStats = if (!$GameOnly) { @(Join-PresentCapture $gameRows $presentCsv $gameProcessId) }
     if (!$GameOnly -and @($presentStats | Where-Object { $null -eq $_.GpuBusyMs }).Count) {
@@ -271,6 +317,7 @@ function Measure-Variant($directory, $variant) {
             Seconds = if ($GameOnly) { ([long]$scene.endQpc - [long]$scene.startQpc) / [double]$scene.qpcFrequency } else { $presentStats[$i].PresentSeconds }
             Fps = if ($GameOnly) { [double]$scene.gameFps } else { $presentStats[$i].PresentedFps }
             P95FrameMs = if (!$GameOnly) { $presentStats[$i].P95FrameMs }
+            P99FrameMs = if (!$GameOnly) { $presentStats[$i].P99FrameMs }
             GpuBusyMs = if (!$GameOnly) { $presentStats[$i].GpuBusyMs }
             CpuBusyMs = if (!$GameOnly) { $presentStats[$i].CpuBusyMs }
             PresentApiMs = if ($GameOnly) { [double]$scene.presentApiMs } else { $presentStats[$i].PresentApiMs }
@@ -288,6 +335,10 @@ function Measure-Variant($directory, $variant) {
 $clientAssembly = Join-Path (Split-Path -Parent $gamePath) 'Client.Main.dll'
 [ordered]@{
     GameExe = $gamePath
+    BaselineGameExe = $baselinePath
+    BaselineGameSha256 = if ($baselinePath) { (Get-FileHash -LiteralPath $baselinePath -Algorithm SHA256).Hash }
+    BaselineClientAssemblySha256 = if ($baselinePath -and (Test-Path -LiteralPath $baselineAssembly)) { (Get-FileHash -LiteralPath $baselineAssembly -Algorithm SHA256).Hash }
+    CrowdPreset = $CrowdPreset
     GameSha256 = (Get-FileHash -LiteralPath $gamePath -Algorithm SHA256).Hash
     ClientAssemblySha256 = if (Test-Path -LiteralPath $clientAssembly) { (Get-FileHash -LiteralPath $clientAssembly -Algorithm SHA256).Hash }
     PresentMonExe = if (!$GameOnly) { $presentMonPath }
@@ -305,9 +356,11 @@ $clientAssembly = Join-Path (Split-Path -Parent $gamePath) 'Client.Main.dll'
 
 $results = [Collections.Generic.List[object]]::new()
 $workload = $null
-$controlVariant = if ($CompareStaticTransparentUploadCache) { 'gpu-models' } else { 'control' }
-$testVariant = if ($CompareStaticTransparentUploadCache) { 'static-transparent-upload-cache' } else { 'gpu-models' }
+$controlVariant = if ($baselinePath) { 'before' } elseif ($CompareStaticTransparentUploadCache) { 'gpu-models' } else { 'control' }
+$testVariant = if ($baselinePath) { 'after' } elseif ($CompareStaticTransparentUploadCache) { 'static-transparent-upload-cache' } else { 'gpu-models' }
 $fpsColumns = @{
+    'before' = 'BeforeFps'
+    'after' = 'AfterFps'
     'control' = 'ControlFps'
     'gpu-models' = 'GpuModelsFps'
     'static-transparent-upload-cache' = 'StaticTransparentUploadCacheFps'
@@ -318,10 +371,20 @@ for ($pair = 1; $pair -le $Pairs; $pair++) {
         $directory = Join-Path $out ('{0:D2}-{1}' -f $pair, $variant)
         Write-Host "Pair $pair/$Pairs $variant"
         $scenes = @(Measure-Variant $directory $variant)
-        $settings = Get-Content -LiteralPath (Join-Path $directory 'game.json') -Raw | ConvertFrom-Json
-        $effective = $settings | Select-Object Adapter, GraphicsProfile, BackBufferWidth, BackBufferHeight, RenderWidth, RenderHeight, WalkDestination |
-            ConvertTo-Json -Compress
-        if ($workload -and $workload -ne $effective) { throw "Adapter, resolution or route changed during the benchmark in '$directory'." }
+        if ($CrowdPreset) {
+            $log = Get-Content -LiteralPath (Join-Path $directory 'game.log')
+            $adapter = $log -match '^\[stress\] adapter:'
+            $graphics = $log -match '^\[stress\] graphics:'
+            if (!$adapter -or !$graphics -or $log -match '^\[stress\] effect .* failed to load:') {
+                throw "Missing or invalid graphics setup in '$directory/game.log'."
+            }
+            $effective = ($adapter + $graphics) -join '|'
+        } else {
+            $settings = Get-Content -LiteralPath (Join-Path $directory 'game.json') -Raw | ConvertFrom-Json
+            $effective = $settings | Select-Object Adapter, GraphicsProfile, BackBufferWidth, BackBufferHeight, RenderWidth, RenderHeight, WalkDestination |
+                ConvertTo-Json -Compress
+        }
+        if ($workload -and $workload -ne $effective) { throw "Graphics setup or route changed during the benchmark in '$directory'." }
         $workload = $effective
         foreach ($row in $scenes) {
             $row | Add-Member -NotePropertyName Pair -NotePropertyValue $pair
@@ -333,7 +396,8 @@ for ($pair = 1; $pair -le $Pairs; $pair++) {
     }
 }
 
-$comparison = foreach ($name in @('idle','walk','combat','overall')) {
+$scenarios = if ($CrowdPreset) { 'idle','players48' } else { 'idle','walk','combat','overall' }
+$comparison = foreach ($name in $scenarios) {
     $median = @{}
     foreach ($variant in @($controlVariant,$testVariant)) {
         $rows = @($results | Where-Object Variant -eq $variant)

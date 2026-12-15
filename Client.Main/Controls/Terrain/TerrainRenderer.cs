@@ -60,6 +60,7 @@ namespace Client.Main.Controls.Terrain
         private const int MaxTileBatchVerts = 16384 * 6;
         private const int InitialTileBatchVerts = 2048;
         private const int TileBatchIndices = 16384 * 6;
+        private const int InitialTileBatchIndices = 2048;
         private const int MaxPersistentTerrainIndices =
             Constants.TERRAIN_SIZE * Constants.TERRAIN_SIZE * 6;
         private const float LodSkirtDepth = Constants.TERRAIN_SCALE * 1.5f;
@@ -170,6 +171,7 @@ namespace Client.Main.Controls.Terrain
         private Color[] _cachedFinalLightMapRef;
         private float _cachedAmbientLight = float.NaN;
         private Color[] _cachedVertexBaseLights;
+        private (int Version, Color Light)[] _cpuVertexLights;
 
         // State tracking for GPU optimization
         private Texture2D _lastBoundTexture = null;
@@ -414,6 +416,9 @@ namespace Client.Main.Controls.Terrain
             {
                 return;
             }
+
+            if (_cpuVertexLights != null)
+                Array.Clear(_cpuVertexLights);
 
             _cachedVertexBaseLights ??= new Color[total];
             if (_cachedVertexBaseLights.Length != total)
@@ -671,6 +676,13 @@ namespace Client.Main.Controls.Terrain
             }
             finally
             {
+                if (_useTerrainIndexBatching)
+                {
+                    var effect = GraphicsManager.Instance.DynamicLightingEffect;
+                    effect.Parameters["UseProceduralTerrainUV"]?.SetValue(0f);
+                    effect.Parameters["IsWaterTexture"]?.SetValue(0f);
+                }
+
                 _graphicsDevice.SetVertexBuffer(null);
                 _graphicsDevice.Indices = null;
                 _graphicsDevice.BlendState = previousBlend;
@@ -852,9 +864,14 @@ namespace Client.Main.Controls.Terrain
         /// <summary>
         /// Drops the cached tile index plan so tiles whose NoGround flag changed are drawn or skipped again.
         /// </summary>
-        internal void InvalidateTerrainAttributes()
+        internal void InvalidateTerrainAttributes(bool heightChanged)
         {
             _persistentTerrainIndexVersion = int.MinValue;
+            if (heightChanged)
+            {
+                _vertexCacheBuilt = false;
+                _terrainVertexBuffersBuilt = false;
+            }
         }
 
         private bool IsPersistentTerrainIndexCacheUsable(int visibilityVersion, int textureStateHash)
@@ -2084,13 +2101,14 @@ namespace Client.Main.Controls.Terrain
             _tempTerrainLights[2] = GetVertexBaseLight(i3);
             _tempTerrainLights[3] = GetVertexBaseLight(i4);
 
-            // CPU fallback path: bake dynamic lights into vertex color (shader path does dynamic lighting on GPU).
-            if (!_useDynamicLightingShader && _data.FinalLightMap != null)
+            if (!_useDynamicLightingShader && _data.FinalLightMap != null &&
+                Constants.ENABLE_DYNAMIC_LIGHTS && _lightManager.VisibleLights.Count != 0)
             {
-                ApplyCpuDynamicLight(ref _tempTerrainLights[0], _tempTerrainVertex[0]);
-                ApplyCpuDynamicLight(ref _tempTerrainLights[1], _tempTerrainVertex[1]);
-                ApplyCpuDynamicLight(ref _tempTerrainLights[2], _tempTerrainVertex[2]);
-                ApplyCpuDynamicLight(ref _tempTerrainLights[3], _tempTerrainVertex[3]);
+                _cpuVertexLights ??= new (int, Color)[Constants.TERRAIN_SIZE * Constants.TERRAIN_SIZE];
+                ApplyCpuDynamicLight(0, i1);
+                ApplyCpuDynamicLight(1, i2);
+                ApplyCpuDynamicLight(2, i3);
+                ApplyCpuDynamicLight(3, i4);
             }
         }
 
@@ -2115,18 +2133,34 @@ namespace Client.Main.Controls.Terrain
             return new Color((int)baseColor.X, (int)baseColor.Y, (int)baseColor.Z);
         }
 
-        private void ApplyCpuDynamicLight(ref Color baseLight, Vector3 pos)
+        private void ApplyCpuDynamicLight(int slot, int index)
         {
-            var dyn = _lightManager.EvaluateVisibleDynamicLight(new Vector2(pos.X, pos.Y));
-            if (dyn.LengthSquared() < 0.0001f)
+            // Heights wrap at the map edge, but the light grid uses actual world XY.
+            var pos = _tempTerrainVertex[slot];
+            ref var cached = ref _cpuVertexLights[index];
+            int version = _lightManager.VisibleLightsVersion;
+            bool cacheable = pos.X == _cachedVertexPositions[index].X &&
+                             pos.Y == _cachedVertexPositions[index].Y && version != 0;
+            if (cacheable && cached.Version == version)
+            {
+                _tempTerrainLights[slot] = cached.Light;
                 return;
+            }
 
-            // Clamp to 0-255 range to prevent underflow with negative lights (shadows)
-            float r = MathHelper.Clamp(baseLight.R + dyn.X, 0f, 255f);
-            float g = MathHelper.Clamp(baseLight.G + dyn.Y, 0f, 255f);
-            float b = MathHelper.Clamp(baseLight.B + dyn.Z, 0f, 255f);
+            ref var light = ref _tempTerrainLights[slot];
+            var dyn = _lightManager.EvaluateVisibleDynamicLight(new Vector2(pos.X, pos.Y));
+            if (dyn.LengthSquared() >= 0.0001f)
+            {
+                // Negative lights (shadows) must not underflow.
+                light = new Color(
+                    (byte)MathHelper.Clamp(light.R + dyn.X, 0f, 255f),
+                    (byte)MathHelper.Clamp(light.G + dyn.Y, 0f, 255f),
+                    (byte)MathHelper.Clamp(light.B + dyn.Z, 0f, 255f),
+                    light.A);
+            }
 
-            baseLight = new Color((byte)r, (byte)g, (byte)b, baseLight.A);
+            if (cacheable)
+                cached = (version, light);
         }
 
         private void ApplyAlphaToLights(byte a1, byte a2, byte a3, byte a4)
@@ -2446,7 +2480,7 @@ namespace Client.Main.Controls.Terrain
             buffer?.Dispose();
             int capacity = GetExpandedCapacity(
                 requiredIndexCount,
-                TileBatchIndices,
+                InitialTileBatchIndices,
                 MaxPersistentTerrainIndices);
             buffer = new DynamicIndexBuffer(
                 _graphicsDevice,
@@ -2487,6 +2521,7 @@ namespace Client.Main.Controls.Terrain
                 _lastBoundTexture = texture;
             }
 
+            effect.Parameters["UseProceduralTerrainUV"]?.SetValue(1f);
             effect.Parameters["TerrainUvScale"]?.SetValue(_tileUvScaleWorld[textureIndex]);
             ApplyAntiTiling(effect, textureIndex);
             bool noFlow = WaterSpeed == 0f && DistortionAmplitude == 0f;
@@ -2510,6 +2545,7 @@ namespace Client.Main.Controls.Terrain
 
             DrawCalls++;
             DrawnTriangles += primitiveCount;
+            DrawnTiles += indexCount / 6;
         }
 
         private void FlushAllTileIndexBatches()
@@ -2626,6 +2662,12 @@ namespace Client.Main.Controls.Terrain
                         effect.Parameters["DiffuseTexture"]?.SetValue(texture);
                         _lastBoundTexture = texture;
                     }
+                    // Streamed edges and skirts already carry the full UV, including water flow.
+                    if (_useTerrainIndexBatching)
+                    {
+                        effect.Parameters["UseProceduralTerrainUV"]?.SetValue(0f);
+                        effect.Parameters["IsWaterTexture"]?.SetValue(0f);
+                    }
                     ApplyAntiTiling(effect, texIndex);
 
                     var vertexBuffer = EnsureTerrainStreamBuffer(alphaLayer, vertCount);
@@ -2642,7 +2684,6 @@ namespace Client.Main.Controls.Terrain
                         ApplyTerrainTextureSampler();
                         _graphicsDevice.DrawPrimitives(PrimitiveType.TriangleList, 0, triangleCount);
                     }
-                    DrawnTiles += vertCount / 6;
                 }
                 else
                 {
@@ -2805,27 +2846,24 @@ namespace Client.Main.Controls.Terrain
         private ushort[] GetTileIndexBatchBuffer(
             int texIndex,
             bool alphaLayer,
-            int requiredIndexCount = TileBatchIndices)
+            int requiredIndexCount)
         {
             var batches = alphaLayer ? _tileAlphaIndexBatches : _tileIndexBatches;
             var buffer = batches[texIndex];
-            int maxCapacity = _buildingPersistentTerrainIndexCache
-                ? MaxPersistentTerrainIndices
-                : TileBatchIndices;
-            int requiredCapacity = _buildingPersistentTerrainIndexCache
-                ? GetExpandedCapacity(requiredIndexCount, TileBatchIndices, maxCapacity)
-                : TileBatchIndices;
-
-            if (buffer == null || buffer.Length < requiredCapacity ||
-                (!_buildingPersistentTerrainIndexCache && buffer.Length != TileBatchIndices))
+            // A texture may cover only a few tiles. Grow on demand and avoid
+            // computing the next capacity on each vertex group in a visible block.
+            if (buffer == null || buffer.Length < requiredIndexCount)
             {
-                // Preserve indices already queued while rebuilding the visible terrain cache.
-                Array.Resize(ref buffer, requiredCapacity);
+                int capacity = _buildingPersistentTerrainIndexCache
+                    ? GetExpandedCapacity(requiredIndexCount, InitialTileBatchIndices, MaxPersistentTerrainIndices)
+                    : TileBatchIndices;
+                Array.Resize(ref buffer, capacity);
                 batches[texIndex] = buffer;
             }
 
             return buffer;
         }
+
         public void Dispose()
         {
             Snow?.Dispose();

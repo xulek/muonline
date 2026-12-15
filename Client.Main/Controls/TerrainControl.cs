@@ -63,7 +63,8 @@ namespace Client.Main.Controls
         }
         private Dictionary<int, string> _pendingTextureMap = new();
         private bool _replaceTextureMapping;
-        private bool _preferIndexBatching;
+        private bool _preferIndexBatching = true;
+        internal int GeometryVersion { get; private set; }
 
         public Dictionary<int, string> TextureMappingFiles
         {
@@ -287,12 +288,10 @@ namespace Client.Main.Controls
             _renderer.Draw();
             RenderPassProfiler.AddTerrainOpaque(terrainStarted);
 
-            // Aggregate metrics from renderers
-            FrameMetrics.DrawCalls = _renderer.DrawCalls + _grassRenderer.Flushes; // Grass flush is a draw call
-            FrameMetrics.DrawnTriangles = _renderer.DrawnTriangles + _grassRenderer.DrawnTriangles;
+            FrameMetrics.DrawCalls = _renderer.DrawCalls;
+            FrameMetrics.DrawnTriangles = _renderer.DrawnTriangles;
             FrameMetrics.DrawnBlocks = _renderer.DrawnBlocks;
             FrameMetrics.DrawnCells = _renderer.DrawnCells;
-            FrameMetrics.GrassFlushes = _grassRenderer.Flushes;
             FrameMetrics.IndexedCells = _renderer.IndexedCells;
             FrameMetrics.StreamedCells = _renderer.StreamedCells;
             FrameMetrics.IndexUploads = _renderer.IndexUploads;
@@ -320,8 +319,15 @@ namespace Client.Main.Controls
         /// <summary>Grass on top of the ground shadows; see <see cref="TerrainRenderer.DrawGrassAfterShadows"/>.</summary>
         internal void DrawGrassAfterShadows()
         {
-            if (Visible && Status == Models.GameControlStatus.Ready)
-                _renderer?.DrawGrassAfterShadows();
+            if (!Visible || Status != Models.GameControlStatus.Ready || _renderer == null)
+                return;
+
+            _renderer.DrawGrassAfterShadows();
+            FrameMetrics.GrassFlushes = _grassRenderer.Flushes;
+            FrameMetrics.DrawCalls += _grassRenderer.Flushes;
+            FrameMetrics.DrawnTriangles += _grassRenderer.DrawnTriangles;
+            FrameMetrics.VertexUploads += _grassRenderer.VertexUploads;
+            FrameMetrics.UploadedVertices += _grassRenderer.UploadedVertices;
         }
 
         public override void DrawAfter(GameTime gameTime)
@@ -373,10 +379,14 @@ namespace Client.Main.Controls
                 }
             }
 
-            if (changed > 0 && (flag & TWFlags.NoGround) != 0)
-                _renderer?.InvalidateTerrainAttributes();
-            if (changed > 0 && (flag & TWFlags.Height) != 0)
-                _groundHeightTextureValid = false;
+            if (changed > 0 && (flag & (TWFlags.NoGround | TWFlags.Height)) != 0)
+            {
+                bool heightChanged = (flag & TWFlags.Height) != 0;
+                GeometryVersion++;
+                _renderer?.InvalidateTerrainAttributes(heightChanged);
+                if (heightChanged)
+                    _groundHeightTextureValid = false;
+            }
 
             return changed;
         }
