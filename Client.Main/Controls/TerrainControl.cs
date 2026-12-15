@@ -487,9 +487,9 @@ namespace Client.Main.Controls
         /// <summary>
         /// Renders the terrain into the shared shadow map.
         /// </summary>
-        public void RenderShadowMap(Effect shadowEffect, Matrix lightViewProjection)
+        public void RenderShadowMap(Effect shadowEffect, Matrix lightViewProjection, bool ambientOcclusion = false)
         {
-            _renderer?.DrawShadowMap(shadowEffect, lightViewProjection);
+            _renderer?.DrawShadowMap(shadowEffect, lightViewProjection, ambientOcclusion);
         }
 
         // --- Light Management (Facade) ---

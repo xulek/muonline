@@ -109,7 +109,11 @@ namespace Client.Main.Graphics
             device.Viewport = _previousViewport;
             _previousTargets = null;
 
-            effect.CurrentTechnique = effect.Techniques["Combine"];
+            bool ao = AmbientOcclusion != null && !AmbientOcclusion.IsDisposed && AmbientOcclusionStrength > 0f;
+            string combine = Sharpen == 0f
+                ? (ao ? "CombineNoSharpen" : "CombineSimple")
+                : (ao ? "Combine" : "CombineNoAo");
+            effect.CurrentTechnique = effect.Techniques[combine] ?? effect.Techniques["Combine"];
             effect.Parameters["BloomIntensity"]?.SetValue(Intensity);
             effect.Parameters["BloomTint"]?.SetValue(Tint);
             effect.Parameters["Saturation"]?.SetValue(Saturation);
@@ -117,7 +121,6 @@ namespace Client.Main.Graphics
             effect.Parameters["Lift"]?.SetValue(Lift);
             effect.Parameters["Vignette"]?.SetValue(Vignette);
             effect.Parameters["Sharpen"]?.SetValue(Sharpen);
-            bool ao = AmbientOcclusion != null && !AmbientOcclusion.IsDisposed && AmbientOcclusionStrength > 0f;
             effect.Parameters["AoStrength"]?.SetValue(ao ? AmbientOcclusionStrength : 0f);
             Texture2D aoTexture = ao ? AmbientOcclusion : GraphicsManager.Instance.Pixel;
             device.SamplerStates[2] = SamplerState.LinearClamp;
@@ -150,6 +153,7 @@ namespace Client.Main.Graphics
             effect.CurrentTechnique = effect.Techniques[technique];
             effect.Parameters["Threshold"]?.SetValue(Threshold);
             effect.Parameters["Knee"]?.SetValue(Knee);
+            effect.Parameters["InvKneeWidth"]?.SetValue(1f / (4f * Knee + 0.0001f));
             effect.Parameters["TexelStep"]?.SetValue(texelStep);
             sprite.Begin(SpriteSortMode.Immediate, BlendState.Opaque, SamplerState.LinearClamp, DepthStencilState.None, RasterizerState.CullNone, effect);
             sprite.Draw(source, new Rectangle(0, 0, destination.Width, destination.Height), Color.White);

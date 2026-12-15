@@ -86,7 +86,7 @@ namespace Client.Main.Controls.Terrain
             {
                 Texture = texture;
                 Quads = quads.ToArray();
-                Vertices = new VertexPositionColorTexture[Quads.Length * 6];
+                Vertices = new VertexPositionColorTexture[Quads.Length * 4];
                 Bounds = bounds;
                 BatchIndex = batchIndex;
                 VertexBuffer = new DynamicVertexBuffer(
@@ -115,7 +115,7 @@ namespace Client.Main.Controls.Terrain
                     topRight.X += GrassHorizontalOffset;
                     topRight.Z += quad.Height;
 
-                    int vertex = i * 6;
+                    int vertex = i * 4;
                     Vector2 uvTopLeft = new(quad.U + halfTexelU, halfTexelV);
                     Vector2 uvTopRight = new(quad.U + GrassUvWidth - halfTexelU, halfTexelV);
                     Vector2 uvBottomRight = new(quad.U + GrassUvWidth - halfTexelU, 1f - halfTexelV);
@@ -124,9 +124,7 @@ namespace Client.Main.Controls.Terrain
                     Vertices[vertex + 0] = new VertexPositionColorTexture(topLeft, quad.Light1, uvTopLeft);
                     Vertices[vertex + 1] = new VertexPositionColorTexture(topRight, quad.Light2, uvTopRight);
                     Vertices[vertex + 2] = new VertexPositionColorTexture(quad.BottomRight, quad.Light3, uvBottomRight);
-                    Vertices[vertex + 3] = new VertexPositionColorTexture(quad.BottomRight, quad.Light3, uvBottomRight);
-                    Vertices[vertex + 4] = new VertexPositionColorTexture(quad.BottomLeft, quad.Light4, uvBottomLeft);
-                    Vertices[vertex + 5] = new VertexPositionColorTexture(topLeft, quad.Light1, uvTopLeft);
+                    Vertices[vertex + 3] = new VertexPositionColorTexture(quad.BottomLeft, quad.Light4, uvBottomLeft);
                 }
             }
 
@@ -145,6 +143,7 @@ namespace Client.Main.Controls.Terrain
         private readonly byte[] _visibleShadowReceiverChunks = new byte[ChunksPerSide * ChunksPerSide];
         private readonly Texture2D[] _grassTextures = new Texture2D[GrassTextureCount];
         private readonly List<GrassBatch> _batches = new();
+        private IndexBuffer _quadIndices;
 
         private readonly object _contentLoadLock = new();
         private Task _contentLoadTask;
@@ -384,6 +383,14 @@ namespace Client.Main.Controls.Terrain
                 }
             }
 
+            // A batch contains at most one quad per cell of a single chunk.
+            if (_quadIndices == null || _quadIndices.IsDisposed)
+            {
+                short[] indices = QuadIndexCache.Get(ChunkSize * ChunkSize);
+                _quadIndices = new IndexBuffer(_graphicsDevice, IndexElementSize.SixteenBits, indices.Length, BufferUsage.WriteOnly);
+                _quadIndices.SetData(indices);
+            }
+
             for (int i = 0; i < quadLists.Length; i++)
             {
                 if (quadLists[i] == null || quadLists[i].Count == 0)
@@ -475,6 +482,7 @@ namespace Client.Main.Controls.Terrain
             if (effect == null)
                 return;
 
+            IndexBuffer previousIndices = _graphicsDevice.Indices;
             BlendState previousBlend = _graphicsDevice.BlendState;
             DepthStencilState previousDepth = _graphicsDevice.DepthStencilState;
             RasterizerState previousRasterizer = _graphicsDevice.RasterizerState;
@@ -520,6 +528,7 @@ namespace Client.Main.Controls.Terrain
                 }
 
                 BoundingFrustum frustum = Camera.Instance.Frustum;
+                _graphicsDevice.Indices = _quadIndices;
                 int windVersion = _wind.Version;
                 for (int i = 0; i < _batches.Count; i++)
                 {
@@ -551,19 +560,17 @@ namespace Client.Main.Controls.Terrain
                     foreach (EffectPass pass in effect.CurrentTechnique.Passes)
                     {
                         pass.Apply();
-                        _graphicsDevice.DrawPrimitives(
-                            PrimitiveType.TriangleList,
-                            0,
-                            batch.Vertices.Length / 3);
+                        _graphicsDevice.DrawIndexedPrimitives(PrimitiveType.TriangleList, 0, 0, batch.Quads.Length * 2);
                     }
 
                     Flushes++;
-                    DrawnTriangles += batch.Vertices.Length / 3;
+                    DrawnTriangles += batch.Quads.Length * 2;
                 }
             }
             finally
             {
                 _graphicsDevice.SetVertexBuffer(null);
+                _graphicsDevice.Indices = previousIndices;
                 _graphicsDevice.BlendState = previousBlend;
                 _graphicsDevice.DepthStencilState = previousDepth;
                 _graphicsDevice.RasterizerState = previousRasterizer;
@@ -579,7 +586,8 @@ namespace Client.Main.Controls.Terrain
         private static void ConfigureShadowEffect(Effect effect)
         {
             bool hasMask = GroundShadowMask.Frame == MuGame.FrameIndex && GroundShadowMask.Texture != null;
-            effect.Parameters["WorldViewProjection"]?.SetValue(Camera.Instance.View * Camera.Instance.Projection);
+            effect.CurrentTechnique = (!hasMask ? effect.Techniques["GrassNoMask"] : null) ?? effect.Techniques["Grass"];
+            effect.Parameters["WorldViewProjection"]?.SetValue(Camera.Instance.ViewProjection);
             effect.Parameters["ShadowMaskViewProjection"]?.SetValue(hasMask ? GroundShadowMask.ViewProjection : Matrix.Identity);
             effect.Parameters["ShadowStrength"]?.SetValue(hasMask ? GrassShadowStrength : 0f);
             (effect.Parameters["ShadowMask"] ?? effect.Parameters["ShadowMaskSampler"])?.SetValue(
@@ -633,14 +641,13 @@ namespace Client.Main.Controls.Terrain
             for (int i = 0; i < batch.Quads.Length; i++)
             {
                 GrassQuad quad = batch.Quads[i];
-                int vertex = i * 6;
+                int vertex = i * 4;
                 float leftY = quad.BottomLeft.Y + _wind.GetWindValue(quad.WindIndex1);
                 float rightY = quad.BottomRight.Y + _wind.GetWindValue(quad.WindIndex2);
 
                 Vector3 topLeft = batch.Vertices[vertex + 0].Position;
                 topLeft.Y = leftY;
                 batch.Vertices[vertex + 0].Position = topLeft;
-                batch.Vertices[vertex + 5].Position = topLeft;
 
                 Vector3 topRight = batch.Vertices[vertex + 1].Position;
                 topRight.Y = rightY;
@@ -736,6 +743,8 @@ namespace Client.Main.Controls.Terrain
         public void Dispose()
         {
             DisposeBatches();
+            _quadIndices?.Dispose();
+            _quadIndices = null;
             _additiveEffect?.Dispose();
             _additiveEffect = null;
         }

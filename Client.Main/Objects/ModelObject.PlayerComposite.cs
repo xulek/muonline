@@ -463,7 +463,6 @@ namespace Client.Main.Objects
                 bindings.LightDirection?.SetValue(sunDir);
                 bindings.ShadowStrength?.SetValue(sunEnabled ? SunCycleManager.GetEffectiveShadowStrength() : 0f);
                 first.ApplyItemMaterialUpgradeBindings(bindings);
-                bindings.Time?.SetValue(first.GetShaderTimeSeconds());
                 bindings.Alpha?.SetValue(1f);
 
                 for (int i = 0; i < parts.Count; i++)

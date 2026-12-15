@@ -151,7 +151,6 @@ namespace Client.Main.Objects
                 sunDirection = new Vector3(1f, 0f, -0.6f);
             bindings.LightDirection?.SetValue(Vector3.Normalize(sunDirection));
             bindings.ShadowStrength?.SetValue(0f);
-            bindings.Time?.SetValue(first.GetShaderTimeSeconds());
             bindings.Alpha?.SetValue(1f);
 
             s_equipmentInstanceBuffer.SetData(s_equipmentInstances, 0, instanceCount, SetDataOptions.Discard);

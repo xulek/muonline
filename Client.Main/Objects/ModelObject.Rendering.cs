@@ -1207,6 +1207,7 @@ namespace Client.Main.Objects
             if (HasExcellentGlow)
                 itemOptions |= 0x10;
             itemOptions |= Core.Utilities.ItemVisualRules.GetLowLevelChromeMode(group, index) << 5;
+            graphics.SetItemAnimation(GetShaderTimeSeconds());
             bindings.ItemOptions?.SetValue(itemOptions);
             bindings.IsAncient?.SetValue(IsAncientItem);
             bindings.IsExcellent?.SetValue(HasExcellentGlow);
@@ -1239,9 +1240,9 @@ namespace Client.Main.Objects
             }
         }
 
-        // Both item techniques run the same SourceMain-faithful pixel shader; the fast
-        // variant only skips the unused view-direction interpolator.
-        private bool CanUseFastItemUpgradeShader() => Constants.ENABLE_FAST_MATERIAL_SHADERS;
+        private bool CanUseFastItemUpgradeShader() =>
+            Constants.ENABLE_FAST_MATERIAL_SHADERS && _activeOverlayMode == ItemOverlayMode.None &&
+            (EffectiveItemLevel & 0x0F) >= 7 && !HasExcellentGlow && !IsAncientItem;
 
         private bool CanUseFastMonsterMaterialShader() =>
             Constants.ENABLE_FAST_MATERIAL_SHADERS &&
@@ -1296,8 +1297,6 @@ namespace Client.Main.Objects
             Matrix world = WorldPosition;
             bindings.WorldViewProjection?.SetValue(world * camera.ViewProjection);
             bindings.World?.SetValue(world);
-            if (!fastItemShader)
-                bindings.EyePosition?.SetValue(camera.Position);
 
             Vector3 sunDir = GraphicsManager.Instance.ShadowMapRenderer?.LightDirection ?? Constants.SUN_DIRECTION;
             if (sunDir.LengthSquared() < 0.0001f)
@@ -1309,7 +1308,6 @@ namespace Client.Main.Objects
             bindings.ShadowStrength?.SetValue(sunEnabled ? SunCycleManager.GetEffectiveShadowStrength() : 0f);
             bindings.DiffuseTexture?.SetValue(texture);
             ApplyItemMaterialUpgradeBindings(bindings);
-            bindings.Time?.SetValue(GetShaderTimeSeconds());
             bindings.Alpha?.SetValue(TotalAlpha);
             return effect;
         }
@@ -1352,7 +1350,7 @@ namespace Client.Main.Objects
                 bindings.GlowIntensity?.SetValue(GlowIntensity);
                 bindings.EnableGlow?.SetValue(GlowIntensity > 0f && !SimpleColorMode);
                 bindings.SimpleColorMode?.SetValue(SimpleColorMode);
-                bindings.Time?.SetValue(GetShaderTimeSeconds());
+                GraphicsManager.Instance.SetMonsterAnimation(GetShaderTimeSeconds());
             }
             bindings.Alpha?.SetValue(TotalAlpha);
             return effect;
@@ -1860,7 +1858,6 @@ namespace Client.Main.Objects
 
                 ModelEffectBindings bindings = GetModelEffectBindings(effect);
                 ResolveItemMaterialTechniqueNames(out string baseTechniqueName, out string skinnedTechniqueName);
-                bool fastItemShader = CanUseFastItemUpgradeShader();
                 if (!TryResolveMaterialMeshBuffers(
                     mesh,
                     effect,
@@ -1939,15 +1936,12 @@ namespace Client.Main.Objects
                     Matrix worldViewProjection = WorldPosition * Camera.Instance.ViewProjection;
                     bindings.WorldViewProjection?.SetValue(worldViewProjection);
                     bindings.World?.SetValue(WorldPosition);
-                    if (!fastItemShader)
-                        bindings.EyePosition?.SetValue(Camera.Instance.Position);
                     bindings.LightDirection?.SetValue(sunDir);
                     bindings.ShadowStrength?.SetValue(sunEnabled ? SunCycleManager.GetEffectiveShadowStrength() : 0f);
 
                     // Set texture
                     bindings.DiffuseTexture?.SetValue(texture);
                     ApplyItemMaterialUpgradeBindings(bindings);
-                    bindings.Time?.SetValue(GetShaderTimeSeconds());
                     bindings.Alpha?.SetValue(TotalAlpha);
 
                     gd.SetVertexBuffer(vertexBuffer);
@@ -2060,7 +2054,7 @@ namespace Client.Main.Objects
                         bindings.GlowIntensity?.SetValue(GlowIntensity);
                         bindings.EnableGlow?.SetValue(GlowIntensity > 0.0f && !SimpleColorMode);
                         bindings.SimpleColorMode?.SetValue(SimpleColorMode);
-                        bindings.Time?.SetValue(GetShaderTimeSeconds());
+                        GraphicsManager.Instance.SetMonsterAnimation(GetShaderTimeSeconds());
                     }
                     bindings.Alpha?.SetValue(TotalAlpha);
 

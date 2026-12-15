@@ -47,7 +47,6 @@ namespace Client.Main.Objects
                 ItemMaterialGroup = effect.Parameters["ItemMaterialGroup"];
                 ItemMaterialIndex = effect.Parameters["ItemMaterialIndex"];
                 HighLevelTexturesAvailable = effect.Parameters["HighLevelTexturesAvailable"];
-                Time = effect.Parameters["Time"];
                 IsAncient = effect.Parameters["IsAncient"];
                 IsExcellent = effect.Parameters["IsExcellent"];
                 GlowColor = effect.Parameters["GlowColor"];
@@ -110,7 +109,6 @@ namespace Client.Main.Objects
             public EffectParameter ItemMaterialGroup { get; }
             public EffectParameter ItemMaterialIndex { get; }
             public EffectParameter HighLevelTexturesAvailable { get; }
-            public EffectParameter Time { get; }
             public EffectParameter IsAncient { get; }
             public EffectParameter IsExcellent { get; }
             public EffectParameter GlowColor { get; }

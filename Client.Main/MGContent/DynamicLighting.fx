@@ -226,6 +226,7 @@ UNIFORM_DEFAULT(float, ShadowsEnabled, 0.0);
 // Optional: set to 1 for shadow-caster batches whose textures have no alpha
 // cut-outs. Skips the texture fetch + clip in ShadowPS. Default 0 = old behaviour.
 UNIFORM_DEFAULT(float, ShadowOpaqueCaster, 0.0);
+UNIFORM_DEFAULT(float, AoDepthScale, 0.0);
 
 #if SM6
 Texture2D ShadowMap : register(t3);
@@ -285,58 +286,19 @@ UNIFORM_DEFAULT(float, GlobalLightMultiplier, 1.0);
 UNIFORM_DEFAULT(float2, TerrainUvScale, float2(0.0, 0.0));
 UNIFORM_DEFAULT(float, UseProceduralTerrainUV, 0.0);
 UNIFORM_DEFAULT(float, IsWaterTexture, 0.0);
-// 0..1: how much a terrain texture's repetition is broken up (0 for regular patterns: planks, ornamental floors, water).
+// 0 = regular, 1 = vary RGB but retain texture alpha, 2 = vary a known opaque texture.
 UNIFORM_DEFAULT(float, TerrainAntiTiling, 0.0);
 UNIFORM_DEFAULT(float2, WaterFlowDirection, float2(1.0, 0.0));
 UNIFORM_DEFAULT(float, WaterTotal, 0.0);
 UNIFORM_DEFAULT(float, DistortionAmplitude, 0.0);
 UNIFORM_DEFAULT(float, DistortionFrequency, 0.0);
 
-// World fog (e.g. Valley of Loren siege haze) - disabled unless a world opts in
-UNIFORM_DEFAULT(float, FogEnabled, 0.0);
-UNIFORM_DEFAULT(float3, FogColor, float3(0.0, 0.0, 0.0));
-UNIFORM_DEFAULT(float, FogStart, 2000.0);
-UNIFORM_DEFAULT(float, FogEnd, 2700.0);
-UNIFORM_DEFAULT(float3, FogCameraPosition, float3(0.0, 0.0, 0.0));
-
-// Height fog: a ground-hugging layer below HeightFogBase (world Z near the player), thicker with distance.
-// HeightFogDensity 0 = off (uniform branch).
-UNIFORM_DEFAULT(float, HeightFogDensity, 0.0);
-UNIFORM_DEFAULT(float3, HeightFogColor, float3(0.5, 0.5, 0.5));
-UNIFORM_DEFAULT(float, HeightFogBase, 0.0);
-UNIFORM_DEFAULT(float, HeightFogFalloff, 0.008);
-UNIFORM_DEFAULT(float, HeightFogStart, 400.0);
-UNIFORM_DEFAULT(float, HeightFogRange, 2500.0);
-
-float HeightFogFactor(float3 worldPos)
-{
-    float f = 0.0;
-    [branch] if (HeightFogDensity > 0.0)
-    {
-        float dist = length(worldPos - FogCameraPosition);
-        float above = max(worldPos.z - HeightFogBase, 0.0);
-        f = saturate(HeightFogDensity * exp2(-above * HeightFogFalloff) *
-                     saturate((dist - HeightFogStart) / max(HeightFogRange, 1.0)));
-    }
-    return f;
-}
+#include "WorldFog.fxh"
 
 // Rim light for characters (RimStrength 0 for everything else): view-grazing edges pick up RimColor.
 UNIFORM_DEFAULT(float, RimStrength, 0.0);
 UNIFORM_DEFAULT(float3, RimColor, float3(0.6, 0.7, 0.85));
 UNIFORM_DEFAULT(float3, RimEyePosition, float3(0.0, 0.0, 0.0));
-
-// Uniform branch: worlds without fog skip the length()/divide entirely.
-float3 ApplyWorldFog(float3 color, float3 worldPos)
-{
-    [branch] if (FogEnabled > 0.0)
-    {
-        float f = saturate((length(worldPos - FogCameraPosition) - FogStart) / max(FogEnd - FogStart, 1.0));
-        color = lerp(color, FogColor, f * FogEnabled);
-    }
-    color = lerp(color, HeightFogColor, HeightFogFactor(worldPos));
-    return color;
-}
 
 // Sun direction helpers. Snow always used a normalised direction, objects/shadows
 // used the raw uniform. Both behaviours are kept unless NORMALIZE_SUN_DIRECTION=1.
@@ -590,7 +552,8 @@ float3 CalculateDynamicLighting(float3 worldPos, float3 normal)
 float2 CalculateProceduralUV(float3 worldPos, float2 baseTexCoord)
 {
     float2 procUv = worldPos.xy * TerrainUvScale;
-    if (IsWaterTexture > 0.5)
+    float2 uv = lerp(baseTexCoord, procUv, UseProceduralTerrainUV);
+    [branch] if (IsWaterTexture > 0.5)
     {
         float f = max(0.01, DistortionFrequency);
 
@@ -600,9 +563,9 @@ float2 CalculateProceduralUV(float3 worldPos, float2 baseTexCoord)
         offsets.x = sin(procUv.x * f + phase);
         offsets.y = cos(procUv.y * f + phase);
 
-        return procUv + (WaterFlowDirection * WaterTotal) + (offsets * DistortionAmplitude);
+        uv = procUv + (WaterFlowDirection * WaterTotal) + (offsets * DistortionAmplitude);
     }
-    return lerp(baseTexCoord, procUv, UseProceduralTerrainUV);
+    return uv;
 }
 
 PixelInput BuildPixelInput(float4 clipPos, float3 worldPos, float3 worldNormal,
@@ -621,8 +584,9 @@ PixelInput BuildPixelInput(float4 clipPos, float3 worldPos, float3 worldNormal,
 
 PixelInput VS_Terrain(VertexInput input)
 {
-    float3 worldPos = mul(float4(input.Position, 1.0), World).xyz;
-    float3 worldNormal = normalize(mul(input.Normal, (float3x3)World));
+    // Terrain vertices are already in world space.
+    float3 worldPos = input.Position;
+    float3 worldNormal = normalize(input.Normal);
     return BuildPixelInput(
         mul(float4(input.Position, 1.0), WorldViewProjection), // precomposed WVP
         worldPos, worldNormal,
@@ -633,8 +597,9 @@ PixelInput VS_Terrain(VertexInput input)
 
 PixelInput VS_TerrainLow(VertexInput input)
 {
-    float3 worldPos = mul(float4(input.Position, 1.0), World).xyz;
-    float3 worldNormal = normalize(mul(input.Normal, (float3x3)World));
+    // Terrain vertices are already in world space.
+    float3 worldPos = input.Position;
+    float3 worldNormal = normalize(input.Normal);
     return BuildPixelInput(
         mul(float4(input.Position, 1.0), WorldViewProjection),
         worldPos, worldNormal,
@@ -870,18 +835,21 @@ float3 PrepareNormal(float3 rawNormal)
     return normalize(rawNormal + float3(0.0, 0.0, 0.00001));
 }
 
-float TerrainHash(float2 p)
-{
-    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
-}
+#include "WorldNoise.fxh"
 
-float TerrainNoise(float2 p)
+// Consecutive pairs of sin(float2(3, 7) * i), i = 0..8.
+// Constant indices also work on ps_3_0, which cannot index a table per pixel.
+float4 TerrainOffsetPair(float index)
 {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return lerp(lerp(TerrainHash(i), TerrainHash(i + float2(1.0, 0.0)), f.x),
-                lerp(TerrainHash(i + float2(0.0, 1.0)), TerrainHash(i + float2(1.0, 1.0)), f.x), f.y);
+    float4 offsets = float4(0.000000000, 0.000000000, 0.141120008, 0.656986599);
+    if (index >= 1.0) offsets = float4(0.141120008, 0.656986599, -0.279415498, 0.990607356);
+    if (index >= 2.0) offsets = float4(-0.279415498, 0.990607356, 0.412118485, 0.836655639);
+    if (index >= 3.0) offsets = float4(0.412118485, 0.836655639, -0.536572918, 0.270905788);
+    if (index >= 4.0) offsets = float4(-0.536572918, 0.270905788, 0.650287840, -0.428182669);
+    if (index >= 5.0) offsets = float4(0.650287840, -0.428182669, -0.750987247, -0.916521548);
+    if (index >= 6.0) offsets = float4(-0.750987247, -0.916521548, 0.836655639, -0.953752653);
+    if (index >= 7.0) offsets = float4(0.836655639, -0.953752653, -0.905578362, -0.521551002);
+    return offsets;
 }
 
 // Breaks up the visible grid of a repeating ground texture (Inigo Quilez, "texture repetition", technique 3): a
@@ -889,37 +857,31 @@ float TerrainNoise(float2 p)
 // and neighbouring patches cross-fade where their texels differ least. The offsets never line up into a grid; the
 // samples keep the gradients of the regular UVs, so the jumps between offsets do not break mip selection. The
 // brightness also drifts slightly over larger areas. Alpha (layer edges) comes from the regular sample.
-float4 SampleTerrainVaried(float2 uv, float2 worldXY)
-{
-    float4 regular = tex2D(SamplerState0, uv);
-    [branch] if (TerrainAntiTiling <= 0.0)
-        return regular;
-
-    float2 dx = ddx(uv), dy = ddy(uv);
-    float k = TerrainNoise(worldXY * 0.0042) * 0.7 + TerrainNoise(worldXY * 0.011 + 7.3) * 0.3;
-    float l = k * 8.0;
-    float i = floor(l);
-    float f = frac(l);
-    float2 offA = sin(float2(3.0, 7.0) * i);
-    float2 offB = sin(float2(3.0, 7.0) * (i + 1.0));
-    float4 a = TERRAIN_SAMPLE_GRAD(uv + offA, dx, dy);
-    float4 b = TERRAIN_SAMPLE_GRAD(uv + offB, dx, dy);
-    float3 d = a.rgb - b.rgb;
-    float blend = smoothstep(0.2, 0.8, f - 0.1 * (d.x + d.y + d.z));
-    float3 varied = lerp(a.rgb, b.rgb, blend);
-
-    float tone = TerrainNoise(worldXY * 0.0009 + 41.3);
-    varied *= 0.9 + tone * 0.18;
-    return float4(lerp(regular.rgb, varied, TerrainAntiTiling), regular.a);
-}
-
 float4 PS_Terrain(PixelInput input) : SV_Target
 {
-    float4 texColor = SampleTerrainVaried(input.TexCoord, input.WorldPos.xy);
-    float finalAlpha = texColor.a * Alpha * input.Color.a;
+    float2 uv = input.TexCoord;
+    float2 dx = ddx(uv), dy = ddy(uv);
+    float4 texColor = 1.0;
+    [branch] if (TerrainAntiTiling < 1.5)
+        texColor = TERRAIN_SAMPLE_GRAD(uv, dx, dy);
 
-    // Early clip: transparent pixels skip all lighting math below.
+    float finalAlpha = texColor.a * Alpha * input.Color.a;
     clip(finalAlpha - 0.01);
+
+    [branch] if (TerrainAntiTiling > 0.0)
+    {
+        float2 worldXY = input.WorldPos.xy;
+        float k = WorldNoise(worldXY * 0.0042) * 0.7 + WorldNoise(worldXY * 0.011 + 7.3) * 0.3;
+        float l = k * 8.0;
+        float index = min(floor(l), 7.0);
+        float4 offsets = TerrainOffsetPair(index);
+        float3 a = TERRAIN_SAMPLE_GRAD(uv + offsets.xy, dx, dy).rgb;
+        float3 b = TERRAIN_SAMPLE_GRAD(uv + offsets.zw, dx, dy).rgb;
+        float3 d = a - b;
+        float blend = smoothstep(0.2, 0.8, (l - index) - 0.1 * (d.x + d.y + d.z));
+        float tone = WorldNoise(worldXY * 0.0009 + 41.3);
+        texColor.rgb = lerp(a, b, blend) * (0.9 + tone * 0.18);
+    }
 
     float3 finalLight = input.Color.rgb * GlobalLightMultiplier +
                         input.DynamicLight * TerrainDynamicIntensityScale;
@@ -1143,9 +1105,8 @@ float4 PS_AdditiveAlphaTest(UnlitPixelInput input) : SV_Target
     float4 color = texColor * input.Color * Alpha;
     clip(color.a - 0.01);
     // Additive: fog fades the contribution out instead of blending towards the fog colour.
-    [branch] if (FogEnabled > 0.0)
-        color.rgb *= 1.0 - saturate((length(input.WorldPos - FogCameraPosition) - FogStart) / max(FogEnd - FogStart, 1.0)) * FogEnabled;
-    color.rgb *= 1.0 - HeightFogFactor(input.WorldPos);
+    float2 fog = WorldFogFactors(input.WorldPos);
+    color.rgb *= (1.0 - fog.x) * (1.0 - fog.y);
     return color;
 }
 
@@ -1375,6 +1336,10 @@ float4 ShadowPS(ShadowVertexOutput input) : SV_TARGET
         clip(alphaMask - 0.01);
     }
 
+    // Camera depth for SSAO is linear. Actual light maps still use projected depth.
+    [branch] if (AoDepthScale > 0.0)
+        return float4(input.Depth.y * AoDepthScale, 0.0, 0.0, 1.0);
+
     float depth = input.Depth.x / input.Depth.y;
 #if OPENGL
     float linearDepth = depth * 0.5 + 0.5;
@@ -1382,6 +1347,35 @@ float4 ShadowPS(ShadowVertexOutput input) : SV_TARGET
     float linearDepth = depth;
 #endif
     return float4(linearDepth, linearDepth, linearDepth, 1.0);
+}
+
+// Only the terrain is solid for AO. Model casters still need their texture alpha.
+struct TerrainDepthOutput
+{
+    float4 Position : SV_POSITION;
+    float Depth : TEXCOORD0;
+};
+
+TerrainDepthOutput TerrainDepthVS(float3 position : POSITION0)
+{
+    TerrainDepthOutput output;
+    output.Position = mul(float4(position, 1.0), LightViewProjection);
+    output.Depth = output.Position.w * AoDepthScale;
+    return output;
+}
+
+float4 TerrainDepthPS(TerrainDepthOutput input) : SV_TARGET
+{
+    return float4(input.Depth, 0.0, 0.0, 1.0);
+}
+
+technique TerrainDepth
+{
+    pass Pass1
+    {
+        VertexShader = compile VS_SHADERMODEL TerrainDepthVS();
+        PixelShader = compile PS_SHADERMODEL TerrainDepthPS();
+    }
 }
 
 technique ShadowCaster

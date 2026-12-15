@@ -84,6 +84,7 @@ float ShadowNormalBias = 0.0025;
 float ShadowsEnabled = 0.0;
 // 1 for shadow-caster batches whose textures have no alpha cut-outs.
 float ShadowOpaqueCaster = 0.0;
+float AoDepthScale = 0.0;
 
 Texture2D ShadowMap;
 sampler ShadowSampler = sampler_state
@@ -499,7 +500,7 @@ float4 ShadowPS(ShadowVertexOutput input) : COLOR0
     float alphaMask = tex2D(SamplerState0, input.TexCoord).a;
     clip(max(alphaMask - 0.01, ShadowOpaqueCaster - 0.5));
 
-    float linearDepth = input.Depth.x / input.Depth.y * 0.5 + 0.5;
+    float linearDepth = AoDepthScale > 0.0 ? input.Depth.y * AoDepthScale : input.Depth.x / input.Depth.y * 0.5 + 0.5;
     return float4(linearDepth, linearDepth, linearDepth, 1.0);
 }
 

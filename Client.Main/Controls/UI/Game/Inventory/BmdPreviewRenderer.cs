@@ -205,7 +205,6 @@ namespace Client.Main.Controls.UI.Game.Inventory
             public EffectParameter AmbientLight;
             public EffectParameter SunStrength;
             public EffectParameter ShadowStrength;
-            public EffectParameter Time;
             public EffectParameter Alpha;
             public EffectParameter ShadowsEnabled;
         }
@@ -599,7 +598,6 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 AmbientLight = effect.Parameters["AmbientLight"],
                 SunStrength = effect.Parameters["SunStrength"],
                 ShadowStrength = effect.Parameters["ShadowStrength"],
-                Time = effect.Parameters["Time"],
                 Alpha = effect.Parameters["Alpha"],
                 ShadowsEnabled = effect.Parameters["ShadowsEnabled"],
             };
@@ -1555,7 +1553,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         {
             if (!Constants.ENABLE_FAST_MATERIAL_SHADERS ||
                 bindings?.FastTechnique == null ||
-                props.Level < 7 ||
+                (props.EffectiveLevel & 0x0F) < 7 ||
                 props.IsExcellent ||
                 props.IsAncient)
             {
@@ -1645,7 +1643,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 bindings.Effect?.Parameters["RimStrength"]?.SetValue(0f);
                 bindings.ShadowStrength?.SetValue(0f);
                 bindings.ItemOptions?.SetValue(props.ItemOptions);
-                bindings.Time?.SetValue(shaderTime);
+                graphics.SetItemAnimation(shaderTime);
                 bindings.Alpha?.SetValue(1f);
 
                 gd.SetVertexBuffer(geometry.VertexBuffer);

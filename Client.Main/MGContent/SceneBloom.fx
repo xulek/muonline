@@ -7,7 +7,8 @@
 // - DesktopGL/OpenGL: sampler + tex2D + ps_3_0
 
 float Threshold;      // luminance where glow starts
-float Knee;           // softness of the threshold
+float Knee;
+float InvKneeWidth;           // softness of the threshold
 float2 TexelStep;     // blur direction * texel size of the source
 float BloomIntensity;
 float3 BloomTint;     // colour of the glow (multiplies the bloom)
@@ -20,9 +21,11 @@ float AoStrength;     // 0 = no ambient occlusion in the combine pass
 
 // Ssao (Graphics/ScreenSpaceAO): source = camera depth written by the ShadowCaster techniques.
 float2 ProjScale;     // 1 / Projection.M11, 1 / Projection.M22
-float2 ProjDepth;     // Projection.M33, Projection.M43 (view distance = M43 / (depth + M33))
-float AoRadius;       // world units
-float AoProjRadius;   // AoRadius * M11 * 0.5 (uv radius = AoProjRadius / distance)
+float AoFar;         // view-space distance represented by a white depth texel
+float2 AoSkyDepth;   // previous window-depth cutoff in linear depth (DX, GL)
+float InvRadiusSq;   // 1 / (4 * radius^2)
+float2 AoProjRadius; // projected radius in UV, before dividing by view distance
+float2 RotationScale;
 float AoIntensity;
 
 // AoFilteredTemporal: s0 = raw AO, s1 (Bloom slot) = AO history, s2 (Ao slot) = this frame's depth,
@@ -62,7 +65,7 @@ float3 ExtractHighlights(float3 c)
 {
     float lum = max(c.r, max(c.g, c.b));
     float soft = clamp(lum - Threshold + Knee, 0.0, 2.0 * Knee);
-    soft = soft * soft / (4.0 * Knee + 0.0001);
+    soft = soft * soft * InvKneeWidth;
     float contribution = max(soft, lum - Threshold) / max(lum, 0.0001);
     return c * contribution;
 }
@@ -103,11 +106,12 @@ PS_SIG(BlurPS)
     return float4(c, 1.0);
 }
 
-PS_SIG(CombinePS)
+// These flags are compile-time constants so ps_3_0 never branches around gradient samples.
+float4 Combine(float2 uv, bool sharpenScene, bool useAo)
 {
     float3 scene = SAMPLE_SCENE(uv).rgb;
+    if (sharpenScene)
     {
-        // Unsharp mask (taps are unconditional: ps_3_0 cannot branch around gradient samples; Sharpen 0 = no-op).
         float3 n = (SAMPLE_SCENE(uv + float2(TexelStep.x, 0.0)).rgb + SAMPLE_SCENE(uv - float2(TexelStep.x, 0.0)).rgb +
                     SAMPLE_SCENE(uv + float2(0.0, TexelStep.y)).rgb + SAMPLE_SCENE(uv - float2(0.0, TexelStep.y)).rgb) * 0.25;
         // Clamp to the neighbourhood so edges get crisper without bright halos.
@@ -115,7 +119,8 @@ PS_SIG(CombinePS)
         float3 hi = max(scene, n);
         scene = clamp(scene + (scene - n) * Sharpen, lo * 0.85, hi * 1.15);
     }
-    scene *= lerp(1.0, SAMPLE_AO(uv).r, AoStrength);
+    if (useAo)
+        scene *= lerp(1.0, SAMPLE_AO(uv).r, AoStrength);
     float3 bloom = SAMPLE_BLOOM(uv).rgb * BloomTint * BloomIntensity;
     // Screen-like add: strong glow does not burn to flat white.
     float3 c = scene + bloom * (1.0 - saturate(scene) * 0.45);
@@ -130,22 +135,23 @@ PS_SIG(CombinePS)
     return float4(saturate(c * vig), 1.0);
 }
 
-float DepthToNdc(float d)
-{
-#if !(SM4 || SM6)
-    d = d * 2.0 - 1.0; // ShadowPS remaps OpenGL depth into 0..1
-#endif
-    return d;
-}
+PS_SIG(CombinePS)          { return Combine(uv, true, true); }
+PS_SIG(CombineNoAoPS)      { return Combine(uv, true, false); }
+PS_SIG(CombineNoSharpenPS) { return Combine(uv, false, true); }
+PS_SIG(CombineSimplePS)    { return Combine(uv, false, false); }
 
-float ViewDistance(float d)
+float SkyDepth()
 {
-    return ProjDepth.y / (DepthToNdc(d) + ProjDepth.x);
+#if SM4 || SM6
+    return AoSkyDepth.x;
+#else
+    return AoSkyDepth.y;
+#endif
 }
 
 float3 ViewPosition(float2 uv, float depth)
 {
-    float z = ViewDistance(depth);
+    float z = depth * AoFar;
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     return float3(ndc * ProjScale * z, -z);
 }
@@ -174,7 +180,7 @@ PS_SIG(AoFilteredTemporalPS)
         return float4(current, current, current, 1.0);
 
     float d = SAMPLE_AO(uv).r;
-    [branch] if (d >= 0.99999)
+    [branch] if (d >= SkyDepth())
         return float4(current, current, current, 1.0);
 
     float4 viewPos = float4(ViewPosition(uv, d), 1.0);
@@ -187,7 +193,7 @@ PS_SIG(AoFilteredTemporalPS)
     if (any(prevUv < 0.0) || any(prevUv > 1.0))
         return float4(current, current, current, 1.0);
 
-    float prevDist = ViewDistance(SAMPLE_HISTORY_DEPTH(prevUv).r);
+    float prevDist = SAMPLE_HISTORY_DEPTH(prevUv).r * AoFar;
     float expected = prevW;
     float agree = saturate(1.0 - abs(prevDist - expected) / (expected * 0.03 + 4.0));
 
@@ -199,7 +205,7 @@ PS_SIG(AoFilteredTemporalPS)
 PS_SIG(SsaoPS)
 {
     float d = SAMPLE_SCENE(uv).r;
-    if (d >= 0.99999)
+    if (d >= SkyDepth())
         return float4(1.0, 1.0, 1.0, 1.0); // sky / nothing drawn
 
     float3 p = ViewPosition(uv, d);
@@ -216,15 +222,12 @@ PS_SIG(SsaoPS)
         n = -n;
 
     float dist = -p.z;
-    float2 radiusUv = AoProjRadius / dist * float2(1.0, ProjScale.x / ProjScale.y);
-    // Interleaved 4x4 rotation pattern (16 angles over one kernel step); the filter averages one 4x4 block,
-    // so the pattern cancels out instead of shimmering like per-pixel random noise when the camera moves.
-    float2 pix = floor(uv / TexelStep);
-    float cell = fmod(pix.x, 4.0) * 4.0 + fmod(pix.y, 4.0);
-    float a = cell * (6.2831853 / 128.0) + fmod(pix.x + pix.y * 2.0, 4.0) * (6.2831853 / 32.0);
-    float s = sin(a);
-    float c = cos(a);
-    float r2 = AoRadius * AoRadius * 4.0;
+    float2 radiusUv = AoProjRadius / dist;
+    // The 4x4 rotation pattern occupies the bloom slot only during the SSAO pass.
+    float4 packedRotation = SAMPLE_BLOOM(uv * RotationScale);
+    float2 rotation = packedRotation.xz + packedRotation.yw * (1.0 / 255.0);
+    float s = rotation.x;
+    float c = rotation.y;
 
     float occlusion = 0.0;
     [unroll] for (int i = 0; i < 8; i++)
@@ -234,7 +237,7 @@ PS_SIG(SsaoPS)
         float3 v = ViewPosition(uv + k * radiusUv) - p;
         float len2 = dot(v, v);
         float cosine = dot(v, n) * rsqrt(len2 + 1.0);
-        occlusion += saturate(cosine - 0.1) * saturate(1.0 - len2 / r2);
+        occlusion += saturate(cosine - 0.1) * saturate(1.0 - len2 * InvRadiusSq);
     }
 
     float ao = saturate(1.0 - AoIntensity * occlusion * 0.125);
@@ -253,5 +256,8 @@ technique Extract { pass P0 { PixelShader = compile BLOOM_PS ExtractPS(); } }
 technique ExtractQuarter { pass P0 { PixelShader = compile BLOOM_PS ExtractQuarterPS(); } }
 technique Blur { pass P0 { PixelShader = compile BLOOM_PS BlurPS(); } }
 technique Combine { pass P0 { PixelShader = compile BLOOM_PS CombinePS(); } }
+technique CombineNoAo { pass P0 { PixelShader = compile BLOOM_PS CombineNoAoPS(); } }
+technique CombineNoSharpen { pass P0 { PixelShader = compile BLOOM_PS CombineNoSharpenPS(); } }
+technique CombineSimple { pass P0 { PixelShader = compile BLOOM_PS CombineSimplePS(); } }
 technique Ssao { pass P0 { PixelShader = compile BLOOM_PS SsaoPS(); } }
 technique AoFilteredTemporal { pass P0 { PixelShader = compile BLOOM_PS AoFilteredTemporalPS(); } }
