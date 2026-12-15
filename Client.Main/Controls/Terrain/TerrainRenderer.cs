@@ -244,7 +244,7 @@ namespace Client.Main.Controls.Terrain
         public int UploadedVertices { get; private set; }
         public bool UsedIndexBatching { get; private set; }
         public int LastUploadedDynamicLights { get; private set; }
-        public bool IsGpuLightingActive => _useDynamicLightingShader;
+        public bool IsGpuLightingActive => _useDynamicLightingShader && Constants.ENABLE_TERRAIN_GPU_LIGHTING;
         public bool IsDynamicLightingShaderAvailable => GraphicsManager.Instance.DynamicLightingEffect != null;
 
         public Vector2 WaterFlowDirection
@@ -516,15 +516,22 @@ namespace Client.Main.Controls.Terrain
             EnsureTerrainStreamBuffer(alphaLayer: true, InitialTileBatchVerts);
         }
 
+        private EffectTechnique GetBakedTerrainTechnique()
+        {
+            // CPU point lights change vertex colours, so only static lighting can reuse these buffers.
+            if (!OperatingSystem.IsAndroid() || Constants.ENABLE_DYNAMIC_LIGHTS || Constants.ENABLE_TERRAIN_GPU_LIGHTING ||
+                !EnableTerrainIndexBatching || !PreferIndexBatching)
+                return null;
+
+            var effect = GraphicsManager.Instance.DynamicLightingEffect;
+            return SupportsProceduralTerrainUv(effect) ? TryGetTechnique(effect, "Terrain_Baked") : null;
+        }
+
         private bool ShouldPrepareIndexBatching()
         {
-            if (!EnableTerrainIndexBatching || !PreferIndexBatching || !Constants.ENABLE_TERRAIN_GPU_LIGHTING ||
-                !Constants.ENABLE_DYNAMIC_LIGHTING_SHADER)
-            {
-                return false;
-            }
-
-            return SupportsProceduralTerrainUv(GraphicsManager.Instance.DynamicLightingEffect);
+            return GetBakedTerrainTechnique() != null ||
+                   (EnableTerrainIndexBatching && PreferIndexBatching && Constants.ENABLE_TERRAIN_GPU_LIGHTING &&
+                    Constants.ENABLE_DYNAMIC_LIGHTING_SHADER && SupportsProceduralTerrainUv(GraphicsManager.Instance.DynamicLightingEffect));
         }
 
         internal bool HasVisibleGrassShadowReceivers() =>
@@ -551,9 +558,10 @@ namespace Client.Main.Controls.Terrain
             ResetMetrics();
             _grassRenderer.ResetMetrics();
 
-            _useDynamicLightingShader = Constants.ENABLE_TERRAIN_GPU_LIGHTING &&
-                                        Constants.ENABLE_DYNAMIC_LIGHTING_SHADER &&
-                                        GraphicsManager.Instance.DynamicLightingEffect != null;
+            var bakedTerrain = GetBakedTerrainTechnique();
+            _useDynamicLightingShader = bakedTerrain != null ||
+                                        (Constants.ENABLE_TERRAIN_GPU_LIGHTING && Constants.ENABLE_DYNAMIC_LIGHTING_SHADER &&
+                                         GraphicsManager.Instance.DynamicLightingEffect != null);
             _useTerrainIndexBatching = false;
 
             EnsureVertexCache();
@@ -576,11 +584,7 @@ namespace Client.Main.Controls.Terrain
 
                 BeginPersistentTerrainIndexPass();
 
-                if (effect != null)
-                {
-                    effect.CurrentTechnique = effect.Techniques["DynamicLighting"];
-                }
-                if (!ConfigureDynamicLightingEffect())
+                if (!ConfigureDynamicLightingEffect(bakedTerrain))
                 {
                     // Whole-terrain silent skip: log it (throttled) instead of going dark quietly.
                     int configFrame = MuGame.FrameIndex;
@@ -1278,7 +1282,7 @@ namespace Client.Main.Controls.Terrain
             return ConfigureDynamicLightingEffect() ? effect : null;
         }
 
-        private bool ConfigureDynamicLightingEffect()
+        private bool ConfigureDynamicLightingEffect(EffectTechnique bakedTerrain = null)
         {
             var effect = GraphicsManager.Instance.DynamicLightingEffect;
             if (effect == null || Camera.Instance == null)
@@ -1291,7 +1295,7 @@ namespace Client.Main.Controls.Terrain
             string preferredTechnique = Constants.OPTIMIZE_FOR_INTEGRATED_GPU
                 ? "DynamicLighting_Terrain_Low"
                 : "DynamicLighting_Terrain";
-            var terrainTechnique = TryGetTechnique(effect, preferredTechnique) ??
+            var terrainTechnique = bakedTerrain ?? TryGetTechnique(effect, preferredTechnique) ??
                                    TryGetTechnique(effect, "DynamicLighting_Terrain");
             if (terrainTechnique == null)
                 return false;
@@ -1304,6 +1308,27 @@ namespace Client.Main.Controls.Terrain
             effect.Parameters["WaterTotal"]?.SetValue(_waterTotal);
             effect.Parameters["DistortionAmplitude"]?.SetValue(DistortionAmplitude);
             effect.Parameters["DistortionFrequency"]?.SetValue(DistortionFrequency);
+
+            if (bakedTerrain != null)
+            {
+                // Match BasicEffect's view-depth fog so tile edges still meet the map objects.
+                var basic = GraphicsManager.Instance.BasicEffect3D;
+                var view = Camera.Instance.View;
+                var fog = Vector4.Zero;
+                if (basic.FogEnabled)
+                {
+                    fog = basic.FogStart == basic.FogEnd
+                        ? new Vector4(0f, 0f, 0f, 1f)
+                        : new Vector4(view.M13, view.M23, view.M33, view.M43 + basic.FogStart) /
+                          (basic.FogStart - basic.FogEnd);
+                    effect.Parameters["FogColor"].SetValue(basic.FogColor);
+                }
+                effect.Parameters["BakedFogVector"].SetValue(fog);
+                // Snow shares this effect and still needs the sun and shadow parameters below.
+                if (Snow == null)
+                    return true;
+            }
+
             effect.Parameters["TerrainDynamicIntensityScale"]?.SetValue(1.0f);
             effect.Parameters["Alpha"]?.SetValue(1f);
             effect.Parameters["TextureCoordinateOffset"]?.SetValue(Vector2.Zero);

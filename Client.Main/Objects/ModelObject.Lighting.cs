@@ -221,7 +221,7 @@ namespace Client.Main.Objects
         /// </summary>
         internal static void PrepareGpuSkinPalettes(GraphicsDevice gd, IReadOnlyList<WorldObject> visibleObjects)
         {
-            if (gd == null || visibleObjects == null || !Constants.ENABLE_GPU_SKINNING)
+            if (gd == null || visibleObjects == null || !Constants.ENABLE_GPU_SKINNING || !SupportsGpuDynamicSkinning)
                 return;
 
             for (int i = 0; i < visibleObjects.Count; i++)

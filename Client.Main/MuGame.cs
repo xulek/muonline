@@ -191,9 +191,9 @@ namespace Client.Main
                 HardwareModeSwitch = false // Required for dynamic resolution changes at runtime
             };
 
-#if WINDOWS_DX && !NATIVE_BACKEND
-            // UI render caches switch targets while drawing. On DX11 the preserved backbuffer can
-            // resume their drawing without the additional full-window scene copy.
+#if (WINDOWS_DX && !NATIVE_BACKEND) || ANDROID
+            // UI caches can switch targets mid-frame. Keep the scene when rebinding the backbuffer
+            // so the HUD can draw directly over it, without a second full-resolution copy.
             _graphics.PreparingDeviceSettings += (_, args) =>
                 args.GraphicsDeviceInformation.PresentationParameters.RenderTargetUsage = RenderTargetUsage.PreserveContents;
 #endif
@@ -1836,7 +1836,7 @@ namespace Client.Main
 
         private bool CanDrawInterfaceToBackBuffer()
         {
-#if WINDOWS_DX && !NATIVE_BACKEND
+#if (WINDOWS_DX && !NATIVE_BACKEND) || ANDROID
             return Constants.ENABLE_DIRECT_BACKBUFFER_UI && ActiveScene is GameScene &&
                 GraphicsDevice.PresentationParameters.RenderTargetUsage == RenderTargetUsage.PreserveContents;
 #else

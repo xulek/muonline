@@ -51,6 +51,7 @@ namespace Client.Main.Objects
         {
             public bool Valid;
             public Matrix ShadowWorld;
+            public Vector2 GroundPatchOrigin;
             public float Opacity;
             public bool Opaque;
             public Texture2D Texture;
@@ -398,6 +399,7 @@ namespace Client.Main.Objects
             var effect = GraphicsManager.Instance.DynamicLightingEffect;
             ModelEffectBindings bindings = GetModelEffectBindings(effect);
             EffectTechnique staticTechnique = bindings?.GetTechnique("ProjectedShadow");
+            EffectTechnique opaqueTechnique = bindings?.GetTechnique("ProjectedShadow_Opaque") ?? staticTechnique;
             EffectTechnique skinnedTechnique = bindings?.GetTechnique("ProjectedShadow_Skinned");
             var terrain = s_projectedShadowDraws[0].Owner.World?.Terrain;
             Texture2D groundHeights = terrain?.GetGroundHeightTexture();
@@ -433,7 +435,7 @@ namespace Client.Main.Objects
                 {
                     bool skinnedPass = pass < 2;
                     bool opaquePass = (pass & 1) == 0;
-                    EffectTechnique technique = skinnedPass ? skinnedTechnique : staticTechnique;
+                    EffectTechnique technique = skinnedPass ? skinnedTechnique : opaquePass ? opaqueTechnique : staticTechnique;
                     if (technique == null)
                         continue;
 
@@ -577,6 +579,11 @@ namespace Client.Main.Objects
         {
             int originX = (int)MathF.Floor(center.X / Constants.TERRAIN_SCALE) - GroundPatchNodes / 2 + 1;
             int originY = (int)MathF.Floor(center.Y / Constants.TERRAIN_SCALE) - GroundPatchNodes / 2 + 1;
+            // Equipment can have different matrices but still project onto the same node window.
+            var origin = new Vector2(originX, originY);
+            if (s_shadowParams.Valid && s_shadowParams.GroundPatchOrigin == origin)
+                return;
+
             for (int y = 0; y < GroundPatchNodes; y++)
             {
                 for (int x = 0; x < GroundPatchNodes; x++)
@@ -590,7 +597,8 @@ namespace Client.Main.Objects
             }
 
             bindings.GroundPatch.SetValue(s_groundPatch);
-            bindings.GroundPatchOrigin?.SetValue(new Vector2(originX, originY));
+            bindings.GroundPatchOrigin?.SetValue(origin);
+            s_shadowParams.GroundPatchOrigin = origin;
         }
 
         private static void DrawProjectedShadow(GraphicsDevice gd, Effect effect, ModelEffectBindings bindings,
