@@ -29,7 +29,8 @@ namespace Client.Main.Controls.UI.Game
             Npc,
             Monster,
             Player,
-            Portal
+            Portal,
+            HeroPulse
         }
 
         // The gameplay minimap keeps the proven Modern presentation in both themes.
@@ -41,6 +42,8 @@ namespace Client.Main.Controls.UI.Game
         private int WindowWidth => DisplayTheme.Metrics.MinimapSize.X;
         private int WindowHeight => DisplayTheme.Metrics.MinimapSize.Y;
         private const int MapSize = 520;
+        private const int MarkerSize = 23;
+        private const double MapRefreshInterval = 1d / 30d;
         private int MapDisplayHeight => IsSeason6 ? 480 : 455;
         private int MapLeft => IsSeason6 ? 20 : 20;
         private int MapTop => IsSeason6 ? 18 : 10;
@@ -106,6 +109,9 @@ namespace Client.Main.Controls.UI.Game
         private Texture2D _terrainReliefTexture;
         private Texture2D _edgeMaskTexture;
         private RenderTarget2D _mapSurface;
+        private Texture2D _markerAtlas;
+        private Rectangle _lastMapRectangle;
+        private double _nextMapRefresh;
         private Color[] _terrainMapPixels;
         private Color[] _terrainReliefPixels;
         private bool _terrainTextureDirty;
@@ -571,6 +577,7 @@ namespace Client.Main.Controls.UI.Game
             }
 
             Visible = true;
+            _nextMapRefresh = 0;
             BringToFront();
 
             if (_terrainMapPixels == null && _gameScene.World != null)
@@ -605,12 +612,6 @@ namespace Client.Main.Controls.UI.Game
                 return;
             }
 
-            // The map surface is a render target. Switching targets while the interface is being drawn discards
-            // what the HUD already drew into the current target this frame (its labels vanished), so it is
-            // rendered here, outside of any SpriteBatch pass.
-            EnsureTerrainTexture();
-            RenderMapSurface(gameTime);
-
             Point mousePosition = MuGame.Instance.UiMouseState.Position;
             Rectangle mapRectangle = GetMapScreenRectangle();
 
@@ -619,6 +620,20 @@ namespace Client.Main.Controls.UI.Game
             if (scrollDelta != 0 && mapRectangle.Contains(mousePosition))
             {
                 _zoom = MathHelper.Clamp(_zoom + Math.Sign(scrollDelta) * ZoomStep, MinZoom, MaxZoom);
+                _nextMapRefresh = 0;
+            }
+
+            // Refresh the off-screen surface outside the HUD batch. Hover stays
+            // responsive on every frame, including after a zoom or layout change.
+            double now = gameTime.TotalGameTime.TotalSeconds;
+            if (now >= _nextMapRefresh || now < _nextMapRefresh - MapRefreshInterval ||
+                _terrainTextureDirty || _mapSurface == null || _mapSurface.IsDisposed ||
+                mapRectangle != _lastMapRectangle)
+            {
+                EnsureTerrainTexture();
+                RenderMapSurface(gameTime);
+                _lastMapRectangle = mapRectangle;
+                _nextMapRefresh = now + MapRefreshInterval;
             }
 
             UpdateTooltip(mousePosition, mapRectangle);
@@ -774,6 +789,9 @@ namespace Client.Main.Controls.UI.Game
             {
                 return;
             }
+
+            if (_markerAtlas == null || _markerAtlas.IsDisposed)
+                _markerAtlas = CreateMarkerAtlas(graphicsDevice);
 
             if (_mapSurface == null || _mapSurface.IsDisposed)
             {
@@ -1049,42 +1067,56 @@ namespace Client.Main.Controls.UI.Game
                 text));
         }
 
-        private static void DrawProceduralMarker(SpriteBatch spriteBatch, Vector2 position, ProceduralMarkerKind kind)
+        // Bake the pixel-art shapes once. Every marker now uses one sprite and
+        // all markers share a texture, including the tintable pulse under the hero.
+        private static Texture2D CreateMarkerAtlas(GraphicsDevice device)
         {
-            Texture2D pixel = GraphicsManager.Instance.Pixel;
-            if (pixel == null)
+            const int width = ((int)ProceduralMarkerKind.HeroPulse + 1) * MarkerSize;
+            const int half = MarkerSize / 2;
+            var pixels = new Color[width * MarkerSize];
+            Color outline = Color.Black * 0.8f;
+            for (int y = -half; y <= half; y++)
             {
-                return;
+                for (int x = -half; x <= half; x++)
+                {
+                    int offset = (y + half) * width + x + half;
+                    int square = Math.Max(Math.Abs(x), Math.Abs(y));
+                    int diamond = Math.Abs(x) + Math.Abs(y);
+                    pixels[offset + (int)ProceduralMarkerKind.Npc * MarkerSize] = square switch
+                    {
+                        4 => outline,
+                        3 or <= 1 => OverlayTheme.Npc,
+                        _ => Color.Transparent
+                    };
+                    if (diamond <= 6)
+                    {
+                        pixels[offset + (int)ProceduralMarkerKind.Monster * MarkerSize] =
+                            diamond <= 4 ? OverlayTheme.Monster : outline;
+                        pixels[offset + (int)ProceduralMarkerKind.Player * MarkerSize] =
+                            x is -1 or 0 && y is -1 or 0 ? OverlayTheme.Text :
+                            diamond <= 4 ? OverlayTheme.Player : outline;
+                    }
+                    if (diamond <= 7)
+                        pixels[offset + (int)ProceduralMarkerKind.Portal * MarkerSize] =
+                            diamond <= 2 ? OverlayTheme.Dark : diamond <= 5 ? PortalMarkerColor : outline;
+                    if (diamond <= 11)
+                        pixels[offset + (int)ProceduralMarkerKind.HeroPulse * MarkerSize] = Color.White;
+                }
             }
 
-            switch (kind)
-            {
-                case ProceduralMarkerKind.Npc:
-                    DrawOutlinedSquare(spriteBatch, pixel, position, 9, Color.Black * 0.8f);
-                    DrawOutlinedSquare(spriteBatch, pixel, position, 7, OverlayTheme.Npc);
-                    spriteBatch.Draw(pixel, CenteredRectangle(position, 3, 3), OverlayTheme.Npc);
-                    break;
-
-                case ProceduralMarkerKind.Monster:
-                    DrawDiamond(spriteBatch, pixel, position, 6, Color.Black * 0.8f);
-                    DrawDiamond(spriteBatch, pixel, position, 4, OverlayTheme.Monster);
-                    break;
-
-                case ProceduralMarkerKind.Player:
-                    DrawDiamond(spriteBatch, pixel, position, 6, Color.Black * 0.8f);
-                    DrawDiamond(spriteBatch, pixel, position, 4, OverlayTheme.Player);
-                    spriteBatch.Draw(pixel, CenteredRectangle(position, 2, 2), OverlayTheme.Text);
-                    break;
-
-                case ProceduralMarkerKind.Portal:
-                    DrawDiamond(spriteBatch, pixel, position, 7, Color.Black * 0.8f);
-                    DrawDiamond(spriteBatch, pixel, position, 5, PortalMarkerColor);
-                    DrawDiamond(spriteBatch, pixel, position, 2, OverlayTheme.Dark);
-                    break;
-            }
+            var texture = new Texture2D(device, width, MarkerSize);
+            texture.SetData(pixels);
+            return texture;
         }
 
-        private static void DrawLocalPlayerMarker(SpriteBatch spriteBatch, Vector2 position, float pulse)
+        private void DrawProceduralMarker(SpriteBatch spriteBatch, Vector2 position, ProceduralMarkerKind kind, Color? tint = null)
+        {
+            var source = new Rectangle((int)kind * MarkerSize, 0, MarkerSize, MarkerSize);
+            var topLeft = new Vector2(MathF.Round(position.X) - MarkerSize / 2, MathF.Round(position.Y) - MarkerSize / 2);
+            spriteBatch.Draw(_markerAtlas, topLeft, source, tint ?? Color.White);
+        }
+
+        private void DrawLocalPlayerMarker(SpriteBatch spriteBatch, Vector2 position, float pulse)
         {
             Texture2D pixel = GraphicsManager.Instance.Pixel;
             if (pixel == null)
@@ -1095,42 +1127,13 @@ namespace Client.Main.Controls.UI.Game
             Vector2 tip = position + new Vector2(0f, -8f);
             Vector2 left = position + new Vector2(-6f, 6f);
             Vector2 right = position + new Vector2(6f, 6f);
-            DrawDiamond(spriteBatch, pixel, position, 11, OverlayTheme.Hero * (0.06f + pulse * 0.09f));
+            DrawProceduralMarker(spriteBatch, position, ProceduralMarkerKind.HeroPulse, OverlayTheme.Hero * (0.06f + pulse * 0.09f));
             DrawLine(spriteBatch, pixel, tip, left, Color.Black * 0.9f, 4f);
             DrawLine(spriteBatch, pixel, tip, right, Color.Black * 0.9f, 4f);
             DrawLine(spriteBatch, pixel, left, right, Color.Black * 0.9f, 4f);
             DrawLine(spriteBatch, pixel, tip, left, OverlayTheme.Hero, 2f);
             DrawLine(spriteBatch, pixel, tip, right, OverlayTheme.Hero, 2f);
             DrawLine(spriteBatch, pixel, left, right, OverlayTheme.Hero, 2f);
-        }
-
-        private static void DrawDiamond(SpriteBatch spriteBatch, Texture2D pixel, Vector2 center, int radius, Color color)
-        {
-            int centerX = (int)MathF.Round(center.X);
-            int centerY = (int)MathF.Round(center.Y);
-            for (int y = -radius; y <= radius; y++)
-            {
-                int halfWidth = radius - Math.Abs(y);
-                spriteBatch.Draw(pixel, new Rectangle(centerX - halfWidth, centerY + y, halfWidth * 2 + 1, 1), color);
-            }
-        }
-
-        private static void DrawOutlinedSquare(SpriteBatch spriteBatch, Texture2D pixel, Vector2 center, int size, Color color)
-        {
-            Rectangle rectangle = CenteredRectangle(center, size, size);
-            spriteBatch.Draw(pixel, new Rectangle(rectangle.X, rectangle.Y, rectangle.Width, 1), color);
-            spriteBatch.Draw(pixel, new Rectangle(rectangle.X, rectangle.Bottom - 1, rectangle.Width, 1), color);
-            spriteBatch.Draw(pixel, new Rectangle(rectangle.X, rectangle.Y, 1, rectangle.Height), color);
-            spriteBatch.Draw(pixel, new Rectangle(rectangle.Right - 1, rectangle.Y, 1, rectangle.Height), color);
-        }
-
-        private static Rectangle CenteredRectangle(Vector2 center, int width, int height)
-        {
-            return new Rectangle(
-                (int)MathF.Round(center.X - width / 2f),
-                (int)MathF.Round(center.Y - height / 2f),
-                width,
-                height);
         }
 
         private static void DrawLine(
@@ -1243,6 +1246,8 @@ namespace Client.Main.Controls.UI.Game
             _terrainReliefTexture = null;
             _edgeMaskTexture?.Dispose();
             _edgeMaskTexture = null;
+            _markerAtlas?.Dispose();
+            _markerAtlas = null;
             _edgeMaskBlendState.Dispose();
             Client.Main.Graphics.UiRenderTargetPool.Return(_mapSurface);
             _mapSurface = null;

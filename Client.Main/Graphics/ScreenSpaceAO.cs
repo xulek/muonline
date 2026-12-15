@@ -14,8 +14,8 @@ namespace Client.Main.Graphics
     /// <summary>
     /// Half-resolution screen-space ambient occlusion for gameplay worlds.
     /// The scene has no readable depth buffer, so a depth pre-pass draws terrain and the nearby visible objects
-    /// from the camera with the shadow-caster techniques (DynamicLighting.fx ShadowCaster*, static map objects
-    /// through the shadow instancing batches). SceneBloom.fx "Ssao" turns that depth into occlusion,
+    /// from the camera (TerrainDepth for solid terrain, ShadowCaster* for alpha-tested models and instanced
+    /// map objects). SceneBloom.fx "Ssao" turns that linear depth into occlusion,
     /// "AoFilteredTemporal" filters it, and the SceneBloom combine pass multiplies the scene by it.
     /// </summary>
     internal sealed class ScreenSpaceAO : IDisposable
@@ -25,6 +25,8 @@ namespace Client.Main.Graphics
         private const double MaxReuseMilliseconds = 50d;
 
         private readonly List<ModelObject> _instancedCasters = new();
+        private Texture2D? _rotations;
+        private float _lastFar;
         private RenderTarget2D? _depth;
         private RenderTarget2D? _prevDepth;
         private RenderTarget2D? _ao;
@@ -35,7 +37,9 @@ namespace Client.Main.Graphics
         private int _lastRenderedFrame = int.MinValue;
         private int _frame = int.MinValue;
         private long _lastSampleTimestamp;
-        private int _lastVisibleCount;
+        private long _lastWorldId;
+        private long _lastVisibleModels;
+        private int _lastTerrainVersion;
         private float _lastIntensity;
         private float _lastRadius;
         private bool _lastCrowdDetail;
@@ -68,7 +72,8 @@ namespace Client.Main.Graphics
             EffectTechnique? casterTechnique = lighting.Techniques["ShadowCaster"];
             EffectTechnique? aoTechnique = post.Techniques["Ssao"];
             EffectTechnique? temporalTechnique = post.Techniques["AoFilteredTemporal"];
-            if (casterTechnique == null || aoTechnique == null || temporalTechnique == null)
+            if (casterTechnique == null || aoTechnique == null || temporalTechnique == null ||
+                lighting.Parameters["AoDepthScale"] == null || post.Parameters["AoFar"] == null)
                 return false;
 
             int width = Math.Max(16, sceneWidth / 2);
@@ -79,10 +84,14 @@ namespace Client.Main.Graphics
             int sampleAge = frame - _lastRenderedFrame;
             float intensity = EffectiveIntensity;
             Matrix viewProjection = camera.ViewProjection;
-            bool historyUsable = _historyValid && _frame == frame - 1 &&
+            Matrix projection = camera.Projection;
+            // Clip W is positive view distance. Use the actual limited far plane, not Camera.ViewFar.
+            float far = projection.M43 / (1f + projection.M33);
+            bool historyUsable = _historyValid && far == _lastFar && _frame == frame - 1 &&
+                world.WorldInstanceId == _lastWorldId && world.Terrain.GeometryVersion == _lastTerrainVersion &&
                 intensity == _lastIntensity && Radius == _lastRadius && world.HasCrowdedPlayers == _lastCrowdDetail;
             if (Constants.ENABLE_SSAO_FRAME_REUSE && historyUsable && sampleAge <= MaxReuseFrames &&
-                viewProjection == _prevViewProjection && world.VisibleObjects.Count == _lastVisibleCount &&
+                viewProjection == _prevViewProjection && world.VisibleModelSignature == _lastVisibleModels &&
                 Stopwatch.GetElapsedTime(_lastSampleTimestamp).TotalMilliseconds <= MaxReuseMilliseconds)
             {
                 _frame = frame;
@@ -101,7 +110,7 @@ namespace Client.Main.Graphics
 
             try
             {
-                // --- depth pre-pass (window depth, cleared to the far plane) ---
+                // --- linear camera depth, cleared to the far plane ---
                 device.SetRenderTarget(_depth);
                 device.Clear(ClearOptions.Target | ClearOptions.DepthBuffer, Color.White, 1f, 0);
                 device.BlendState = BlendState.Opaque;
@@ -109,10 +118,11 @@ namespace Client.Main.Graphics
                 device.RasterizerState = RasterizerState.CullNone;
 
                 lighting.CurrentTechnique = casterTechnique;
+                lighting.Parameters["AoDepthScale"]?.SetValue(1f / far);
                 lighting.Parameters["LightViewProjection"]?.SetValue(viewProjection);
                 // Terrain is solid for occlusion: no alpha-test holes through blended tile layers.
                 lighting.Parameters["ShadowOpaqueCaster"]?.SetValue(1f);
-                world.Terrain.RenderShadowMap(lighting, viewProjection);
+                world.Terrain.RenderShadowMap(lighting, viewProjection, ambientOcclusion: true);
                 lighting.Parameters["ShadowOpaqueCaster"]?.SetValue(0f);
                 unchecked { ModelObject.AmbientOcclusionPass++; }
                 ModelObject.AmbientOcclusionDepthPass = true;
@@ -128,16 +138,21 @@ namespace Client.Main.Graphics
                 // --- occlusion at half size ---
                 SpriteBatchScope.ForceReset();
                 SpriteBatch sprite = GraphicsManager.Instance!.Sprite;
-                Matrix projection = camera.Projection;
 
                 device.SetRenderTarget(_ao);
                 post.CurrentTechnique = aoTechnique;
                 post.Parameters["TexelStep"]?.SetValue(new Vector2(1f / width, 1f / height));
                 post.Parameters["ProjScale"]?.SetValue(new Vector2(1f / projection.M11, 1f / projection.M22));
-                post.Parameters["ProjDepth"]?.SetValue(new Vector2(projection.M33, projection.M43));
-                post.Parameters["AoRadius"]?.SetValue(Radius);
+                post.Parameters["AoFar"]?.SetValue(far);
+                post.Parameters["AoSkyDepth"]?.SetValue(new Vector2(
+                    projection.M43 / (0.99999f + projection.M33) / far,
+                    projection.M43 / (0.99998f + projection.M33) / far));
+                post.Parameters["InvRadiusSq"]?.SetValue(1f / MathF.Max(4f * Radius * Radius, 1e-6f));
                 post.Parameters["AoIntensity"]?.SetValue(intensity);
-                post.Parameters["AoProjRadius"]?.SetValue(Radius * projection.M11 * 0.5f);
+                post.Parameters["AoProjRadius"]?.SetValue(new Vector2(projection.M11, projection.M22) * (Radius * 0.5f));
+                post.Parameters["RotationScale"]?.SetValue(new Vector2(width * 0.25f, height * 0.25f));
+                SetTexture(post, "BloomTexture", "BloomSampler", _rotations);
+                device.SamplerStates[1] = SamplerState.PointWrap;
                 sprite.Begin(SpriteSortMode.Immediate, BlendState.Opaque, SamplerState.PointClamp, DepthStencilState.None, RasterizerState.CullNone, post);
                 sprite.Draw(_depth, new Rectangle(0, 0, width, height), Color.White);
                 sprite.End();
@@ -179,9 +194,12 @@ namespace Client.Main.Graphics
                 _historyValid = true;
                 _lastRenderedFrame = frame;
                 _lastSampleTimestamp = Stopwatch.GetTimestamp();
-                _lastVisibleCount = world.VisibleObjects.Count;
+                _lastWorldId = world.WorldInstanceId;
+                _lastVisibleModels = world.VisibleModelSignature;
+                _lastTerrainVersion = world.Terrain.GeometryVersion;
                 _lastIntensity = intensity;
                 _lastRadius = Radius;
+                _lastFar = far;
                 _lastCrowdDetail = world.HasCrowdedPlayers;
                 _frame = frame;
                 return true;
@@ -193,6 +211,8 @@ namespace Client.Main.Graphics
             }
             finally
             {
+                lighting.Parameters["AoDepthScale"]?.SetValue(0f);
+                lighting.Parameters["ShadowOpaqueCaster"]?.SetValue(0f);
                 lighting.CurrentTechnique = previousTechnique;
                 device.SetRenderTargets(previousTargets);
                 device.Viewport = previousViewport;
@@ -264,6 +284,7 @@ namespace Client.Main.Graphics
                 return;
 
             DisposeTargets();
+            _rotations ??= CreateRotations(device);
             _depth = new RenderTarget2D(device, width, height, false, SurfaceFormat.Single, DepthFormat.Depth24, 0, RenderTargetUsage.DiscardContents);
             _prevDepth = new RenderTarget2D(device, width, height, false, SurfaceFormat.Single, DepthFormat.Depth24, 0, RenderTargetUsage.DiscardContents);
             _ao = new RenderTarget2D(device, width, height, false, SurfaceFormat.Color, DepthFormat.None);
@@ -283,6 +304,30 @@ namespace Client.Main.Graphics
             _historyValid = false;
         }
 
-        public void Dispose() => DisposeTargets();
+        // Preserve the interleaved angles and phase of the original 4x4 filter. All
+        // angles are in the first quadrant, so two UNorm8 channels suffice per component.
+        private static Texture2D CreateRotations(GraphicsDevice device)
+        {
+            var texels = new Color[16];
+            for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+            {
+                float angle = (x * 4 + y) * (MathF.Tau / 128f) + ((x + 2 * y) % 4) * (MathF.Tau / 32f);
+                int sin = (int)MathF.Round(MathF.Sin(angle) * 65025f);
+                int cos = (int)MathF.Round(MathF.Cos(angle) * 65025f);
+                texels[y * 4 + x] = new Color(sin / 255, sin % 255, cos / 255, cos % 255);
+            }
+
+            var texture = new Texture2D(device, 4, 4);
+            texture.SetData(texels);
+            return texture;
+        }
+
+        public void Dispose()
+        {
+            _rotations?.Dispose();
+            _rotations = null;
+            DisposeTargets();
+        }
     }
 }

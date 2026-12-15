@@ -1306,6 +1306,10 @@ namespace Client.Main.Core.Client
         /// </summary>
         public bool HasInventoryItem(byte slot) => _inventoryItems.ContainsKey(slot);
 
+        // A short-lived, read-only view for decoding one slot on the update thread.
+        internal ReadOnlySpan<byte> GetInventorySlot(byte slot) =>
+            _inventoryItems.TryGetValue(slot, out var data) ? data : ReadOnlySpan<byte>.Empty;
+
         private void RaiseHealth() => HealthChanged?.Invoke(CurrentHealth, MaximumHealth);
         private void RaiseMana() => ManaChanged?.Invoke(CurrentMana, MaximumMana);
 

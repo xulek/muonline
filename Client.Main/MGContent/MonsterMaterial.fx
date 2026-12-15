@@ -16,48 +16,7 @@
     #define UNIFORM_DEFAULT(type, name, value) type name = value
 #endif
 
-// World / distance fog, same uniforms and formula as DynamicLighting.fx (WorldFog.Apply).
-UNIFORM_DEFAULT(float, FogEnabled, 0.0);
-UNIFORM_DEFAULT(float3, FogColor, float3(0.0, 0.0, 0.0));
-UNIFORM_DEFAULT(float, FogStart, 2000.0);
-UNIFORM_DEFAULT(float, FogEnd, 2700.0);
-UNIFORM_DEFAULT(float3, FogCameraPosition, float3(0.0, 0.0, 0.0));
-
-// Height fog: a ground-hugging layer below HeightFogBase (world Z near the player), thicker with distance.
-// HeightFogDensity 0 = off (uniform branch).
-UNIFORM_DEFAULT(float, HeightFogDensity, 0.0);
-UNIFORM_DEFAULT(float3, HeightFogColor, float3(0.5, 0.5, 0.5));
-UNIFORM_DEFAULT(float, HeightFogBase, 0.0);
-UNIFORM_DEFAULT(float, HeightFogFalloff, 0.008);
-UNIFORM_DEFAULT(float, HeightFogStart, 400.0);
-UNIFORM_DEFAULT(float, HeightFogRange, 2500.0);
-
-float HeightFogFactor(float3 worldPos)
-{
-    float f = 0.0;
-    [branch] if (HeightFogDensity > 0.0)
-    {
-        float dist = length(worldPos - FogCameraPosition);
-        float above = max(worldPos.z - HeightFogBase, 0.0);
-        f = saturate(HeightFogDensity * exp2(-above * HeightFogFalloff) *
-                     saturate((dist - HeightFogStart) / max(HeightFogRange, 1.0)));
-    }
-    return f;
-}
-
-float WorldFogFactor(float3 worldPos)
-{
-    float f = 0.0;
-    [branch] if (FogEnabled > 0.0)
-        f = saturate((length(worldPos - FogCameraPosition) - FogStart) / max(FogEnd - FogStart, 1.0)) * FogEnabled;
-    return f;
-}
-
-float3 ApplyWorldFog(float3 color, float3 worldPos)
-{
-    color = lerp(color, FogColor, WorldFogFactor(worldPos));
-    return lerp(color, HeightFogColor, HeightFogFactor(worldPos));
-}
+#include "WorldFog.fxh"
 
 #if OPENGL
 static const float GlowIntensityScale = 1.0;
@@ -166,7 +125,9 @@ float4 SampleShadowSampler(float2 uv) { return ShadowMap.Sample(ShadowSampler, u
 // Monster-specific parameters
 UNIFORM_DEFAULT(float3, GlowColor, float3(1.0, 0.8, 0.0)); // Default gold glow
 UNIFORM_DEFAULT(float, GlowIntensity, 1.0);
-UNIFORM_DEFAULT(float, Time, 0);
+float3 GlowMotion; // pulse, shimmer phase, glow scale
+float4 GhostOffsets12;
+float4 GhostOffsets34;
 UNIFORM_DEFAULT(bool, EnableGlow, false);
 UNIFORM_DEFAULT(bool, SimpleColorMode, false); // Simple color tinting without ghosting
 UNIFORM_DEFAULT(float, Alpha, 1.0);
@@ -300,22 +261,17 @@ float4 MainPS(VertexShaderOutput input) : PS_COLOR
     {
         // EnableGlow is uniform for the draw call. Keeping the ghost samples inside
         // this branch removes four texture fetches from ordinary monsters.
-        float subtlePulse = (1.0 + sin(Time * 1.5)) * 0.03 + 0.97;
-        float shimmer = (1.0 + sin(Time * 20.0 + normal.x * 12.0)) * 0.15 + 0.85;
+        float subtlePulse = GlowMotion.x;
+        float shimmer = (1.0 + sin(GlowMotion.y + normal.x * 12.0)) * 0.15 + 0.85;
         float3 metallic = effectiveGlowColor * 2.0;
         float intensityMultiplier = GlowIntensity * GlowIntensityScale;
         float extraGlow = max(0.0, intensityMultiplier - 2.0) * 0.5;
-        float glowEffect = (1.0 + sin(Time * 4.0)) * 0.1 + 0.8;
+        float glowEffect = GlowMotion.z;
 
-        float2 ghostOffset1 = float2(sin(Time * 4.0) * 0.035, cos(Time * 3.5) * 0.035);
-        float2 ghostOffset2 = float2(sin(Time * 5.5 + 2.1) * 0.025, cos(Time * 4.8 + 1.8) * 0.025);
-        float2 ghostOffset3 = float2(sin(Time * 6.2 + 4.2) * 0.02, cos(Time * 5.9 + 3.7) * 0.02);
-        float2 ghostOffset4 = float2(sin(Time * 3.3 + 1.1) * 0.015, cos(Time * 6.7 + 2.3) * 0.015);
-
-        float4 ghost1 = tex2D(DiffuseSampler, input.TextureCoordinate + ghostOffset1);
-        float4 ghost2 = tex2D(DiffuseSampler, input.TextureCoordinate + ghostOffset2);
-        float4 ghost3 = tex2D(DiffuseSampler, input.TextureCoordinate + ghostOffset3);
-        float4 ghost4 = tex2D(DiffuseSampler, input.TextureCoordinate + ghostOffset4);
+        float4 ghost1 = tex2D(DiffuseSampler, input.TextureCoordinate + GhostOffsets12.xy);
+        float4 ghost2 = tex2D(DiffuseSampler, input.TextureCoordinate + GhostOffsets12.zw);
+        float4 ghost3 = tex2D(DiffuseSampler, input.TextureCoordinate + GhostOffsets34.xy);
+        float4 ghost4 = tex2D(DiffuseSampler, input.TextureCoordinate + GhostOffsets34.zw);
 
         float3 glowColor = originalColor * metallic * (2.2 * intensityMultiplier) * subtlePulse;
         glowColor += ghost1.rgb * (0.5 * intensityMultiplier) * shimmer;

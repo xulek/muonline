@@ -20,6 +20,7 @@ namespace Client.Main.Objects.Worlds.SelectWrold
         private readonly Rectangle _tiles;
         private VertexPositionColorTexture[] _vertices;
         private float _time;
+        private readonly Vector4[] _poolPhases = new Vector4[4];
 
         /// <param name="tiles">Terrain tiles to search for water (x, y, width, height).</param>
         public PoolSurface(Rectangle tiles)
@@ -104,6 +105,15 @@ namespace Client.Main.Objects.Worlds.SelectWrold
             effect.CurrentTechnique = effect.Techniques["Pool"];
             effect.Parameters["WorldViewProjection"]?.SetValue(Camera.Instance.ViewProjection);
             effect.Parameters["Time"]?.SetValue(_time);
+            float t = _time * 0.45f;
+            for (int n = 0; n < _poolPhases.Length; n++)
+            {
+                float scale = 1f - 3.5f / (n + 1);
+                var (sinA, cosA) = MathF.SinCos(t * scale);
+                var (sinB, cosB) = MathF.SinCos((t * 0.8f + 3f) * scale);
+                _poolPhases[n] = new Vector4(sinA, cosA, sinB, cosB);
+            }
+            effect.Parameters["PoolPhases"]?.SetValue(_poolPhases);
             effect.Parameters["Intensity"]?.SetValue(0.75f);
             effect.Parameters["Tint"]?.SetValue(new Vector3(0.45f, 0.9f, 1f));
             effect.Parameters["FoamColor"]?.SetValue(new Vector3(0.9f, 1f, 1f));

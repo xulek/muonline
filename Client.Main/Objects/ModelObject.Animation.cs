@@ -188,11 +188,13 @@ namespace Client.Main.Objects
                 }
             }
 
+            var metrics = World?.FrameMetrics;
             if (totalFrames == 1 && !ContinuousAnimation)
             {
                 if (actionChanged)
                 {
                     GenerateBoneMatrix(currentActionIndex, 0, 0, 0);
+                    if (metrics != null) metrics.AnimationUpdates++;
                     _priorActionIndex = currentActionIndex;
                 }
                 CurrentFrame = 0;
@@ -210,8 +212,11 @@ namespace Client.Main.Objects
                 // _blendFromBones is pre-allocated in LoadContent - no need to allocate here
             }
 
-            if (!TryConsumeAnimationDelta(frameDelta, actionChanged || AnimateEveryFrame, out float delta))
+            bool usePoseLod = AnimationUpdateStride > 1 && !isDeathAction && !HoldOnLastFrame &&
+                              this is not WalkerObject { IsOneShotPlaying: true };
+            if (!TryConsumeAnimationDelta(frameDelta, actionChanged || AnimateEveryFrame, usePoseLod, out float delta))
             {
+                if (metrics != null) metrics.AnimationSkips++;
                 _priorActionIndex = currentActionIndex;
                 return;
             }
@@ -251,6 +256,7 @@ namespace Client.Main.Objects
             _animationFramePos = framePos;
 
             GenerateBoneMatrix(currentActionIndex, f0, f1, t);
+            if (metrics != null) metrics.AnimationUpdates++;
 
             if (_isBlending)
             {
@@ -291,7 +297,7 @@ namespace Client.Main.Objects
             _priorActionIndex = currentActionIndex;
         }
 
-        private bool TryConsumeAnimationDelta(float frameDelta, bool forceStep, out float animationDelta)
+        private bool TryConsumeAnimationDelta(float frameDelta, bool forceStep, bool usePoseLod, out float animationDelta)
         {
             animationDelta = 0f;
 
@@ -306,6 +312,18 @@ namespace Client.Main.Objects
             }
 
             int animationUpdateFps = Constants.ClampPerformanceFps(Constants.ANIMATION_UPDATE_FPS);
+            if (usePoseLod)
+            {
+                // Strides are distance bands. Use elapsed seconds so an uncapped
+                // renderer cannot speed up an animation or starve a slow client.
+                int limit = AnimationUpdateStride switch
+                {
+                    >= 6 => this is WalkerObject or WingObject ? 12 : 10,
+                    >= 4 => 15,
+                    _ => 20
+                };
+                animationUpdateFps = Math.Min(animationUpdateFps, limit);
+            }
             float animationStepInterval = 1f / animationUpdateFps;
 
             _animationStepAccumulatorSeconds = MathF.Min(_animationStepAccumulatorSeconds + frameDelta, 0.5f);

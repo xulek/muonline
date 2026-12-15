@@ -80,7 +80,8 @@ namespace Client.Main.Controls.UI.Game.Hud
         };
         private readonly SkillEntryState?[] _hotbarSkills = new SkillEntryState?[SlotCount - PotionSlotCount];
         private int _activeSet = 1;
-        private bool _consumableCandidatesDirty = true;
+        private volatile bool _consumableCandidatesDirty = true;
+        private readonly Dictionary<(byte Group, int Id), int> _inventoryCounts = new();
 
         // Potion picker popup
         private bool _potionPickerOpen;
@@ -186,6 +187,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             RefreshCompanionLifeInfos();
             if (IsModernRenderer)
             {
+                EnsureConsumableCandidates();
                 HandleKeyboard();
                 HandleMouseHover();
                 HandlePotionPickerClick();
@@ -636,8 +638,15 @@ namespace Client.Main.Controls.UI.Game.Hud
         {
             if (!_consumableCandidatesDirty)
                 return;
-            BuildPotionCandidates();
+            // Clear before reading so a concurrent inventory change schedules another refresh.
             _consumableCandidatesDirty = false;
+            BuildPotionCandidates();
+            if (_potionPickerOpen)
+            {
+                _potionPickerOpen = _potionCandidates.Count > 0;
+                if (_potionPickerOpen && _potionPickerItemRects.Length != _potionCandidates.Count)
+                    LayoutPotionPicker();
+            }
         }
 
         private void RestoreQuickSlotsIfNeeded()
@@ -851,26 +860,26 @@ namespace Client.Main.Controls.UI.Game.Hud
             _companionInfos[0] = null;
             _companionInfos[1] = null;
 
-            var items = _state.GetInventoryItems();
             int writeIndex = 0;
 
-            if (TryGetHelperLifeInfo(items, out var helper))
+            if (TryGetHelperLifeInfo(out var helper))
             {
                 _companionInfos[writeIndex++] = helper;
             }
 
-            if (writeIndex < _companionInfos.Length && TryGetDarkRavenLifeInfo(items, out var raven))
+            if (writeIndex < _companionInfos.Length && TryGetDarkRavenLifeInfo(out var raven))
             {
                 _companionInfos[writeIndex] = raven;
             }
         }
 
-        private static bool TryGetHelperLifeInfo(IReadOnlyDictionary<byte, byte[]> items, out CompanionLifeInfo info)
+        private bool TryGetHelperLifeInfo(out CompanionLifeInfo info)
         {
             info = default;
 
             const byte helperSlot = 8;
-            if (!items.TryGetValue(helperSlot, out var helperData) || helperData == null || helperData.Length == 0)
+            var helperData = _state.GetInventorySlot(helperSlot);
+            if (helperData.IsEmpty)
             {
                 return false;
             }
@@ -891,7 +900,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             return true;
         }
 
-        private static bool TryGetDarkRavenLifeInfo(IReadOnlyDictionary<byte, byte[]> items, out CompanionLifeInfo info)
+        private bool TryGetDarkRavenLifeInfo(out CompanionLifeInfo info)
         {
             info = default;
 
@@ -902,7 +911,8 @@ namespace Client.Main.Controls.UI.Game.Hud
             for (int i = 0; i < candidateSlots.Length; i++)
             {
                 byte slot = candidateSlots[i];
-                if (!items.TryGetValue(slot, out var itemData) || itemData == null || itemData.Length == 0)
+                var itemData = _state.GetInventorySlot(slot);
+                if (itemData.IsEmpty)
                 {
                     continue;
                 }
@@ -1120,7 +1130,7 @@ namespace Client.Main.Controls.UI.Game.Hud
         private void OpenPotionPicker(int slotIndex)
         {
             _potionPickerSlot = slotIndex;
-            BuildPotionCandidates();
+            EnsureConsumableCandidates();
 
             if (_potionCandidates.Count == 0)
             {
@@ -1136,6 +1146,7 @@ namespace Client.Main.Controls.UI.Game.Hud
         {
             _potionCandidates.Clear();
             _consumableCandidateView.Clear();
+            _inventoryCounts.Clear();
 
             var items = _state.GetInventoryItems();
             var grouped = new Dictionary<(byte, int), (string Name, string? TexturePath, int Count, byte FirstSlot)>();
@@ -1145,13 +1156,18 @@ namespace Client.Main.Controls.UI.Game.Hud
                 if (kvp.Key < 12) continue; // skip equipment slots
 
                 var def = ItemDatabase.GetItemDefinition(kvp.Value);
-                if (def == null || !def.IsQuickSlotConsumable() || def.IsJewel() || def.IsUpgradeJewel())
+                if (def == null)
                     continue;
 
                 byte durability = ItemDatabase.GetItemDurability(kvp.Value);
                 int stack = Math.Max(1, (int)durability);
 
                 var key = ((byte)def.Group, def.Id);
+                // Stored assignments may include items outside the current picker filter.
+                _inventoryCounts[key] = _inventoryCounts.GetValueOrDefault(key) + stack;
+                if (!def.IsQuickSlotConsumable() || def.IsJewel() || def.IsUpgradeJewel())
+                    continue;
+
                 if (grouped.TryGetValue(key, out var existing))
                 {
                     grouped[key] = (existing.Name, existing.TexturePath, existing.Count + stack, existing.FirstSlot);
@@ -1386,22 +1402,8 @@ namespace Client.Main.Controls.UI.Game.Hud
 
         private int CountPotionInInventory(byte group, int id)
         {
-            int total = 0;
-            var items = _state.GetInventoryItems();
-
-            foreach (var kvp in items)
-            {
-                if (kvp.Key < 12) continue;
-
-                var def = ItemDatabase.GetItemDefinition(kvp.Value);
-                if (def != null && def.Group == group && def.Id == id)
-                {
-                    byte durability = ItemDatabase.GetItemDurability(kvp.Value);
-                    total += Math.Max(1, (int)durability);
-                }
-            }
-
-            return total;
+            EnsureConsumableCandidates();
+            return _inventoryCounts.GetValueOrDefault((group, id));
         }
 
         private Texture2D? ResolveItemIcon(ItemDefinition? def)

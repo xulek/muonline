@@ -65,10 +65,9 @@ VS_OUT WaterVS(VS_IN vin)
     return o;
 }
 
-float Hash(float2 p)
-{
-    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
-}
+#include "WorldNoise.fxh"
+
+float4 PoolPhases[4]; // sin/cos pairs of the two waves for each warp step
 
 float4 WaterfallPS(VS_OUT pin) : TARGET_OUT
 {
@@ -97,16 +96,22 @@ float4 WaterfallPS(VS_OUT pin) : TARGET_OUT
 }
 
 // Caustic web: a few rounds of domain warping, the bright lines are where the warped field folds.
-float Caustic(float2 p, float t)
+float Caustic(float2 p, bool secondWave)
 {
-    float2 i = p;
+    float2 s, c0;
+    sincos(p, s, c0);
     float c = 1.0;
-    const float inten = 0.005;
     [unroll] for (int n = 0; n < 4; n++)
     {
-        float tt = t * (1.0 - (3.5 / (n + 1.0)));
-        i = p + float2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
-        c += 1.0 / length(float2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
+        float2 phase = secondWave ? PoolPhases[n].zw : PoolPhases[n].xy;
+        // Angle addition: reuse sin/cos of the warped point for the next iteration.
+        float common = dot(c0, phase.yx);
+        float delta = dot(s, phase);
+        float2 i = p + common + float2(delta, -delta);
+        sincos(i, s, c0);
+        float2 wave = float2(s.x * phase.y + c0.x * phase.x, c0.y * phase.y - s.y * phase.x);
+        float2 v = (p * 0.005) / wave;
+        c += rsqrt(dot(v, v));
     }
     c /= 4.0;
     c = 1.17 - pow(abs(c), 1.4);
@@ -116,32 +121,19 @@ float Caustic(float2 p, float t)
 float4 PoolPS(VS_OUT pin) : TARGET_OUT
 {
     float2 p = pin.World * 0.0042;
-    float t = Time * 0.45;
-    float web = Caustic(p * 6.2831, t);
-    float web2 = Caustic(p * 3.7 + float2(1.7, 4.3), t * 0.8 + 3.0);
+    float web = Caustic(p * 6.2831, false);
+    float web2 = Caustic(p * 3.7 + float2(1.7, 4.3), true);
     float light = saturate(web * 0.9 + web2 * 0.5);
 
     // Sparkles: a few cells per tile light up briefly.
     float2 cell = floor(pin.World * 0.03);
-    float h = Hash(cell);
+    float h = WorldNoise(cell);
     float phase = frac(Time * (0.15 + h * 0.25) + h * 7.0);
     float2 local = frac(pin.World * 0.03) - 0.5;
     float spark = smoothstep(0.09, 0.0, length(local)) * smoothstep(0.93, 1.0, phase) * step(0.82, h);
 
     float3 c = Tint * light + FoamColor * spark * 2.5;
     return float4(c * Intensity * pin.Color.a, 1.0);
-}
-
-float ValueNoise(float2 p)
-{
-    float2 i = floor(p);
-    float2 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = Hash(i);
-    float b = Hash(i + float2(1.0, 0.0));
-    float c = Hash(i + float2(0.0, 1.0));
-    float e = Hash(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, f.x), lerp(c, e, f.x), f.y);
 }
 
 // Moonlight on open water: a band from the viewer towards the light, where moving wave crests flash.
@@ -160,9 +152,9 @@ float4 SheenPS(VS_OUT pin) : TARGET_OUT
     float t = Time;
     float alongDist = dot(d, PathDir);
     float2 q = float2(across * 0.0088, alongDist * 0.027);
-    float n1 = ValueNoise(q + float2(t * 0.35, t * 0.55));
-    float n2 = ValueNoise(q * float2(1.6, 1.35) + float2(-t * 0.3, t * 0.42) + 17.3);
-    float n3 = ValueNoise(q * float2(2.7, 3.1) + float2(t * 1.1, -t * 0.9) + 41.1);
+    float n1 = WorldNoise(q + float2(t * 0.35, t * 0.55));
+    float n2 = WorldNoise(q * float2(1.6, 1.35) + float2(-t * 0.3, t * 0.42) + 17.3);
+    float n3 = WorldNoise(q * float2(2.7, 3.1) + float2(t * 1.1, -t * 0.9) + 41.1);
     float w = n1 * n2;
     float glint = pow(saturate(w * 1.9 - 0.62), 3.0) * (0.35 + n3 * 1.1);
     // Far away the flecks get smaller than a pixel: let them merge into a soft sheen instead of sparkling noise.

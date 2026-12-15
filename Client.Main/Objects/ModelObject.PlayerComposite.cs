@@ -30,6 +30,10 @@ namespace Client.Main.Objects
             public int TwoSidedPrimitives;
             public int BoneCount;
             public long Signature;
+            public Texture2D Atlas;
+            public readonly List<ModelObject> Parts = new(8);
+            public readonly List<CompositeEntry> Entries = new(16);
+            public readonly List<(uint Revision, int Options, bool Ancient)> PartStates = new(8);
 
             public void Dispose()
             {
@@ -138,6 +142,84 @@ namespace Client.Main.Objects
             if (technique == null)
                 return false;
 
+            if (!CanReuseCompositePlan() && !PreparePlayerComposite())
+                return false;
+
+            var composite = _playerComposite;
+            if (CanDeferActorDraw())
+            {
+                QueueDeferredComposite();
+            }
+            else
+            {
+                var drawPathToken = Client.Main.Diagnostics.DrawPathCounter.Start();
+                bool drawn = DrawPlayerComposite(effect, technique, composite.Parts, composite.Atlas);
+                Client.Main.Diagnostics.DrawPathCounter.StopExtra(drawPathToken, Client.Main.Diagnostics.DrawPathCounter.Extra.CompositeDraw);
+                if (!drawn)
+                    return false;
+            }
+
+            int frame = MuGame.FrameIndex;
+            for (int i = 0; i < composite.Parts.Count; i++)
+                composite.Parts[i]._compositeCoveredFrame = frame;
+
+            if (s_compositeMetricsFrame != frame)
+            {
+                LastFramePlayerComposites = s_compositesThisFrame;
+                LastFramePlayerCompositeMeshes = s_compositeMeshesThisFrame;
+                s_compositesThisFrame = s_compositeMeshesThisFrame = 0;
+                s_compositeMetricsFrame = frame;
+            }
+            s_compositesThisFrame++;
+            s_compositeMeshesThisFrame += composite.Entries.Count;
+            return true;
+        }
+
+        private bool CanReuseCompositePlan()
+        {
+            var composite = _playerComposite;
+            if (composite?.VertexBuffer is not { IsDisposed: false } ||
+                composite.IndexBuffer is not { IsDisposed: false } ||
+                composite.Atlas is not { IsDisposed: false } || composite.Parts.Count == 0)
+                return false;
+
+            // Atlas cells never move. Recheck live eligibility and material changes,
+            // including newly visible parts, before suppressing their regular draws.
+            Matrix rootWorld = composite.Parts[0].WorldPosition;
+            int index = 0;
+            foreach (var child in Children.GetSnapshotArray())
+            {
+                if (child is not ModelObject part || !IsCompositeBodyPart(part) ||
+                    !ReferenceEquals(part.Parent, this) || !part.Visible)
+                    continue;
+
+                if (index >= composite.Parts.Count || !ReferenceEquals(part, composite.Parts[index]) ||
+                    !part.CanPartUseComposite(rootWorld))
+                    return false;
+
+                part.EnsureMeshRenderPlans();
+                var state = composite.PartStates[index++];
+                if (part._meshRenderPlanRevision != state.Revision || part.GetCompositeItemOptions() != state.Options ||
+                    part.IsAncientItem != state.Ancient)
+                    return false;
+            }
+
+            if (index != composite.Parts.Count)
+                return false;
+
+            foreach (var entry in composite.Entries)
+            {
+                var part = entry.Part;
+                if (entry.Texture.IsDisposed || (uint)entry.Mesh >= (uint)part._meshes.Length ||
+                    !ReferenceEquals(entry.Texture, part._meshes[entry.Mesh].Texture) ||
+                    entry.TwoSided != part.IsMeshTwoSided(entry.Mesh, false))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool PreparePlayerComposite()
+        {
             var entries = s_compositeEntries ??= new List<CompositeEntry>(32);
             var parts = s_compositeParts ??= new List<ModelObject>(8);
             var partMeshes = s_compositePartMeshes ??= new List<int>(8);
@@ -191,7 +273,8 @@ namespace Client.Main.Objects
 
             long signature = ComputeCompositeSignature(entries, parts, atlasPage);
             if (_playerComposite == null || _playerComposite.Signature != signature ||
-                _playerComposite.VertexBuffer is not { IsDisposed: false })
+                _playerComposite.VertexBuffer is not { IsDisposed: false } ||
+                _playerComposite.IndexBuffer is not { IsDisposed: false })
             {
                 _playerComposite?.Dispose();
                 _playerComposite = BuildPlayerComposite(entries, parts, signature);
@@ -199,28 +282,15 @@ namespace Client.Main.Objects
                     return false;
             }
 
-            if (!TryQueueDeferredComposite(entries, parts, atlasPage))
-            {
-                var drawPathToken = Client.Main.Diagnostics.DrawPathCounter.Start();
-                bool drawn = DrawPlayerComposite(effect, technique, parts, PlayerPartAtlas.GetPageTexture(atlasPage));
-                Client.Main.Diagnostics.DrawPathCounter.StopExtra(drawPathToken, Client.Main.Diagnostics.DrawPathCounter.Extra.CompositeDraw);
-                if (!drawn)
-                    return false;
-            }
-
-            int frame = MuGame.FrameIndex;
-            for (int i = 0; i < parts.Count; i++)
-                parts[i]._compositeCoveredFrame = frame;
-
-            if (s_compositeMetricsFrame != frame)
-            {
-                LastFramePlayerComposites = s_compositesThisFrame;
-                LastFramePlayerCompositeMeshes = s_compositeMeshesThisFrame;
-                s_compositesThisFrame = s_compositeMeshesThisFrame = 0;
-                s_compositeMetricsFrame = frame;
-            }
-            s_compositesThisFrame++;
-            s_compositeMeshesThisFrame += entries.Count;
+            var composite = _playerComposite;
+            composite.Atlas = PlayerPartAtlas.GetPageTexture(atlasPage);
+            composite.Parts.Clear();
+            composite.Parts.AddRange(parts);
+            composite.Entries.Clear();
+            composite.Entries.AddRange(entries);
+            composite.PartStates.Clear();
+            foreach (var part in parts)
+                composite.PartStates.Add((part._meshRenderPlanRevision, part.GetCompositeItemOptions(), part.IsAncientItem));
             return true;
         }
 
@@ -338,43 +408,23 @@ namespace Client.Main.Objects
             }
         }
 
-        // Composite queued in the opaque pass (see ModelObject.DeferredMeshes): its parts and their merged meshes,
-        // kept to draw it later and, if that fails, to draw the covered meshes through the regular path.
-        private List<ModelObject> _deferredCompositeParts;
-        private List<(ModelObject Part, int Mesh)> _deferredCompositeMeshes;
-        private int _deferredCompositeAtlasPage;
-
-        private bool TryQueueDeferredComposite(List<CompositeEntry> entries, List<ModelObject> parts, int atlasPage)
-        {
-            if (!CanDeferActorDraw())
-                return false;
-
-            (_deferredCompositeParts ??= new List<ModelObject>(8)).Clear();
-            _deferredCompositeParts.AddRange(parts);
-            (_deferredCompositeMeshes ??= new List<(ModelObject, int)>(16)).Clear();
-            for (int i = 0; i < entries.Count; i++)
-                _deferredCompositeMeshes.Add((entries[i].Part, entries[i].Mesh));
-            _deferredCompositeAtlasPage = atlasPage;
-            QueueDeferredComposite();
-            return true;
-        }
-
         private void DrawDeferredComposite()
         {
+            var composite = _playerComposite;
+            if (composite == null)
+                return;
+
             var effect = GraphicsManager.Instance.ItemMaterialEffect;
             EffectTechnique technique = effect != null ? TryGetTechnique(effect, "BasicColorDrawing_CompositeSkinned") : null;
-            if (technique != null && _deferredCompositeParts is { Count: > 0 } &&
-                DrawPlayerComposite(effect, technique, _deferredCompositeParts, PlayerPartAtlas.GetPageTexture(_deferredCompositeAtlasPage)))
+            if (technique != null && DrawPlayerComposite(effect, technique, composite.Parts, composite.Atlas))
                 return;
 
             // The parts already skipped these meshes; draw them one by one instead.
-            if (_deferredCompositeMeshes == null)
-                return;
-            for (int i = 0; i < _deferredCompositeMeshes.Count; i++)
+            foreach (var entry in composite.Entries)
             {
-                var (part, mesh) = _deferredCompositeMeshes[i];
+                var part = entry.Part;
                 if (part.Status != Models.GameControlStatus.Disposed && part.Visible)
-                    part.DrawMesh(mesh);
+                    part.DrawMesh(entry.Mesh);
             }
         }
 
@@ -413,7 +463,6 @@ namespace Client.Main.Objects
                 bindings.LightDirection?.SetValue(sunDir);
                 bindings.ShadowStrength?.SetValue(sunEnabled ? SunCycleManager.GetEffectiveShadowStrength() : 0f);
                 first.ApplyItemMaterialUpgradeBindings(bindings);
-                bindings.Time?.SetValue(first.GetShaderTimeSeconds());
                 bindings.Alpha?.SetValue(1f);
 
                 for (int i = 0; i < parts.Count; i++)

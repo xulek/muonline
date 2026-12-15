@@ -184,6 +184,25 @@ namespace Client.Main.Objects
         public bool IsMoving => Vector3.DistanceSquared(MoveTargetPosition, TargetPosition) > 0.0001f;
 
         protected internal override bool AnimateEveryFrame => IsMainWalker || base.AnimateEveryFrame;
+
+        internal int ResolvePoseStride(Camera camera, bool crowded)
+        {
+            if (IsMainWalker || IsMouseHover || IsOneShotPlaying)
+                return 1;
+
+            // Focus distance protects characters next to the hero, even when the
+            // camera is zoomed out. Keep large silhouettes smooth when zoomed in.
+            var offset = WorldPosition.Translation - camera.Target;
+            float distanceSq = offset.X * offset.X + offset.Y * offset.Y;
+            float tileSq = Constants.TERRAIN_SCALE * Constants.TERRAIN_SCALE;
+            float nearTiles = crowded ? 3f : 5f;
+            if (distanceSq <= nearTiles * nearTiles * tileSq ||
+                !IsSmallOnScreen(camera, (crowded ? 185f : 140f) + (AnimationUpdateStride > 1 ? 15f : 0f)))
+                return 1;
+
+            if (distanceSq > 14f * 14f * tileSq) return 6;
+            return distanceSq > 8f * 8f * tileSq ? 4 : 2;
+        }
         public new ushort NetworkId { get; set; }
 
         public ushort idanim = 0;

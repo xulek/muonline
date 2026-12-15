@@ -28,6 +28,23 @@ namespace Client.Main.Objects
             public long SortKey { get; }
         }
 
+        // Ranges are valid only before the global sort. The first owner check
+        // detects a cleared/reused queue without walking every object to reset it.
+        private struct DeferredRange
+        {
+            public int Start;
+            public int End;
+
+            public void Add(List<DeferredMeshDraw> queue, DeferredMeshDraw draw)
+            {
+                if (Start >= End || Start >= queue.Count || !ReferenceEquals(queue[Start].Owner, draw.Owner))
+                    Start = queue.Count;
+                queue.Add(draw);
+                End = queue.Count;
+            }
+        }
+
+        private DeferredRange _opaqueRange, _blendedRange, _additiveRange;
         private static bool s_deferActorMeshDraws;
         private static bool s_flushingDeferredMeshDraws;
         private static readonly List<DeferredMeshDraw> s_deferredOpaqueMeshDraws = new(512);
@@ -202,7 +219,7 @@ namespace Client.Main.Objects
                 int variant = CanUseGpuSkinningForMesh(mesh) ? 1 : 0;
                 long sortKey = ((long)shaderKind << 56) | ((long)variant << 48) |
                                (uint)(s_deferredAdditiveMeshDraws.Count & 0xFFFFFF);
-                s_deferredAdditiveMeshDraws.Add(new DeferredMeshDraw(this, mesh, sortKey));
+                _additiveRange.Add(s_deferredAdditiveMeshDraws, new DeferredMeshDraw(this, mesh, sortKey));
             }
             return true;
         }
@@ -211,7 +228,7 @@ namespace Client.Main.Objects
 
         /// <summary>Queues this player's merged body; it is drawn first, before the other actor meshes.</summary>
         private void QueueDeferredComposite() =>
-            s_deferredOpaqueMeshDraws.Add(new DeferredMeshDraw(this, DeferredCompositeMesh, s_deferredOpaqueMeshDraws.Count & 0xFFFFFF));
+            _opaqueRange.Add(s_deferredOpaqueMeshDraws, new DeferredMeshDraw(this, DeferredCompositeMesh, s_deferredOpaqueMeshDraws.Count & 0xFFFFFF));
 
         /// <summary>
         /// Submits only this object's queued meshes, for a pass drawn on top of them (item overlays). The other
@@ -227,9 +244,9 @@ namespace Client.Main.Objects
             s_flushingDeferredMeshDraws = true;
             try
             {
-                DrawAndRemoveOwn(s_deferredOpaqueMeshDraws);
-                DrawAndRemoveOwn(s_deferredBlendedMeshDraws);
-                DrawAndRemoveOwn(s_deferredAdditiveMeshDraws);
+                DrawAndRemoveOwn(s_deferredOpaqueMeshDraws, ref _opaqueRange);
+                DrawAndRemoveOwn(s_deferredBlendedMeshDraws, ref _blendedRange);
+                DrawAndRemoveOwn(s_deferredAdditiveMeshDraws, ref _additiveRange);
             }
             finally
             {
@@ -237,18 +254,32 @@ namespace Client.Main.Objects
             }
         }
 
-        private void DrawAndRemoveOwn(List<DeferredMeshDraw> draws)
+        private void DrawAndRemoveOwn(List<DeferredMeshDraw> draws, ref DeferredRange range)
         {
-            for (int i = 0; i < draws.Count; i++)
+            int start = range.Start;
+            int end = range.End;
+            range = default;
+            if (start >= end || end > draws.Count || !ReferenceEquals(draws[start].Owner, this))
+                return;
+
+            bool tail = end == draws.Count;
+            for (int i = start; i < end; i++)
             {
                 DeferredMeshDraw draw = draws[i];
                 if (!ReferenceEquals(draw.Owner, this))
+                {
+                    tail = false;
                     continue;
-                // Keep the slot (and the insertion order of the rest); a null owner is skipped later.
+                }
+
+                // Preserve other owners' indices until the final sort.
                 draws[i] = new DeferredMeshDraw(null, draw.Mesh, draw.SortKey);
                 if (Status != Models.GameControlStatus.Disposed && Visible)
                     DrawDeferred(draw.Mesh);
             }
+
+            if (tail)
+                draws.RemoveRange(start, end - start);
         }
 
         /// <summary>Queues a per-mesh draw of an actor part in the opaque pass; false when it must draw now.</summary>
@@ -260,7 +291,7 @@ namespace Client.Main.Objects
             bool opaque = ReferenceEquals(groupBlend, BlendState.Opaque) && !IsBlendMesh(mesh);
             if (!opaque)
             {
-                s_deferredBlendedMeshDraws.Add(new DeferredMeshDraw(this, mesh, s_deferredBlendedMeshDraws.Count));
+                _blendedRange.Add(s_deferredBlendedMeshDraws, new DeferredMeshDraw(this, mesh, s_deferredBlendedMeshDraws.Count));
                 return true;
             }
 
@@ -272,7 +303,7 @@ namespace Client.Main.Objects
                 variant |= 2;
             long sortKey = ((long)shaderKind << 56) | ((long)variant << 48) |
                            (uint)(s_deferredOpaqueMeshDraws.Count & 0xFFFFFF);
-            s_deferredOpaqueMeshDraws.Add(new DeferredMeshDraw(this, mesh, sortKey));
+            _opaqueRange.Add(s_deferredOpaqueMeshDraws, new DeferredMeshDraw(this, mesh, sortKey));
             return true;
         }
     }

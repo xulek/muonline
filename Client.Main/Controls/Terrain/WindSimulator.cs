@@ -18,6 +18,7 @@ namespace Client.Main.Controls.Terrain
 
         public short WorldIndex { get; set; }
         public int Version { get; private set; }
+        internal Vector3 GrassWindParameters { get; private set; }
 
         public WindSimulator(TerrainData data)
         {
@@ -61,16 +62,19 @@ namespace Client.Main.Controls.Terrain
                 step = 50f;
             }
 
+            GrassWindParameters = new Vector3(windSpeed, step, windScale);
             int terrainSize = Constants.TERRAIN_SIZE;
 
-            for (int y = startY; y <= endY; y++)
+            if (startX <= endX && startY <= endY)
             {
-                int baseIdx = y * terrainSize;
+                // Wind phase depends on X only. Preserve untouched cells outside the camera window.
+                float[] wind = _data.GrassWind;
+                int firstRow = startY * terrainSize;
                 for (int x = startX; x <= endX; x++)
-                {
-                    _data.GrassWind[baseIdx + x] =
-                        _windCache.FastSin(windSpeed + x * step) * windScale;
-                }
+                    wind[firstRow + x] = _windCache.FastSin(windSpeed + x * step) * windScale;
+
+                for (int y = startY + 1; y <= endY; y++)
+                    Array.Copy(wind, firstRow + startX, wind, y * terrainSize + startX, endX - startX + 1);
             }
 
             unchecked { Version++; }

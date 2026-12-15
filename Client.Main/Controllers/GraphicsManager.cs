@@ -41,6 +41,7 @@ namespace Client.Main.Controllers
         public Effect HudOrbEffect { get; private set; }
         public Effect SceneBloomEffect { get; private set; }
         public Effect SceneWaterEffect { get; private set; }
+        private Texture2D _worldNoise;
         /// <summary>Terrain grass with the ground shadow mask (GrassShadow.fx); null where it could not be loaded.</summary>
         public Effect GrassShadowEffect { get; private set; }
         public Effect FXAAEffect { get; private set; }
@@ -115,10 +116,13 @@ namespace Client.Main.Controllers
             SceneBloomEffect = LoadEffect("SceneBloom");
             SceneWaterEffect = LoadEffect("SceneWater");
             GrassShadowEffect = LoadEffect("GrassShadow");
+            _itemTime = _monsterTime = float.NaN;
             ItemMaterialEffect = LoadEffect("ItemMaterial");
             ItemMaterialEffect?.Parameters["GlowColor"]?.SetValue(new Vector3(0.6f, 0.5f, 0.0f));
             MonsterMaterialEffect = LoadEffect("MonsterMaterial");
             DynamicLightingEffect = LoadEffect("DynamicLighting");
+            BindWorldNoise(DynamicLightingEffect);
+            BindWorldNoise(SceneWaterEffect);
             DynamicLightingEffect?.Parameters["MaterialTint"]?.SetValue(Vector3.One);
             ShadowMapRenderer = new ShadowMapRenderer(_graphicsDevice);
 
@@ -241,6 +245,80 @@ namespace Client.Main.Controllers
 
             scale = pixels / Constants.BASE_FONT_SIZE;
             return manager?.Font;
+        }
+
+        private void BindWorldNoise(Effect effect)
+        {
+            var parameter = effect?.Parameters["WorldNoiseTexture"] ?? effect?.Parameters["WorldNoiseSampler"];
+            if (parameter == null)
+                return;
+
+            if (_worldNoise == null || _worldNoise.IsDisposed || _worldNoise.GraphicsDevice != _graphicsDevice)
+            {
+                _worldNoise?.Dispose();
+                // Covers the entire terrain at the highest frequency (0.011 * 25600 + 7.3).
+                // Pack the fractional hash into RG to retain precision under bilinear filtering.
+                const int size = 512;
+                var data = new Color[size * size];
+                for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                {
+                    float hash = MathF.Sin(x * 127.1f + y * 311.7f) * 43758.5453f;
+                    int packed = (int)MathF.Round((hash - MathF.Floor(hash)) * 65025f);
+                    data[y * size + x] = new Color(packed / 255, packed % 255, 0, 255);
+                }
+                _worldNoise = new Texture2D(_graphicsDevice, size, size);
+                _worldNoise.SetData(data);
+            }
+
+            parameter.SetValue(_worldNoise);
+        }
+
+        // Previews and instanced batches share the world effects. Only update when the
+        // animation timestamp changes, including when a preview supplies its own time.
+        private float _itemTime = float.NaN;
+        private float _monsterTime = float.NaN;
+
+        internal void SetItemAnimation(float time)
+        {
+            if (_itemTime == time)
+                return;
+
+            var parameters = ItemMaterialEffect.Parameters;
+            parameters["Time"]?.SetValue(time); // Android and prebuilt effects
+            if (parameters["ItemMotion"] is { } motion)
+            {
+                float wave = time * 0.1f;
+                float wave2 = time * 0.2f;
+                float sin2 = MathF.Sin(time * 2f);
+                motion.SetValue(new Vector4(wave - MathF.Floor(wave), (wave2 - MathF.Floor(wave2)) * 1.2f - 0.4f,
+                                            MathF.Cos(time), sin2));
+                parameters["ItemPulse"].SetValue(new Vector3(
+                    MathF.Sin(time * 4f) * 0.15f + 0.6f, sin2 * 0.5f + 0.5f, MathF.Max(0f, MathF.Sin(time) * 0.5f + 0.4f)));
+            }
+            _itemTime = time;
+        }
+
+        internal void SetMonsterAnimation(float time)
+        {
+            if (_monsterTime == time)
+                return;
+
+            var parameters = MonsterMaterialEffect.Parameters;
+            parameters["Time"]?.SetValue(time);
+            if (parameters["GlowMotion"] is { } motion)
+            {
+                float sin4 = MathF.Sin(time * 4f);
+                motion.SetValue(new Vector3((1f + MathF.Sin(time * 1.5f)) * 0.03f + 0.97f, time * 20f,
+                                            (1f + sin4) * 0.1f + 0.8f));
+                parameters["GhostOffsets12"].SetValue(new Vector4(
+                    sin4 * 0.035f, MathF.Cos(time * 3.5f) * 0.035f,
+                    MathF.Sin(time * 5.5f + 2.1f) * 0.025f, MathF.Cos(time * 4.8f + 1.8f) * 0.025f));
+                parameters["GhostOffsets34"].SetValue(new Vector4(
+                    MathF.Sin(time * 6.2f + 4.2f) * 0.02f, MathF.Cos(time * 5.9f + 3.7f) * 0.02f,
+                    MathF.Sin(time * 3.3f + 1.1f) * 0.015f, MathF.Cos(time * 6.7f + 2.3f) * 0.015f));
+            }
+            _monsterTime = time;
         }
 
         private void InitializeFXAAEffect()
@@ -485,6 +563,8 @@ namespace Client.Main.Controllers
             DisposeRenderTargets();
             Pixel?.Dispose();
             BlackPixel?.Dispose();
+            _worldNoise?.Dispose();
+            _worldNoise = null;
             ShadowMapRenderer?.Dispose();
 
             AlphaRGBEffect?.Dispose();

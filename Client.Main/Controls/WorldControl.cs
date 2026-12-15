@@ -198,6 +198,13 @@ namespace Client.Main.Controls
         // full World.Objects snapshot to avoid touching everything on the map.
         public IReadOnlyList<WorldObject> VisibleObjects => _visibleObjects;
 
+        // Order-independent so culling can rebuild the list without evicting SSAO
+        // history. Text, sprites and particles never participate in its depth pass.
+        internal long VisibleModelSignature { get; private set; }
+
+        private static long ModelContribution(WorldObject obj) =>
+            obj is ModelObject ? (1L << 32) + (uint)RuntimeHelpers.GetHashCode(obj) : 0L;
+
         /// <summary>Background behind the world where no terrain or object covers the screen.</summary>
         public virtual Color ClearColor => new(12, 12, 20);
 
@@ -373,6 +380,7 @@ namespace Client.Main.Controls
         };
         private readonly List<WorldObject>[,] _spatialSectors = new List<WorldObject>[SpatialSectorsPerAxis, SpatialSectorsPerAxis];
         private readonly List<WorldObject> _spatialOffGridObjects = [];
+        private readonly List<WorldObject> _forceVisibleCandidates = [];
         private readonly Dictionary<WorldObject, int> _spatialObjectSectors = [];
         private readonly List<WorldObject> _spatialCandidates = [];
 
@@ -405,7 +413,7 @@ namespace Client.Main.Controls
         public bool EnableShadows { get; protected set; } = true;
 
         public ChildrenCollection<WorldObject> Objects { get; private set; }
-        = new ChildrenCollection<WorldObject>(null);
+        = new ChildrenCollection<WorldObject>(null, indexMembership: true);
         public IReadOnlyList<WalkerObject> Walkers => _walkers;
         public IReadOnlyList<PlayerObject> Players => _players;
         public IReadOnlyList<MonsterObject> Monsters => _monsters;
@@ -2506,7 +2514,10 @@ namespace Client.Main.Controls
                 return;
 
             if (_visibleObjectIndices.TryAdd(obj, _visibleObjects.Count))
+            {
                 _visibleObjects.Add(obj);
+                VisibleModelSignature += ModelContribution(obj);
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2526,6 +2537,7 @@ namespace Client.Main.Controls
                 }
             }
 
+            VisibleModelSignature -= ModelContribution(obj);
             if (_isUpdatingVisibleObjects)
             {
                 _visibleObjects[index] = null;
@@ -2641,6 +2653,11 @@ namespace Client.Main.Controls
             if (obj == null || _spatialObjectSectors.ContainsKey(obj))
                 return;
 
+            // Walkers can become the controlled actor after registration. Login
+            // checks children dynamically and uses the full snapshot below.
+            if (obj is WalkerObject || obj.RenderPolicy.ForceVisible)
+                _forceVisibleCandidates.Add(obj);
+
             int sector = ResolveSpatialSector(obj);
             _spatialObjectSectors[obj] = sector;
             AddToSpatialBucket(obj, sector);
@@ -2653,6 +2670,8 @@ namespace Client.Main.Controls
 
             RemoveFromSpatialBucket(obj, oldSector);
             _spatialObjectSectors.Remove(obj);
+            if (obj is WalkerObject || obj.RenderPolicy.ForceVisible)
+                _forceVisibleCandidates.Remove(obj);
         }
 
         private void UpdateSpatialRegistration(WorldObject obj)
@@ -2669,8 +2688,7 @@ namespace Client.Main.Controls
             int newSector = ResolveSpatialSector(obj);
             if (!_spatialObjectSectors.TryGetValue(obj, out int oldSector))
             {
-                _spatialObjectSectors[obj] = newSector;
-                AddToSpatialBucket(obj, newSector);
+                RegisterSpatialObject(obj);
                 return;
             }
 
@@ -2688,18 +2706,13 @@ namespace Client.Main.Controls
                 pair.Clear();
 
             _spatialOffGridObjects.Clear();
+            _forceVisibleCandidates.Clear();
             _spatialObjectSectors.Clear();
 
             var snapshot = Objects.GetSnapshot();
             for (int i = 0; i < snapshot.Count; i++)
             {
-                var obj = snapshot[i];
-                if (obj == null)
-                    continue;
-
-                int sector = ResolveSpatialSector(obj);
-                _spatialObjectSectors[obj] = sector;
-                AddToSpatialBucket(obj, sector);
+                RegisterSpatialObject(snapshot[i]);
             }
 
             _spatialDirtyObjects.Clear();
@@ -2788,10 +2801,10 @@ namespace Client.Main.Controls
             // Every registered object belongs to exactly one sector (or the off-grid list),
             // so the normal candidate walk cannot produce duplicates. Only force-visible
             // objects outside the selected sector rectangle need to be appended.
-            var snapshot = Objects.GetSnapshot();
-            for (int i = 0; i < snapshot.Count; i++)
+            IReadOnlyList<WorldObject> candidates = WorldIndex == 95 ? Objects.GetSnapshot() : _forceVisibleCandidates;
+            for (int i = 0; i < candidates.Count; i++)
             {
-                WorldObject obj = snapshot[i];
+                WorldObject obj = candidates[i];
                 if (!ShouldForceVisible(obj) || !_spatialObjectSectors.TryGetValue(obj, out int sector))
                     continue;
 
@@ -2815,6 +2828,7 @@ namespace Client.Main.Controls
             _cullingStopwatch.Restart();
             _visibleObjects.Clear();
             _visibleObjectIndices.Clear();
+            VisibleModelSignature = 0;
             _visibleObjectsNeedCompaction = false;
             _positionDirtyObjects.Clear();
 
@@ -2880,7 +2894,10 @@ namespace Client.Main.Controls
             {
                 var obj = _visibleObjects[i];
                 if (obj != null)
+                {
                     _visibleObjectIndices[obj] = i;
+                    VisibleModelSignature += ModelContribution(obj);
+                }
             }
 
             _cullingStopwatch.Stop();
@@ -3018,8 +3035,6 @@ namespace Client.Main.Controls
             var camPos = camera.Position;
             float camX = camPos.X;
             float camY = camPos.Y;
-            int frame = MuGame.FrameIndex;
-
             bool profileObjectUpdates = MuGame.Diagnostics?.Enabled == true;
             _isUpdatingVisibleObjects = true;
             try
@@ -3054,20 +3069,18 @@ namespace Client.Main.Controls
 
                     bool lowQuality = stride > 1;
                     obj.SetLowQuality(lowQuality);
-                    if (obj is ModelObject model)
-                        model.SetAnimationUpdateStride(stride);
-
                     if (lowQuality)
-                    {
                         FrameMetrics.LowQualityObjects++;
-                        if (((frame + obj.UpdateOffset) % stride) != 0)
-                            FrameMetrics.AnimationSkips++;
-                        else
-                            FrameMetrics.AnimationUpdates++;
-                    }
-                    else
+
+                    if (obj is ModelObject model)
                     {
-                        FrameMetrics.AnimationUpdates++;
+                        // Interactive actors still run Update every frame. Only their
+                        // pose may use a lower rate, independently of mesh quality.
+                        if (Constants.ENABLE_ANIMATION_THROTTLING && model is WalkerObject walker &&
+                            this is WalkableWorldControl)
+                            stride = walker.ResolvePoseStride(camera, HasCrowdedPlayers);
+
+                        model.SetAnimationUpdateStride(stride);
                     }
 
                     // Movement, network interpolation and gameplay state still update every
@@ -3271,12 +3284,14 @@ namespace Client.Main.Controls
             _objectsToInitialize.Clear();
             _queuedForInitialization.Clear();
             _visibleObjectIndices.Clear();
+            VisibleModelSignature = 0;
             _visibleObjectsNeedCompaction = false;
             _isUpdatingVisibleObjects = false;
             _positionDirtyObjects.Clear();
             _spatialDirtyObjects.Clear();
             _spatialObjectSectors.Clear();
             _spatialOffGridObjects.Clear();
+            _forceVisibleCandidates.Clear();
             _spatialCandidates.Clear();
             _hasVisibilitySnapshot = false;
             foreach (var bucket in _spatialSectors)

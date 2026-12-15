@@ -11,7 +11,10 @@ namespace Client.Main.Helpers
 
     public class ChildrenCollection<T> : ICollection<T> where T : class, IChildItem<T>
     {
-        private List<T> _controls = new List<T>();
+        private readonly List<T> _controls = new List<T>();
+        // Root lookups happen during ControlAdded, before the next traversal. Keep
+        // duplicate counts so Contains retains List semantics after a single Remove.
+        private readonly Dictionary<T, int> _membership;
         private volatile bool _snapshotDirty = true;
         private T[] _snapshot = Array.Empty<T>();
         private int _count;
@@ -24,9 +27,11 @@ namespace Client.Main.Helpers
         public event Action<T> ControlAdded;
         public event Action<T> ControlRemoved;
 
-        internal ChildrenCollection(T parent)
+        internal ChildrenCollection(T parent, bool indexMembership = false)
         {
             Parent = parent;
+            if (indexMembership)
+                _membership = new();
         }
 
         /// <summary>
@@ -83,6 +88,8 @@ namespace Client.Main.Helpers
             {
                 control.Parent = Parent;
                 _controls.Add(control);
+                if (_membership != null)
+                    _membership[control] = _membership.GetValueOrDefault(control) + 1;
                 InvalidateSnapshot();
                 Volatile.Write(ref _count, _controls.Count);
             }
@@ -101,26 +108,7 @@ namespace Client.Main.Helpers
             }
         }
 
-        public bool Detach(T control)
-        {
-            bool removed;
-            lock (_lock)
-            {
-                removed = _controls.Remove(control);
-                if (removed)
-                {
-                    InvalidateSnapshot();
-                    Volatile.Write(ref _count, _controls.Count);
-                }
-            }
-
-            if (removed)
-            {
-                control.Parent = null;
-                ControlRemoved?.Invoke(control);
-            }
-            return removed;
-        }
+        public bool Detach(T control) => Remove(control);
 
         public void Insert(int index, T control)
         {
@@ -128,6 +116,8 @@ namespace Client.Main.Helpers
             {
                 control.Parent = Parent;
                 _controls.Insert(index, control);
+                if (_membership != null)
+                    _membership[control] = _membership.GetValueOrDefault(control) + 1;
                 InvalidateSnapshot();
                 Volatile.Write(ref _count, _controls.Count);
             }
@@ -177,13 +167,27 @@ namespace Client.Main.Helpers
 
         public bool Contains(T item)
         {
-            return Array.IndexOf(GetSnapshotArray(), item) >= 0;
+            if (_membership == null)
+                return Array.IndexOf(GetSnapshotArray(), item) >= 0;
+
+            lock (_lock)
+                return item != null && _membership.ContainsKey(item);
         }
 
         public void CopyTo(T[] array, int arrayIndex)
         {
             T[] snapshot = GetSnapshotArray();
             Array.Copy(snapshot, 0, array, arrayIndex, snapshot.Length);
+        }
+
+        private void RemoveMembership(T control)
+        {
+            if (_membership == null) return;
+            int remaining = _membership[control] - 1;
+            if (remaining == 0)
+                _membership.Remove(control);
+            else
+                _membership[control] = remaining;
         }
 
         public bool Remove(T control)
@@ -194,6 +198,7 @@ namespace Client.Main.Helpers
                 removed = _controls.Remove(control);
                 if (removed)
                 {
+                    RemoveMembership(control);
                     InvalidateSnapshot();
                     Volatile.Write(ref _count, _controls.Count);
                 }
@@ -215,6 +220,7 @@ namespace Client.Main.Helpers
             {
                 control = _controls[index];
                 _controls.RemoveAt(index);
+                RemoveMembership(control);
                 InvalidateSnapshot();
                 Volatile.Write(ref _count, _controls.Count);
             }
@@ -230,6 +236,7 @@ namespace Client.Main.Helpers
             {
                 controls = _controls.ToArray();
                 _controls.Clear();
+                _membership?.Clear();
                 InvalidateSnapshot();
                 Volatile.Write(ref _count, 0);
             }

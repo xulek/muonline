@@ -1623,6 +1623,7 @@ namespace Client.Main.Objects.Player
                 UpdateHeadRotationTowardsCursor();
             }
 
+            UpdateEquipmentAnimationStride();
             base.Update(gameTime); // movement, camera for main walker, etc.
 
             // CreateWeaponBlur + MoveBlurs run after the animation step of this frame.
@@ -1631,7 +1632,6 @@ namespace Client.Main.Objects.Player
             _weaponBlur.Update();
 
             UpdateNextGradeOrnaments();
-            UpdateEquipmentAnimationStride();
 
             if (World is not WalkableWorldControl world)
             {
@@ -2171,20 +2171,20 @@ namespace Client.Main.Objects.Player
             }
 
             var charState = _networkManager.GetCharacterState();
-            var inventory = charState.GetInventoryItems();
-
             ItemDefinition left = null;
             ItemDefinition right = null;
             byte leftGroup = 0;
             byte rightGroup = 0;
 
-            if (inventory.TryGetValue(InventoryConstants.LeftHandSlot, out var leftData))
+            var leftData = charState.GetInventorySlot(InventoryConstants.LeftHandSlot);
+            if (!leftData.IsEmpty)
             {
                 left = ItemDatabase.GetItemDefinition(leftData);
                 leftGroup = ItemDatabase.GetItemGroup(leftData);
             }
 
-            if (inventory.TryGetValue(InventoryConstants.RightHandSlot, out var rightData))
+            var rightData = charState.GetInventorySlot(InventoryConstants.RightHandSlot);
+            if (!rightData.IsEmpty)
             {
                 right = ItemDatabase.GetItemDefinition(rightData);
                 rightGroup = ItemDatabase.GetItemGroup(rightData);
@@ -2680,52 +2680,47 @@ namespace Client.Main.Objects.Player
                 return false;
 
             var charState = _networkManager.GetCharacterState();
-            var inventory = charState.GetInventoryItems();
-
-            // Check pet slot (slot 8)
-            if (!inventory.TryGetValue(InventoryConstants.PetSlot, out var petData))
+            var petData = charState.GetInventorySlot(InventoryConstants.PetSlot);
+            if (petData.IsEmpty)
                 return false;
 
             var itemDef = ItemDatabase.GetItemDefinition(petData);
             if (itemDef == null)
                 return false;
 
-            string itemName = itemDef.Name?.ToLowerInvariant() ?? string.Empty;
-
-            // Map pet items to vehicle indices
-            vehicleIndex = MapPetToVehicleIndex(itemName, itemDef.Id);
+            vehicleIndex = MapPetToVehicleIndex(itemDef.Name ?? string.Empty);
             return vehicleIndex >= 0;
         }
 
         /// <summary>
-        /// Maps pet item name/id to the corresponding VehicleDatabase index.
+        /// Maps pet item name to the corresponding VehicleDatabase index.
         /// </summary>
-        private static short MapPetToVehicleIndex(string itemNameLower, int itemId)
+        private static short MapPetToVehicleIndex(string itemName)
         {
             // Dark Horse variations
-            if (itemNameLower.Contains("dark horse"))
+            if (itemName.Contains("dark horse", StringComparison.OrdinalIgnoreCase))
                 return 0; // Dark Horse
 
             // Dinorant
-            if (itemNameLower.Contains("uniria"))
+            if (itemName.Contains("uniria", StringComparison.OrdinalIgnoreCase))
                 return 7; // Rider 01
 
-            if (itemNameLower.Contains("dinorant"))
+            if (itemName.Contains("dinorant", StringComparison.OrdinalIgnoreCase))
                 return 8; // Rider 02
 
             // Horn of Fenrir variations - check for different colors
-            if (itemNameLower.Contains("horn of"))
+            if (itemName.Contains("horn of", StringComparison.OrdinalIgnoreCase))
             {
-                if (itemNameLower.Contains("black"))
+                if (itemName.Contains("black", StringComparison.OrdinalIgnoreCase))
                     return 11; // Fenrir Black
-                if (itemNameLower.Contains("blue"))
+                if (itemName.Contains("blue", StringComparison.OrdinalIgnoreCase))
                     return 12; // Fenrir Blue
-                if (itemNameLower.Contains("gold"))
+                if (itemName.Contains("gold", StringComparison.OrdinalIgnoreCase))
                     return 13; // Fenrir Gold
-                if (itemNameLower.Contains("red"))
+                if (itemName.Contains("red", StringComparison.OrdinalIgnoreCase))
                     return 14; // Fenrir Red
 
-                if (itemNameLower.Contains("fenrir"))
+                if (itemName.Contains("fenrir", StringComparison.OrdinalIgnoreCase))
                     return 14; // Default Horn of Fenrir is red
 
                 return 14; // Fenrir Red fallback

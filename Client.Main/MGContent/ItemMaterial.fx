@@ -16,48 +16,7 @@
     #define UNIFORM_DEFAULT(type, name, value) type name = value
 #endif
 
-// World / distance fog, same uniforms and formula as DynamicLighting.fx (WorldFog.Apply).
-UNIFORM_DEFAULT(float, FogEnabled, 0.0);
-UNIFORM_DEFAULT(float3, FogColor, float3(0.0, 0.0, 0.0));
-UNIFORM_DEFAULT(float, FogStart, 2000.0);
-UNIFORM_DEFAULT(float, FogEnd, 2700.0);
-UNIFORM_DEFAULT(float3, FogCameraPosition, float3(0.0, 0.0, 0.0));
-
-// Height fog: a ground-hugging layer below HeightFogBase (world Z near the player), thicker with distance.
-// HeightFogDensity 0 = off (uniform branch).
-UNIFORM_DEFAULT(float, HeightFogDensity, 0.0);
-UNIFORM_DEFAULT(float3, HeightFogColor, float3(0.5, 0.5, 0.5));
-UNIFORM_DEFAULT(float, HeightFogBase, 0.0);
-UNIFORM_DEFAULT(float, HeightFogFalloff, 0.008);
-UNIFORM_DEFAULT(float, HeightFogStart, 400.0);
-UNIFORM_DEFAULT(float, HeightFogRange, 2500.0);
-
-float HeightFogFactor(float3 worldPos)
-{
-    float f = 0.0;
-    [branch] if (HeightFogDensity > 0.0)
-    {
-        float dist = length(worldPos - FogCameraPosition);
-        float above = max(worldPos.z - HeightFogBase, 0.0);
-        f = saturate(HeightFogDensity * exp2(-above * HeightFogFalloff) *
-                     saturate((dist - HeightFogStart) / max(HeightFogRange, 1.0)));
-    }
-    return f;
-}
-
-float WorldFogFactor(float3 worldPos)
-{
-    float f = 0.0;
-    [branch] if (FogEnabled > 0.0)
-        f = saturate((length(worldPos - FogCameraPosition) - FogStart) / max(FogEnd - FogStart, 1.0)) * FogEnabled;
-    return f;
-}
-
-float3 ApplyWorldFog(float3 color, float3 worldPos)
-{
-    color = lerp(color, FogColor, WorldFogFactor(worldPos));
-    return lerp(color, HeightFogColor, HeightFogFactor(worldPos));
-}
+#include "WorldFog.fxh"
 
 #if OPENGL
 static const float GlowIntensityScale = 1.0;
@@ -233,7 +192,9 @@ UNIFORM_DEFAULT(int, ItemOptions, 0);
 UNIFORM_DEFAULT(int, ItemMaterialGroup, -1);
 UNIFORM_DEFAULT(int, ItemMaterialIndex, -1);
 UNIFORM_DEFAULT(float, HighLevelTexturesAvailable, 0.0);
-UNIFORM_DEFAULT(float, Time, 0);
+// Shared by every item and preview drawn at the same game time.
+float4 ItemMotion; // wave, wave2, cos(t), sin(2t)
+float3 ItemPulse;  // upgrade, excellent, ancient
 UNIFORM_DEFAULT(float, Alpha, 1.0);
 UNIFORM_DEFAULT(float3, GlowColor, float3(0.6, 0.5, 0.0));
 UNIFORM_DEFAULT(bool, IsAncient, false);
@@ -269,22 +230,11 @@ struct VertexShaderOutput
     float3 WorldPosition : TEXCOORD0;
     float3 Normal : TEXCOORD1;
     float2 TextureCoordinate : TEXCOORD2;
-    float3 ViewDirection : TEXCOORD3;
 };
-
-struct VertexShaderOutputFast
-{
-    float4 Position : SV_POSITION;
-    float3 WorldPosition : TEXCOORD0;
-    float3 Normal : TEXCOORD1;
-    float2 TextureCoordinate : TEXCOORD2;
-};
-
-
 
 float SampleShadow(float3 worldPos, float3 normal)
 {
-    // ShadowsEnabled is uniform for the whole draw call. Avoid all nine
+    // ShadowsEnabled is uniform for the whole draw call. Avoid all four
     // shadow-map samples when this material is rendered without shadows.
     if (ShadowsEnabled < 0.5)
         return 1.0;
@@ -321,7 +271,6 @@ VertexShaderOutput BuildMaterialVertex(float4 localPosition, float3 localNormal,
     output.WorldPosition = worldPosition.xyz;
     output.Normal = normalize(mul(localNormal, (float3x3)World));
     output.TextureCoordinate = textureCoordinate;
-    output.ViewDirection = normalize(EyePosition - worldPosition.xyz);
     return output;
 }
 
@@ -340,34 +289,6 @@ VertexShaderOutput MainVS_Skinned(in VertexShaderInputSkinned input)
     return BuildMaterialVertex(localPosition, localNormal, input.TextureCoordinate);
 }
 #endif
-
-VertexShaderOutputFast BuildMaterialVertexFast(float4 localPosition, float3 localNormal, float2 textureCoordinate)
-{
-    VertexShaderOutputFast output = (VertexShaderOutputFast)0;
-    float4 worldPosition = mul(localPosition, World);
-    output.Position = mul(localPosition, WorldViewProjection);
-    output.WorldPosition = worldPosition.xyz;
-    output.Normal = normalize(mul(localNormal, (float3x3)World));
-    output.TextureCoordinate = textureCoordinate;
-    return output;
-}
-
-VertexShaderOutputFast MainVS_Fast(in VertexShaderInput input)
-{
-    return BuildMaterialVertexFast(input.Position, input.Normal, input.TextureCoordinate);
-}
-
-#if !OPENGL
-VertexShaderOutputFast MainVS_FastSkinned(in VertexShaderInputSkinned input)
-{
-    int positionBoneIndex = min(max((int)input.BoneIndices.x, 0), 255);
-    int normalBoneIndex = min(max((int)input.BoneIndices.y, 0), 255);
-    float4 localPosition = mul(float4(input.Position, 1.0), LoadBone(positionBoneIndex));
-    float3 localNormal = mul(input.Normal, (float3x3)LoadBone(normalBoneIndex));
-    return BuildMaterialVertexFast(localPosition, localNormal, input.TextureCoordinate);
-}
-#endif
-
 
 // ---------------------------------------------------------------------------
 // Port of SourceMain5.2 RenderPartObjectEffect (ZzzObject.cpp) and the chrome
@@ -413,8 +334,8 @@ UNIFORM_DEFAULT(float, ChromeOverlayAlpha, 1.0); // output alpha for alpha-blend
 
 float4 ShadeOverlay(float3 normal, float2 uv, float mode)
 {
-    float wave = frac(Time * 0.1);
-    float wave2 = frac(Time * 0.2) * 1.2 - 0.4;
+    float wave = ItemMotion.x;
+    float wave2 = ItemMotion.y;
     float3 rgb;
     if (mode < 1.5)
     {
@@ -443,14 +364,14 @@ float4 ShadeOverlay(float3 normal, float2 uv, float mode)
     else if (mode < 6.5)
     {
         // RENDER_CHROME4 (Chrome02, animated light vector).
-        float3 l4 = float3(cos(Time), sin(Time * 2.0), 1.0);
+        float3 l4 = float3(ItemMotion.zw, 1.0);
         float d4 = dot(normal, l4);
         rgb = tex2D(Chrome02Sampler, float2(d4 + normal.y * 0.5 + l4.y * 3.0, 1.0 - d4 - (normal.z * 0.5 + wave * 3.0))).rgb;
     }
     else
     {
         // RENDER_CHROME5 (Chrome02, stronger distortion).
-        float3 l5 = float3(cos(Time), sin(Time * 2.0), 1.0);
+        float3 l5 = float3(ItemMotion.zw, 1.0);
         float d5 = dot(normal, l5);
         rgb = tex2D(Chrome02Sampler, float2(d5 + normal.y * 3.0 + l5.y * 5.0, 1.0 - d5 - (normal.z * 2.5 + wave))).rgb;
     }
@@ -481,32 +402,32 @@ float3 ComputeItemLight(float3 worldPos, float3 normal)
     float3 light = AmbientLight * shadowFactor + SunColor * (ndotl * SunStrength);
     float shadowTerm = SampleShadow(worldPos, normal);
     light *= lerp(1.0 - ShadowStrength, 1.0, shadowTerm);
-    light += RimLight(worldPos, normal);
     return light;
 }
 
 // Item shading for an already sampled, alpha-tested diffuse colour. The parameters are uniforms for single
 // items and per-vertex data for merged player meshes (BasicColorDrawing_CompositeSkinned).
 float4 ShadeItemCore(float4 diffuse, float3 worldPos, float3 normal, float itemOptionsValue,
-                     bool isExcellent, bool isAncient, float3 chromeColor, float4 chrome2Tint, float3 ancientColor)
+                     bool isExcellent, bool isAncient, float3 chromeColor, float4 chrome2Tint, float3 ancientColor, bool upgradeOnly)
 {
 
     float itemOptions = max(0.0, itemOptionsValue);
     float level = itemOptions - floor(itemOptions * (1.0 / 16.0)) * 16.0;
 
-    float3 light = ComputeItemLight(worldPos, normal);
-    float wave = frac(Time * 0.1);          // (WorldTime % 10000) * 0.0001
-    float wave2 = frac(Time * 0.2) * 1.2 - 0.4; // (WorldTime % 5000) * 0.00024 - 0.4
+    float3 rim = RimLight(worldPos, normal);
+    float3 light = ComputeItemLight(worldPos, normal) + rim;
+    float wave = ItemMotion.x;          // (WorldTime % 10000) * 0.0001
+    float wave2 = ItemMotion.y; // (WorldTime % 5000) * 0.00024 - 0.4
 
     float lowChromeMode = floor(itemOptions * (1.0 / 32.0)) - floor(itemOptions * (1.0 / 128.0)) * 4.0;
 
     float3 rgb;
-    if (level < 3.0)
+    if (!upgradeOnly && level < 3.0)
     {
         rgb = diffuse.rgb * light;
         if (lowChromeMode > 0.5)
         {
-            float3 l4 = float3(cos(Time), sin(Time * 2.0), 1.0);
+            float3 l4 = float3(ItemMotion.zw, 1.0);
             float d4 = dot(normal, l4);
             float2 uv4 = float2(d4 + normal.y * 0.5 + l4.y * 3.0, 1.0 - d4 - (normal.z * 0.5 + wave * 3.0));
             rgb += tex2D(Chrome02Sampler, uv4).rgb * light;          // RENDER_CHROME4
@@ -521,14 +442,14 @@ float4 ShadeItemCore(float4 diffuse, float3 worldPos, float3 normal, float itemO
             }
         }
     }
-    else if (level < 5.0)
+    else if (!upgradeOnly && level < 5.0)
     {
-        float lum = sin(Time * 4.0) * 0.15 + 0.6;
+        float lum = ItemPulse.x;
         rgb = diffuse.rgb * light * float3(lum, lum * 0.6, lum * 0.6);
     }
-    else if (level < 7.0)
+    else if (!upgradeOnly && level < 7.0)
     {
-        float lum = sin(Time * 4.0) * 0.15 + 0.6;
+        float lum = ItemPulse.x;
         rgb = diffuse.rgb * light * float3(lum * 0.5, lum * 0.7, lum);
     }
     else
@@ -553,7 +474,7 @@ float4 ShadeItemCore(float4 diffuse, float3 worldPos, float3 normal, float itemO
             float2 uv2;
             if (level >= 13.0)
             {
-                float3 l = float3(cos(Time), sin(Time * 2.0), 1.0);
+                float3 l = float3(ItemMotion.zw, 1.0);
                 float d = dot(normal, l);
                 uv2 = float2(d + normal.y * 0.5 + l.y * 3.0,
                              1.0 - d - (normal.z * 0.5 + wave * 3.0));
@@ -570,42 +491,50 @@ float4 ShadeItemCore(float4 diffuse, float3 worldPos, float3 normal, float itemO
 
     if (isExcellent)
     {
-        float e = sin(Time * 2.0) * 0.5 + 0.5;
+        float e = ItemPulse.y;
         rgb += diffuse.rgb * float3(e, e * 0.3, 1.0 - e);
     }
     else if (isAncient)
     {
-        float a = max(0.0, sin(Time) * 0.5 + 0.4);
+        float a = ItemPulse.z;
         float d = dot(normal, LegacyLightVector);
         rgb += tex2D(Chrome02Sampler, float2(d, 1.0 - d)).rgb * ancientColor * a;
     }
 
-    rgb += RimLight(worldPos, normal) * 0.3; // dark armour textures still get a visible edge
+    rgb += rim * 0.3; // dark armour textures still get a visible edge
     return float4(ApplyWorldFog(rgb, worldPos), diffuse.a * Alpha);
 }
 
 float4 ShadeItem(float3 worldPos, float3 normal, float2 uv)
 {
     float overlayMode = (float)ChromeOverlayMode;
+    float4 result;
     if (overlayMode > 0.5)
     {
         // Overlay passes are added on top of the fogged body: fade them out with the fog.
         float4 overlay = ShadeOverlay(normal, uv, overlayMode);
-        overlay.rgb *= 1.0 - WorldFogFactor(worldPos);
-        return overlay;
+        [branch] if (FogEnabled > 0.0)
+            overlay.rgb *= 1.0 - saturate((length(worldPos - FogCameraPosition) - FogStart) /
+                                         max(FogEnd - FogStart, 1.0)) * FogEnabled;
+        result = overlay;
     }
-
-    float4 diffuse = tex2D(DiffuseSampler, uv);
-    if (diffuse.a < 0.1)
-        discard;
-
-    return ShadeItemCore(diffuse, worldPos, normal, (float)ItemOptions, IsExcellent == true, IsAncient == true,
-                         ItemChromeColor, ItemChrome2Tint, ItemAncientColor);
+    else
+    {
+        float4 diffuse = tex2D(DiffuseSampler, uv);
+        clip(diffuse.a - 0.1);
+        result = ShadeItemCore(diffuse, worldPos, normal, (float)ItemOptions, IsExcellent == true, IsAncient == true,
+                               ItemChromeColor, ItemChrome2Tint, ItemAncientColor, false);
+    }
+    return result;
 }
 
-float4 MainPS_UpgradeFast(VertexShaderOutputFast input) : PS_COLOR
+float4 MainPS_UpgradeFast(VertexShaderOutput input) : PS_COLOR
 {
-    return ShadeItem(input.WorldPosition, normalize(input.Normal), input.TextureCoordinate);
+    // Ordinary +7..+15 items, with no separate overlay or excellent/ancient glow.
+    float4 diffuse = tex2D(DiffuseSampler, input.TextureCoordinate);
+    clip(diffuse.a - 0.1);
+    return ShadeItemCore(diffuse, input.WorldPosition, normalize(input.Normal), (float)ItemOptions,
+                         false, false, ItemChromeColor, ItemChrome2Tint, ItemAncientColor, true);
 }
 
 float4 MainPS(VertexShaderOutput input) : PS_COLOR
@@ -661,7 +590,7 @@ float4 EquipmentInstancePS(EquipmentInstanceOutput input) : PS_COLOR
         discard;
 
     return ShadeItemCore(diffuse, input.WorldPosition, normalize(input.Normal), input.Options.x,
-                         input.Options.y > 0.5, input.Options.z > 0.5, ItemChromeColor, ItemChrome2Tint, ItemAncientColor);
+                         input.Options.y > 0.5, input.Options.z > 0.5, ItemChromeColor, ItemChrome2Tint, ItemAncientColor, false);
 }
 
 technique BasicColorDrawing_SkinnedEquipmentInstanced
@@ -757,7 +686,7 @@ float4 MainPS_Composite(VertexShaderOutputComposite input) : PS_COLOR
     int part = min(max((int)(input.ItemData.w + 0.5), 0), 15);
     return ShadeItemCore(diffuse, input.WorldPosition, normalize(input.Normal), input.ItemData.x,
                          input.ItemData.y > 0.5, input.ItemData.z > 0.5,
-                         PartChromeColor[part].xyz, PartChrome2Tint[part], PartAncientColor[part].xyz);
+                         PartChromeColor[part].xyz, PartChrome2Tint[part], PartAncientColor[part].xyz, false);
 }
 
 technique BasicColorDrawing_CompositeSkinned
@@ -774,7 +703,7 @@ technique BasicColorDrawing_UpgradeFast
 {
     pass P0
     {
-        VertexShader = compile VS_SHADERMODEL MainVS_Fast();
+        VertexShader = compile VS_SHADERMODEL MainVS();
         PixelShader = compile PS_SHADERMODEL MainPS_UpgradeFast();
     }
 }
@@ -784,7 +713,7 @@ technique BasicColorDrawing_UpgradeFast_Skinned
 {
     pass P0
     {
-        VertexShader = compile VS_SHADERMODEL MainVS_FastSkinned();
+        VertexShader = compile VS_SHADERMODEL MainVS_Skinned();
         PixelShader = compile PS_SHADERMODEL MainPS_UpgradeFast();
     }
 }
