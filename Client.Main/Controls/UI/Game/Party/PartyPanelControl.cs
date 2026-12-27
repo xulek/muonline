@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Threading.Tasks;
 using Client.Main.Core.Client;
 using Client.Main.Controls.UI.Game.Common;
@@ -85,12 +86,14 @@ namespace Client.Main.Controls.UI.Game.Party
             _logger.LogDebug("Party not empty, showing panel.");
             int currentY = 0;
             int row = 0;
+            // OpenMU places the party master in slot zero, including after a transfer.
+            bool isLeader = members.Any(m => m.Index == 0 && IsCurrentPlayer(m));
             foreach (var member in members)
             {
                 bool create = row >= Controls.Count;
                 var memberControl = create ? new PartyMemberControl() : (PartyMemberControl)Controls[row];
                 memberControl.Y = currentY;
-                memberControl.UpdateData(member, IsCurrentPlayer(member));
+                memberControl.UpdateData(member, IsCurrentPlayer(member), isLeader);
                 if (create)
                 {
                     Controls.Add(memberControl);
@@ -99,6 +102,18 @@ namespace Client.Main.Controls.UI.Game.Party
                 currentY += memberControl.ViewSize.Y + VerticalSpacing;
                 row++;
             }
+        }
+
+        internal void RequestRemoval(PartyMemberInfo member)
+        {
+            // A roster refresh may have reassigned a slot while the button was pressed.
+            var members = _partyManager?.GetPartyMembers();
+            if (members == null || members.Count < 2 ||
+                !members.Any(m => m.Index == member.Index && m.Name == member.Name) ||
+                (!IsCurrentPlayer(member) && !members.Any(m => m.Index == 0 && IsCurrentPlayer(m))))
+                return;
+
+            _ = MuGame.Network?.GetCharacterService()?.SendPartyKickRequestAsync(member.Index);
         }
 
         private bool IsCurrentPlayer(PartyMemberInfo member)

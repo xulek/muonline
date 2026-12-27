@@ -8,7 +8,7 @@ namespace Client.Main.Core.Client
 {
     /// <summary>
     /// Client state of the Season 6 quest system (C1 F6), filled by QuestHandler on the main thread.
-    /// The client does not load the quest text files, so quests are known by group and number only.
+    /// Identifiers remain stable even when optional local dialogue is missing.
     /// </summary>
     public sealed class QuestLog
     {
@@ -21,7 +21,7 @@ namespace Client.Main.Core.Client
         }
 
         /// <summary>RewardId: item type (group &lt;&lt; 9 | number) for item rewards.</summary>
-        public readonly record struct Reward(RewardType Type, ushort RewardId, uint Count);
+        public readonly record struct Reward(RewardType Type, ushort RewardId, uint Count, byte[]? ItemData = null);
 
         public sealed record Quest(QuestId Id, IReadOnlyList<Condition> Conditions, IReadOnlyList<Reward> Rewards)
         {

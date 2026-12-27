@@ -111,6 +111,10 @@ namespace Client.Main.Controls.UI.Game.Trade
         private static TradeControl _instance;
 
         private readonly List<InventoryItem> _partnerItems = new();
+        private readonly List<InventoryItem> _rememberedOffers = new();
+        private readonly HashSet<InventoryItem> _changedOffers = new();
+        private bool _confirmChangedOffer;
+        private long _reviewStarted;
         private readonly List<InventoryItem> _myItems = new();
         private InventoryItem[,] _partnerGrid = new InventoryItem[TRADE_COLUMNS, TRADE_ROWS];
         private InventoryItem[,] _myGrid = new InventoryItem[TRADE_COLUMNS, TRADE_ROWS];
@@ -415,6 +419,8 @@ namespace Client.Main.Controls.UI.Game.Trade
             bool leftJustReleased = !leftPressed && MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Pressed;
 
             UpdateChromeHover(mousePos);
+            if (leftJustPressed && !_tradeButtonHovered)
+                _confirmChangedOffer = false;
 
             // Click outside money input commits it before other interactions (e.g. accept/cancel).
             if (_isMoneyInputActive && leftJustPressed && !_moneyInputHovered)
@@ -836,7 +842,7 @@ namespace Client.Main.Controls.UI.Game.Trade
             {
                 TradeButtonStateChanged.TradeButtonState.Red => Theme.Danger,
                 TradeButtonStateChanged.TradeButtonState.Checked => Theme.Success,
-                _ => Theme.BgMid
+                _ => _confirmChangedOffer ? Theme.Danger : Theme.BgMid
             };
 
             Color borderColor = _myButtonState switch
@@ -861,6 +867,8 @@ namespace Client.Main.Controls.UI.Game.Trade
                 TradeButtonStateChanged.TradeButtonState.Red =>
                     $"CHANGED ({Math.Max(1, GetRemainingSeconds(_myLockEndTime))}s)",
                 TradeButtonStateChanged.TradeButtonState.Checked => "ACCEPTED",
+                _ when _confirmChangedOffer => "CONFIRM CHANGED OFFER",
+                _ when _changedOffers.Count > 0 => "REVIEW CHANGED ITEMS",
                 _ => "TRADE",
             };
             float scale = 0.45f;
@@ -1023,6 +1031,8 @@ namespace Client.Main.Controls.UI.Game.Trade
                                               Theme.TextGray,
                                        new Color(0, 0, 0, 180));
                 }
+                if (_changedOffers.Contains(item))
+                    UiDrawHelper.DrawBorder(spriteBatch, rect, Theme.Danger, 3);
             }
         }
 
@@ -1481,6 +1491,7 @@ namespace Client.Main.Controls.UI.Game.Trade
                 if (_characterState?.IsTradeActive != true) return;
                 _partnerMoney = _characterState.TradePartnerMoney;
                 _myMoney = _characterState.MyTradeMoney;
+                _confirmChangedOffer = false;
             });
         }
 
@@ -1547,6 +1558,8 @@ namespace Client.Main.Controls.UI.Game.Trade
                 PlaceItemOnGrid(_partnerGrid, item, item.GridPosition);
             }
 
+            ComparePartnerOffer();
+
             // Refresh my items
             _myItems.Clear();
             var myItems = _characterState.GetMyTradeItems();
@@ -1583,8 +1596,68 @@ namespace Client.Main.Controls.UI.Game.Trade
             }
         }
 
+        // Match unchanged duplicates first, independently of slot order. Remember offers
+        // across removal/re-add so a replacement in another slot still triggers review.
+        private void ComparePartnerOffer()
+        {
+            _confirmChangedOffer = false;
+            _changedOffers.Clear();
+            var unmatched = new List<InventoryItem>(_rememberedOffers);
+            var replacements = new List<InventoryItem>();
+            foreach (var item in _partnerItems)
+            {
+                int match = unmatched.FindIndex(old => old.RawData.AsSpan().SequenceEqual(item.RawData));
+                if (match >= 0)
+                    unmatched.RemoveAt(match);
+                else
+                    replacements.Add(item);
+            }
+
+            foreach (var item in replacements)
+            {
+                var previous = unmatched.Find(old => SameItemType(old, item));
+                if (previous != null)
+                {
+                    unmatched.Remove(previous);
+                    if (!IsSimpleUpgrade(previous, item))
+                    {
+                        _changedOffers.Add(item);
+                        continue;
+                    }
+                    _rememberedOffers.Remove(previous);
+                }
+                _rememberedOffers.Add(item);
+            }
+        }
+
+        private static bool SameItemType(InventoryItem a, InventoryItem b) =>
+            ItemDatabase.TryGetItemGroupAndNumber(a.RawData, out var group, out var number) &&
+            ItemDatabase.TryGetItemGroupAndNumber(b.RawData, out var otherGroup, out var otherNumber) &&
+            group == otherGroup && number == otherNumber;
+
+        private static bool IsSimpleUpgrade(InventoryItem old, InventoryItem current)
+        {
+            if (current.Details.Level < old.Details.Level || current.Durability < old.Durability)
+                return false;
+
+            // Only ignore level and durability/stack size. Changed luck, skill, sockets,
+            // ancient, excellent and unknown option data must all be reviewed.
+            var a = old.RawData;
+            var b = current.RawData;
+            if (a.Length != b.Length || a.Length < 4)
+                return false;
+            if (ItemDataParser.TryParseExtendedItemData(a, out _))
+                return ItemDataParser.TryParseExtendedItemData(b, out _) &&
+                    a.AsSpan(0, 2).SequenceEqual(b.AsSpan(0, 2)) && a.AsSpan(4).SequenceEqual(b.AsSpan(4));
+            return !ItemDataParser.TryParseExtendedItemData(b, out _) &&
+                ((a[1] ^ b[1]) & 0x87) == 0 && a.AsSpan(3).SequenceEqual(b.AsSpan(3));
+        }
+
         private void ClearTradeData()
         {
+            _rememberedOffers.Clear();
+            _changedOffers.Clear();
+            _confirmChangedOffer = false;
             _partnerName = string.Empty;
             _partnerLevel = 0;
             _partnerGuild = string.Empty;
@@ -1778,6 +1851,29 @@ namespace Client.Main.Controls.UI.Game.Trade
                 return;
             }
 
+            // Do not accept a replacement while its UI refresh is still queued.
+            if (accept)
+            {
+                var current = _characterState.GetPartnerTradeItems();
+                if (current.Count != _partnerItems.Count || _partnerMoney != _characterState.TradePartnerMoney ||
+                    _partnerItems.Exists(item => !current.TryGetValue((byte)(item.GridPosition.Y * TRADE_COLUMNS + item.GridPosition.X), out var data) ||
+                        !item.RawData.AsSpan().SequenceEqual(data)))
+                {
+                    _confirmChangedOffer = false;
+                    return;
+                }
+            }
+            // A second click only confirms the same offer. Any item or Zen update disarms it.
+            if (accept && _changedOffers.Count > 0 && !_confirmChangedOffer)
+            {
+                _confirmChangedOffer = true;
+                _reviewStarted = Environment.TickCount64;
+                return;
+            }
+            // A double tap on Review must never double as consent.
+            if (accept && _confirmChangedOffer && Environment.TickCount64 - _reviewStarted < 500)
+                return;
+            _confirmChangedOffer = false;
             ApplyMyButtonState(
                 accept ? TradeButtonStateChanged.TradeButtonState.Checked : TradeButtonStateChanged.TradeButtonState.Unchecked,
                 true);

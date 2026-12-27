@@ -521,7 +521,12 @@ namespace Client.Main.Core.Client
 
         /// <summary>PetInfoResponse (0xA9): Dark Horse / Dark Raven level, experience and health of an item.</summary>
         public void SetPetInfo(byte storage, byte slot, byte level, uint experience, byte health)
-            => _petInfos[(storage, slot)] = (level, experience, health);
+        {
+            // OpenMU announces a level-up under InventoryPetSlot, but the equipped
+            // item still occupies the same inventory slot as a normal A9 response.
+            if (storage == 0xFE) storage = 0;
+            _petInfos[(storage, slot)] = (level, experience, health);
+        }
 
         public bool TryGetPetInfo(byte storage, byte slot, out (byte Level, uint Experience, byte Health) info)
             => _petInfos.TryGetValue((storage, slot), out info);
@@ -536,6 +541,13 @@ namespace Client.Main.Core.Client
             return true;
         }
 
+        // The server identifies pet details by slot, not by the individual pet.
+        private void InvalidateInventoryPet(byte slot)
+        {
+            _petInfos.TryRemove((0, slot), out _);
+            _petInfoRequests.TryRemove((0, slot), out _);
+        }
+
 #nullable enable annotations
         /// <summary>Key configuration stored on the server (0xF3/0x30), null until received.</summary>
         public KeyConfiguration? ServerKeyConfiguration { get; private set; }
@@ -548,6 +560,7 @@ namespace Client.Main.Core.Client
             KeyConfigurationReceived?.Invoke(configuration);
         }
 
+        internal volatile ushort[] PlayerShopCurrencies = Array.Empty<ushort>();
         public bool IsPlayerShopOpen { get; private set; }
         public event Action<bool> PlayerShopOpenChanged;
 
@@ -636,11 +649,16 @@ namespace Client.Main.Core.Client
             }
         }
 
+        // The 0.11.0 packet library predates David's two Season 6 storage names.
+        internal const ItemStorageKind LuckyItemTrade = (ItemStorageKind)15;
+        internal const ItemStorageKind LuckyItemRefinery = (ItemStorageKind)16;
+
         private static bool IsStorageSlot(ItemStorageKind storage, byte slot) => storage switch
         {
             ItemStorageKind.Inventory => slot < 204,
             ItemStorageKind.PlayerShop => slot is >= 204 and < 236,
             ItemStorageKind.Vault => slot < 240, // two 8 x 15 grids on an extended account
+            LuckyItemTrade or LuckyItemRefinery => slot < 32,
             _ => System.Enum.IsDefined(storage) && slot < 32 // trade and crafting share an 8 x 4 grid
         };
 
@@ -680,6 +698,9 @@ namespace Client.Main.Core.Client
                     if (source != destination || move.From != move.To)
                         source.TryRemove(move.From, out _);
                     destination[move.To] = data;
+                    // This path bypasses the inventory setters. Slots may now refer to different pets.
+                    if (source == _inventoryItems) InvalidateInventoryPet(move.From);
+                    if (destination == _inventoryItems) InvalidateInventoryPet(move.To);
                     if (source == _inventoryItems && _itemExpirations.TryRemove(move.From, out var expiration) &&
                         destination == _inventoryItems)
                         _itemExpirations[move.To] = expiration;
@@ -741,6 +762,7 @@ namespace Client.Main.Core.Client
             IsInGame = false;
             ResetInventoryMoves();
             PlayerShopTitles.Clear();
+            PlayerShopCurrencies = Array.Empty<ushort>();
             _petInfos.Clear();
             _petInfoRequests.Clear();
             SummonHealthPercent = null;
@@ -1246,6 +1268,29 @@ namespace Client.Main.Core.Client
             }
         }
 
+        // AA/07 initializes participants as well as spectators. Watching must not enable PvP targeting.
+        public bool IsDuelSpectator
+        {
+            get
+            {
+                lock (_duelLock)
+                {
+                    return _currentDuelChannel >= 0 && !_isDuelActive &&
+                           _duelPlayers[0].Id != NormalizeDuelObjectId(Id) &&
+                           _duelPlayers[1].Id != NormalizeDuelObjectId(Id);
+                }
+            }
+        }
+
+        public (bool Running, bool Joinable, string First, string Second) GetDuelChannel(int index)
+        {
+            lock (_duelLock)
+            {
+                var room = _duelChannels[index];
+                return (room.Enabled, room.Joinable, room.Player1Name, room.Player2Name);
+            }
+        }
+
         public void SetDuelChannel(int channelIndex, bool enabled, bool joinable, string player1Name, string player2Name)
         {
             if (channelIndex < 0 || channelIndex >= _duelChannels.Length)
@@ -1469,6 +1514,8 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void UpdateMap(ushort mapId)
         {
+            if (MapId == 64 && mapId != MapId && IsDuelSpectator)
+                EnableDuel(false);
             MapId = mapId;
             _logger.LogInformation("Character map changed to ID: {MapId}", mapId);
         }
@@ -1786,6 +1833,8 @@ namespace Client.Main.Core.Client
 
                 price = clear ? null : _pendingPlayerShopPrice;
                 _pendingPlayerShopPrice = null;
+                _petInfos.Clear();
+                _petInfoRequests.Clear();
                 _inventoryItems = items;
                 ClearItemExpirations();
                 _pendingMove = null;
@@ -1811,7 +1860,10 @@ namespace Client.Main.Core.Client
         public void AddOrUpdateInventoryItem(byte slot, byte[] itemData)
         {
             lock (_playerShopMoveLock)
+            {
+                InvalidateInventoryPet(slot);
                 _inventoryItems[slot] = itemData;
+            }
             InventoryChanged?.Invoke();
             if (slot < 12) // equipment slots 0..11
             {
@@ -1838,6 +1890,7 @@ namespace Client.Main.Core.Client
             {
                 removed = _inventoryItems.TryRemove(slot, out _);
                 _itemExpirations.TryRemove(slot, out _);
+                InvalidateInventoryPet(slot);
             }
             if (removed)
             {
@@ -2028,6 +2081,26 @@ namespace Client.Main.Core.Client
             _lastLocalSkillCastAt = DateTime.UtcNow;
         }
 
+        // The confirmation may outlive the buff or its original slot.
+        internal ushort GetCancelSkill(ActiveBuffState buff)
+        {
+            if (buff == null || Id == 0xFFFF || buff.PlayerIdMasked != (Id & 0x7FFF) ||
+                !_activeBuffs.TryGetValue((buff.EffectId, buff.PlayerIdMasked), out var active) ||
+                !ReferenceEquals(active, buff))
+                return 0;
+
+            ushort skillId = buff.EffectId switch
+            {
+                6 when FindSkill(77) != null => 77,
+                6 => 441,
+                82 => 233,
+                138 => 380,
+                139 => 383,
+                _ => 0
+            };
+            return skillId != 0 && FindSkill(skillId) != null ? skillId : (ushort)0;
+        }
+
         /// <summary>
         /// Adds or activates a buff/effect.
         /// </summary>
@@ -2057,7 +2130,7 @@ namespace Client.Main.Core.Client
                 PlayerIdMasked = maskedId,
                 ActivatedAt = activatedAt,
                 Name = string.IsNullOrEmpty(name) ? definition.Name : name,
-                ValueText = definition.ValueText,
+                ValueText = BuffDefinitionRegistry.Describe(definition, heroCast, this),
                 Duration = effectiveDuration,
                 ExpiresAt = effectiveDuration.HasValue ? activatedAt + effectiveDuration.Value : null,
                 DurationFromServer = duration.HasValue
@@ -2130,6 +2203,8 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void ClearActiveBuffs()
         {
+            _lastLocalSkillCastId = 0;
+            _lastLocalSkillCastAt = DateTime.MinValue;
             _activeBuffs.Clear();
             ActiveBuffsChanged?.Invoke();
             _logger.LogDebug("All active buffs cleared.");

@@ -80,6 +80,7 @@ namespace Client.Main.Controls.UI
         public bool IsFrameVisible => _showFrame; // Read-only public accessor
         public bool IsSysMsgVisible => _isSysMsgVisible; // Read-only public accessor
         public bool IsChatLogVisible => _isChatLogVisible; // Read-only public accessor
+        public bool IsWhisperLocked { get; internal set; }
 
         // --- Constructor ---
         public ChatLogWindow(int width = CHATLOG_WIDTH)

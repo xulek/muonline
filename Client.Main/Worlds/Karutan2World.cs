@@ -2,6 +2,7 @@ using Client.Main.Controls;
 using Client.Main.Controllers;
 using Client.Main.Core.Utilities;
 using Client.Main.Objects.Worlds.Events;
+using Client.Main.Objects.Worlds.Karutan;
 using Microsoft.Xna.Framework;
 using System;
 using System.Collections.Generic;
@@ -22,6 +23,12 @@ namespace Client.Main.Worlds
 
         }
 
+        protected override void CreateMapTileObjects()
+        {
+            base.CreateMapTileObjects();
+            KarutanEffects.Register(MapTileObjects);
+        }
+
         public override async Task Load()
         {
             // SourceMain RenderOutSides WD_80/81KARUTAN: single sand02.jpg layer,
@@ -37,6 +44,7 @@ namespace Client.Main.Worlds
                     Blend = ScrollingSmokeOverlay.LayerBlend.Additive
                 });
             await _sandOverlay.Load();
+            Objects.Add(new KarutanEffects());
 
             await base.Load();
         }

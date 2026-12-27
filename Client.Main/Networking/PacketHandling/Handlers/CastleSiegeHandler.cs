@@ -491,11 +491,13 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             if (!HasLength(packet, 8, "guild command")) return Task.CompletedTask;
             var s = packet.Span;
-            string command = s[7] switch { 0 => "Attack", 1 => "Defend", _ => "Wait" };
-            string text = $"Command (group {s[4] + 1}): {command} at {s[5]}, {s[6]}";
+            byte group = s[4], x = s[5], y = s[6], order = s[7];
+            if (group >= 7 || order > 2) return Task.CompletedTask;
+            string command = order switch { 0 => "Attack", 1 => "Defend", _ => "Wait" };
+            string text = $"Command (group {group + 1}): {command} at {x}, {y}";
             Run(() =>
             {
-                _siege.SetCommand(text);
+                _siege.SetCommand(group, x, y, order, text);
                 Chat(text);
             });
             return Task.CompletedTask;

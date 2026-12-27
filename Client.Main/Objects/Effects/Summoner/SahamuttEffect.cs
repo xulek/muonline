@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Threading.Tasks;
+using Client.Main.Content;
 using Client.Main.Controllers;
 using Client.Main.Core.Utilities;
 using Client.Main.Graphics;
@@ -22,8 +23,7 @@ namespace Client.Main.Objects.Effects.Summoner
     /// fire    ZzzEffectParticle.cpp:293 (sub 2: LifeTime rand%12+8, Scale (rand%30+20)*0.01*Scale, Rotation rand%360,
     ///         Gravity (rand%15+15)*0.01), 4344 (Scale -= (rand%20+10)*0.004F, Z += Gravity*25F), 9094 default sprite
     /// render  ZzzObject.cpp:1716 RenderBody(RENDER_TEXTURE, Alpha) with BodyLight terrain + (1,1,1).
-    /// Not ported: the second RenderBody(RENDER_BRIGHT | RENDER_CHROME7) pass (needs a CHROME7 overlay mode with the stale
-    /// sahaffur.tga binding), SetAction animation blending.
+    ///         Second additive CHROME7 pass uses sahaffur.tga explicitly. SetAction animation blending is not ported.
     /// </summary>
     internal sealed class SahamuttEffect : SummonBookEffectBase
     {
@@ -86,6 +86,7 @@ namespace Client.Main.Objects.Effects.Summoner
             if (_model != null)
             {
                 _model.UseNormalBlend();
+                _model.Chrome7Texture = await TextureLoader.Instance.PrepareAndGetTexture("Skill/sahaffur.tga");
                 _model.AnimationSpeed = 0f;
             }
         }
@@ -276,6 +277,8 @@ namespace Client.Main.Objects.Effects.Summoner
                 _model.CurrentAction = _action;
                 _model.SetAnimationTime(_frame);
                 _model.Update(LastGameTime);
+                _model.ChromeBrightPass = _model.Chrome7Texture is { IsDisposed: false };
+                _model.Chrome7Offset = (float)(LastGameTime.TotalGameTime.TotalSeconds * 0.06 % 1.0);
                 Vector3 light = (World?.Terrain?.EvaluateTerrainLight(_position.X, _position.Y) ?? Vector3.Zero) + Vector3.One;
                 _model.DrawInstance(_position, new Vector3(0f, 0f, MathHelper.ToRadians(_yaw)), _scale, light, 1f,
                     MathF.Round(MathF.Min(_alpha, 1f) * 50f) / 50f);

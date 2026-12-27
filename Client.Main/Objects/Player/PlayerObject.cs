@@ -25,6 +25,7 @@ using Client.Main.Graphics;
 using Client.Main.Helpers;
 using Client.Main.Objects.Vehicle;
 using Client.Main.Objects.Effects;
+using Client.Main.Objects.Effects.Cloth;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Scenes;
 using GameDirection = Client.Main.Models.Direction;
@@ -56,6 +57,18 @@ namespace Client.Main.Objects.Player
         internal bool IsCloaked => MuGame.Network?.GetBuffManager()?.HasBuff(
             (ushort)(NetworkId & 0x7FFF), BuffEffectId.Invisible) == true;
         private readonly PlayerWeaponBlur _weaponBlur;
+        private DarkLordCloth _lordCloth;
+
+        internal float ClothTimeStep
+        {
+            get
+            {
+                var buffs = MuGame.Network?.GetBuffManager();
+                ushort id = (ushort)(NetworkId & 0x7FFF);
+                return buffs != null && (buffs.HasBuff(id, BuffEffectId.Stun) || buffs.HasBuff(id, BuffEffectId.Sleep))
+                    ? 0f : 0.005f;
+            }
+        }
         public WeaponObject Weapon2 { get; private set; }
         public WingObject EquippedWings { get; private set; }
         public FlyingHelperObject EquippedHelper { get; private set; }
@@ -66,6 +79,7 @@ namespace Client.Main.Objects.Player
         internal const int LeftHandBoneIndex = 33;
         internal const int RightHandBoneIndex = 42;
         private const int BackWeaponBoneIndex = 47; // Same anchor used by wings
+        private BloodCastleWeapon _bloodCastleWeapon;
         private const short WingOfStormIndex = 36;
         private const short WingOfRuinIndex = 39;
         private string _helmModelPath;
@@ -1623,6 +1637,7 @@ namespace Client.Main.Objects.Player
                 UpdateHeadRotationTowardsCursor();
             }
 
+            UpdateBloodCastleWeapon();
             UpdateEquipmentAnimationStride();
             base.Update(gameTime); // movement, camera for main walker, etc.
 
@@ -1635,7 +1650,7 @@ namespace Client.Main.Objects.Player
 
             if (World is not WalkableWorldControl world)
             {
-                EquippedWings?.UpdateCapePhysics(gameTime);
+                UpdatePlayerCloth(gameTime);
                 return;
             }
 
@@ -1645,12 +1660,57 @@ namespace Client.Main.Objects.Player
                 UpdateRemotePlayer(world, gameTime);
 
             UpdateWingAnimationSpeed();
+            UpdatePlayerCloth(gameTime);
+        }
+
+        private void UpdatePlayerCloth(GameTime gameTime)
+        {
             EquippedWings?.UpdateCapePhysics(gameTime);
+
+            // Hair belongs to the class, even with an empty wing slot.
+            if (!IsDarkLordClass(CharacterClass) || World is null or Client.Main.Worlds.ChaosCastleEventWorldBase)
+            {
+                _lordCloth?.Dispose();
+                _lordCloth = null;
+                return;
+            }
+
+            if (!Visible || IsCloaked || TotalAlpha <= 0.001f || GetBoneTransforms() is not { Length: > 20 })
+                return;
+
+            (_lordCloth ??= new DarkLordCloth()).Update(this);
         }
 
         public override void Draw(GameTime gameTime)
         {
             base.Draw(gameTime);
+        }
+
+        private void UpdateBloodCastleWeapon()
+        {
+            byte weapon = World is WalkableWorldControl { BloodCastleCarrier: { } carrier } &&
+                          carrier.Id == (NetworkId & 0x7FFF)
+                ? carrier.Weapon : (byte)0;
+
+            if (_bloodCastleWeapon != null && _bloodCastleWeapon.Weapon != weapon)
+            {
+                _bloodCastleWeapon.Hidden = true;
+                _bloodCastleWeapon.Dispose();
+                _bloodCastleWeapon = null;
+            }
+
+            if (weapon == 0)
+                return;
+
+            if (_bloodCastleWeapon == null)
+            {
+                _bloodCastleWeapon = new BloodCastleWeapon(weapon) { ParentBoneLink = BackWeaponBoneIndex };
+                Children.Add(_bloodCastleWeapon);
+                _ = _bloodCastleWeapon.Load();
+            }
+
+            _bloodCastleWeapon.AnimationSpeed = CurrentAction is PlayerAction.PlayerFly or PlayerAction.PlayerFlyCrossbow
+                ? 25f : 6.25f;
         }
 
         private void UpdateEquipmentAnimationStride()
@@ -3808,6 +3868,8 @@ namespace Client.Main.Objects.Player
         {
             UnhookInventoryEvents();
             _weaponBlur.Dispose();
+            _lordCloth?.Dispose();
+            _lordCloth = null;
             base.Dispose();
         }
 
@@ -3847,50 +3909,39 @@ namespace Client.Main.Objects.Player
         private void PlayWeaponSwingSound()
         {
             var weapons = GetWeaponContext();
-            var kind = weapons.RightKind != WeaponKind.None ? weapons.RightKind : weapons.LeftKind;
-            string soundPath = kind switch
+            var left = weapons.Left;
+            var right = weapons.Right;
+            if (!IsMainWalker && !Appearance.RawData.IsEmpty)
             {
-                WeaponKind.Bow => "Sound/eBow.wav",
-                WeaponKind.Crossbow => GetCrossbowSound(),
-                WeaponKind.Spear => "Sound/eSwingLightSword.wav",
-                _ => GetRandomMeleeSwingSound() // Swords, axes, maces, etc.
-            };
-
-            Controllers.SoundController.Instance.PlayBuffer(soundPath);
-        }
-
-        /// <summary>
-        /// Determines crossbow sound (special crossbows use magic sound).
-        /// </summary>
-        private string GetCrossbowSound()
-        {
-            if (_networkManager == null)
-                return "Sound/eCrossbow.wav";
-
-            var charState = _networkManager.GetCharacterState();
-            var inventory = charState.GetInventoryItems();
-
-            if (inventory.TryGetValue(InventoryConstants.RightHandSlot, out var rightData))
-            {
-                var item = ItemDatabase.GetItemDefinition(rightData);
-                // Check for special crossbows like Bluewing Crossbow
-                if (item?.Name?.ToLowerInvariant().Contains("bluewing") == true)
-                {
-                    return "Sound/sMagic.wav";
-                }
+                if (Appearance.LeftHandItemNumber is >= 0 and not 255 and not 511)
+                    left = ItemDatabase.GetItemDefinition(Appearance.LeftHandItemGroup, Appearance.LeftHandItemNumber);
+                if (Appearance.RightHandItemNumber is >= 0 and not 255 and not 511)
+                    right = ItemDatabase.GetItemDefinition(Appearance.RightHandItemGroup, Appearance.RightHandItemNumber);
             }
 
-            return "Sound/eCrossbow.wav";
-        }
+            // Match group 4 weapon kinds before special cases, independent of translated names.
+            var ranged = left is { Group: 4, Id: not (7 or 15) } ? left : right;
+            string holds = ranged switch
+            {
+                { Group: 4, Id: >= 0 and <= 6 or 17 or >= 20 and <= 24 } => "bow",
+                { Group: 4, Id: >= 8 and <= 14 or 16 or 18 or 19 } => "crossbow",
+                _ when right is { Group: 0, Id: 10 } or { Group: 3, Id: 0 } => "saberOrSpear",
+                _ when left == null && right == null && (IsMainWalker || !Appearance.RawData.IsEmpty) => null,
+                _ when left == null && right == null && weapons.PrimaryKind == WeaponKind.Crossbow => "crossbow",
+                _ when left == null && right == null && weapons.PrimaryKind == WeaponKind.Bow => "bow",
+                _ => "other"
+            };
+            if (holds == null)
+                return;
 
-        /// <summary>
-        /// Returns random melee weapon swing sound (eSwingWeapon1.wav or eSwingWeapon2.wav).
-        /// </summary>
-        private string GetRandomMeleeSwingSound()
-        {
-            return MuGame.Random.Next(2) == 0
-                ? "Sound/eSwingWeapon1.wav"
-                : "Sound/eSwingWeapon2.wav";
+            string soundPath = PlayerSoundEvents.Pick("playerAttackSwing", holds: holds) ?? (holds switch
+            {
+                "bow" => "Sound/eBow.wav",
+                "crossbow" => "Sound/eCrossbow.wav",
+                "saberOrSpear" => "Sound/eSwingLightSword.wav",
+                _ => MuGame.Random.Next(2) == 0 ? "Sound/eSwingWeapon1.wav" : "Sound/eSwingWeapon2.wav"
+            });
+            SoundController.Instance.PlayBuffer(soundPath);
         }
 
         private static float GetAttackRangeForAction(PlayerAction a) => a switch
@@ -4043,7 +4094,14 @@ namespace Client.Main.Objects.Player
         {
             base.DrawAfter(gameTime);
             if (Visible)
+            {
                 _weaponBlur.Draw();
+                if (CurrentAction is PlayerAction.PlayerSkillAttUpOurforces or PlayerAction.PlayerSkillHpUpOurforces &&
+                    IsRageFighterClass(CharacterClass) && !IsCloaked)
+                    DrawFighterBuffFlash(this);
+                if (_lordCloth != null && !IsCloaked && TotalAlpha > 0.001f && GetBoneTransforms() is { Length: > 20 })
+                    _lordCloth.Draw(GraphicsDevice, TotalAlpha);
+            }
             DrawPartyHealthBar();
         }
 
@@ -4186,7 +4244,7 @@ namespace Client.Main.Objects.Player
             ushort mapId = world.MapId;
             bool safeZone = world.Terrain.RequestTerrainFlag((int)Location.X, (int)Location.Y).HasFlag(TWFlags.SafeZone);
             string soundPath;
-            if (mapId == 2 && tile != 3 && tile < 10)
+            if (mapId == 2 && tile is >= 0 and < 10 and not 3)
                 soundPath = "Sound/pWalk(Snow).wav";
             else if ((mapId == 0 || mapId == 3) && tile == 0)
                 soundPath = "Sound/pWalk(Grass).wav";
@@ -4198,7 +4256,8 @@ namespace Client.Main.Objects.Player
                 soundPath = "Sound/pWalk(Soil).wav";
 
             if (IsMainWalker)
-                SoundController.Instance.PlayBufferWithAttenuation(soundPath, Position, world.Walker.Position);
+                SoundController.Instance.PlayBufferWithAttenuation(
+                    PlayerSoundEvents.Pick("heroFootstep", mapId, tile, safeZone) ?? soundPath, Position, world.Walker.Position);
 
             // Goal directive E: soft terrain-tinted dust puff under the feet
             _footstepDust ??= new PlayerFootstepDustEffect();

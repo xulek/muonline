@@ -1,6 +1,7 @@
 ﻿using Client.Main.Controls;
 using Client.Main.Core.Utilities;
 using Client.Main.Objects.Worlds.Events;
+using Client.Main.Objects.Worlds.Karutan;
 using Microsoft.Xna.Framework;
 using System;
 using System.Collections.Generic;
@@ -19,6 +20,12 @@ namespace Client.Main.Worlds
         public Karutan1World() : base(worldIndex: 81) // KARUTAN
         {
 
+        }
+
+        protected override void CreateMapTileObjects()
+        {
+            base.CreateMapTileObjects();
+            KarutanEffects.Register(MapTileObjects);
         }
 
         public override async Task Load()
@@ -47,6 +54,7 @@ namespace Client.Main.Worlds
                 maxDistance: 700f,
                 intervalMs: 2000.0);
             Objects.Add(_ambientSoundSystem);
+            Objects.Add(new KarutanEffects());
 
             await base.Load();
         }

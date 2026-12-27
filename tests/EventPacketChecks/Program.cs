@@ -77,6 +77,39 @@ byte[] C1(params byte[] body)
     return data;
 }
 
+// AA/07 initializes both fighters and spectators. Spectators must never enable PvP targeting.
+{
+    var duelRooms = C1(new byte[90]);
+    duelRooms[2] = 0xAA;
+    duelRooms[3] = 0x06;
+    Encoding.ASCII.GetBytes("First").CopyTo(duelRooms, 4);
+    Encoding.ASCII.GetBytes("Second").CopyTo(duelRooms, 14);
+    duelRooms[24] = duelRooms[25] = 1;
+    await Route(duelRooms);
+    Check(state.GetDuelChannel(0) == (true, true, "First", "Second") && !state.GetDuelChannel(1).Running,
+        "AA/06 offers only active open rooms at Titus");
+
+    var duelInit = C1(new byte[28]);
+    duelInit[2] = 0xAA;
+    duelInit[3] = 0x07;
+    duelInit[27] = 1;
+    duelInit[29] = 2;
+    await Route(duelInit);
+    Check(state.IsDuelSpectator && !state.IsDuelActive, "Watching a duel does not start a fight");
+    var duelAudience = C1(new byte[103]);
+    duelAudience[2] = 0xAA;
+    duelAudience[3] = 0x0B;
+    Encoding.ASCII.GetBytes("Visitor").CopyTo(duelAudience, 5);
+    await Route(duelAudience);
+    Check(state.GetDuelWatchUsers().SequenceEqual(new[] { "Visitor" }), "OpenMU spectator slots with omitted count");
+    await Route(C1(0xAA, 0x09, 0));
+    Check(!state.IsDuelSpectator && state.GetDuelWatchUsers().Count == 0, "Leaving clears the spectator panel");
+    duelInit[27] = (byte)state.Id;
+    await Route(duelInit);
+    Check(!state.IsDuelSpectator, "The fighter must not see the spectator quit action");
+    state.EnableDuel(false);
+}
+
 byte[] C2(byte code, byte[] body)
 {
     var data = new byte[body.Length + 4];
@@ -131,6 +164,12 @@ await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0xFF, 0, 1));
 Check(Objective() == "Pick up the weapon", "9B recognizes OpenMU's empty carrier after the statue");
 await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0x42, 0, 1));
 Check(Objective() == "Bring weapon to the Archangel", "9B points the carrier back to the Archangel");
+await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0x42, 0x80, 3));
+Check(Objective() == "Bring weapon to the Archangel", "9B accepts a marked carrier and the third statue weapon");
+await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 2));
+Check(Objective() == "Pick up the weapon", "9B clears the carrier when SourceMain reports a dropped sword");
+await Route(C1(0x9B, 4, 0, 0, 0, 0, 0, 0, 0x42, 0, 0));
+Check(Objective() == "Destroy the statue", "9B cannot attach a weapon for the empty item type");
 hud.HideWindow();
 
 // The world and terrain constructors read the live viewport. Supply the terrain

@@ -1228,6 +1228,7 @@ namespace Client.Main.Objects
                         case ItemOverlayMode.ClampedTexture:
                             bindings.Chrome02Texture?.SetValue(_activeOverlayTexture);
                             break;
+                        case ItemOverlayMode.Chrome7:
                         case ItemOverlayMode.Texture:
                             bindings.DiffuseTexture?.SetValue(_activeOverlayTexture);
                             break;
@@ -1778,6 +1779,7 @@ namespace Client.Main.Objects
             Metal = 5,
             Chrome4 = 6,
             Chrome5 = 7,
+            Chrome7 = 8,
         }
 
         /// <summary>Blending of an item overlay pass.</summary>

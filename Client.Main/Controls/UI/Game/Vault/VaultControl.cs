@@ -175,7 +175,13 @@ namespace Client.Main.Controls.UI.Game
         private bool _isZenInputActive;
 
         /// <summary>The amount field reads digits itself while it is active.</summary>
-        public bool IsCapturingKeyboard => Visible && _isZenInputActive;
+        private readonly VaultPinWindow _pinWindow;
+        private byte? _vaultAccess;
+        private bool VaultLocked => _vaultAccess == 1;
+        private Rectangle PinBounds => Translate(IsSeason6
+            ? new Rectangle(_withdrawButtonRect.Right + 8, _withdrawButtonRect.Y, 92, _withdrawButtonRect.Height)
+            : new Rectangle(14, 12, 64, 32));
+        public bool IsCapturingKeyboard => Visible && (_isZenInputActive || _pinWindow.Visible);
         private string _zenInputText = string.Empty;
         private double _zenInputBlinkTimer;
         private bool _zenInputShowCursor;
@@ -203,6 +209,9 @@ namespace Client.Main.Controls.UI.Game
             Visible = false;
             Align = ControlAlign.VerticalCenter | ControlAlign.Left;
 
+            _pinWindow = new VaultPinWindow((pin, password) =>
+                _networkManager?.GetCharacterService()?.SendVaultProtectionAsync(pin, password) ?? Task.FromResult(false));
+            Controls.Add(_pinWindow);
             EnsureCharacterState();
         }
 
@@ -317,9 +326,12 @@ namespace Client.Main.Controls.UI.Game
 
         public override void Update(GameTime gameTime)
         {
+            bool editingPin = _pinWindow.Visible;
             base.Update(gameTime);
             EnsureCharacterState();
             _currentGameTime = gameTime;
+            if (editingPin && Visible)
+                return;
 
             // Handle deferred show - wait one frame after warmup to avoid black screen
             if (_pendingShow && !Visible)
@@ -383,7 +395,17 @@ namespace Client.Main.Controls.UI.Game
                     return;
                 }
 
-                HandleZenInputKeyboard();
+            if (leftJustPressed && _vaultAccess.HasValue && PinBounds.Contains(ToLayout(mousePos)) &&
+                _draggedItem == null && InventoryControl.Instance.GetDraggedItem() == null)
+            {
+                CancelZenInput();
+                _hoveredItem = null;
+                _pinWindow.Open(VaultLocked, _vaultAccess != 0);
+                Scene?.SetMouseInputConsumed();
+                return;
+            }
+
+            HandleZenInputKeyboard();
 
                 // Handle window dragging
                 if (leftJustPressed && IsMouseOverDragArea(mousePos) && !_isDragging && _draggedItem == null)
@@ -462,7 +484,14 @@ namespace Client.Main.Controls.UI.Game
         public override void Draw(GameTime gameTime)
         {
             if (!Visible) return;
+            DrawVault();
+            // Text fields and their hit tests use regular virtual coordinates.
+            if (_pinWindow.Visible)
+                _pinWindow.Draw(gameTime);
+        }
 
+        private void DrawVault()
+        {
             // Modern draws the ornate frame live (its ornaments reach past the window edge); Classic caches it.
             if (IsSeason6)
                 EnsureStaticSurface();
@@ -492,6 +521,9 @@ namespace Client.Main.Controls.UI.Game
                 DrawCloseButton(spriteBatch);
                 DrawZenButtons(spriteBatch);
                 DrawZenText(spriteBatch);
+                if (_vaultAccess.HasValue)
+                    OrnateWidgets.Button(spriteBatch, PinBounds, VaultLocked ? "Unlock" : "PIN",
+                        new WidgetState(Hover: PinBounds.Contains(ToLayout(MuGame.Instance.UiMouseState.Position))), Alpha);
             }
             finally
             {
@@ -525,12 +557,14 @@ namespace Client.Main.Controls.UI.Game
 
         public override void Dispose()
         {
+            _pinWindow.Dismiss();
             if (ReferenceEquals(_instance, this)) _instance = null;
             base.Dispose();
 
             if (_characterState != null)
             {
                 _characterState.VaultItemsChanged -= OnVaultItemsChanged;
+                _characterState.VaultProtectionChanged -= OnVaultProtectionChanged;
                 Interlocked.Increment(ref _contentGeneration);
                 _characterState = null;
             }
@@ -591,6 +625,7 @@ namespace Client.Main.Controls.UI.Game
 
         public bool CanPlaceAt(Point gridSlot, InventoryItem item)
         {
+            if (VaultLocked || _pinWindow.Visible) return false;
             if (item?.Definition == null || item.Definition.Width <= 0 || item.Definition.Height <= 0)
                 return false;
             if (GetServerSlotForVisualSlot(gridSlot) / Columns + item.Definition.Height > Rows)
@@ -1508,6 +1543,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void BeginDrag(InventoryItem item)
         {
+            if (VaultLocked) return;
             if (_characterState?.IsStorageMovePending == true) return;
             _draggedItem = item;
             _draggedOriginalSlot = item.GridPosition;
@@ -1604,6 +1640,8 @@ namespace Client.Main.Controls.UI.Game
 
         private void HandleVisibilityLost()
         {
+            _pinWindow.Dismiss();
+            _vaultAccess = null;
             CancelZenInput();
             SendCloseNpcRequest();
             _characterState?.ClearVaultItems();
@@ -1646,6 +1684,22 @@ namespace Client.Main.Controls.UI.Game
             if (_characterState != null)
             {
                 _characterState.VaultItemsChanged += OnVaultItemsChanged;
+                _characterState.VaultProtectionChanged += OnVaultProtectionChanged;
+            }
+        }
+
+        private void OnVaultProtectionChanged(byte state)
+        {
+            // 11 and 13 are failed operations, not a change of access.
+            if (state is 0 or 1 or 12) _vaultAccess = state;
+            if (state == 10) _vaultAccess = 1;
+            _pinWindow.Dismiss();
+            if (!VaultLocked) return;
+            CancelZenInput();
+            if (_draggedItem != null)
+            {
+                _draggedItem = null;
+                RebuildVisibleVaultGrid();
             }
         }
 
@@ -1787,6 +1841,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void BeginZenInput(VaultMoveMoneyRequest.VaultMoneyMoveDirection direction)
         {
+            if (VaultLocked) return;
             _zenMoveDirection = direction;
             if (!_isZenInputActive)
             {

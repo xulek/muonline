@@ -9,7 +9,56 @@ using Client.Main.Core.Utilities;
 namespace Client.Main.Networking.PacketHandling
 {
     internal sealed record PlayerShopList(ushort OwnerId, string OwnerName, string ShopName,
-        bool IsUpdate, IReadOnlyList<(byte Slot, byte[] ItemData, uint Price)> Items);
+        bool IsUpdate, IReadOnlyList<(byte Slot, byte[] ItemData, uint Price)> Items)
+    {
+        // Missing key = Zen. Type 0 is itself a valid item (group 0, number 0).
+        public Dictionary<byte, ushort> Currencies { get; init; } = new();
+    }
+
+    internal static class PlayerShopCurrency
+    {
+        public const ushort FirstCoin = 0xFFF0;
+        public const ushort LastCoin = 0xFFF2;
+
+        public static bool IsValid(ushort currency, uint amount) =>
+            amount is > 0 and <= int.MaxValue && currency <= LastCoin &&
+            (currency >= FirstCoin || amount <= ushort.MaxValue);
+
+        public static bool TryParseTypes(ReadOnlySpan<byte> data, out ushort[] types)
+        {
+            types = Array.Empty<ushort>();
+            if (data.Length < 5 || data[0] != 0xC1 || data[1] != data.Length ||
+                data[2] != 0x3F || data[3] != 0x0A || data.Length != 5 + data[4] * 2)
+                return false;
+
+            var allowed = new List<ushort>(data[4]);
+            for (int i = 5; i < data.Length; i += 2)
+            {
+                ushort type = BinaryPrimitives.ReadUInt16LittleEndian(data[i..]);
+                if (type <= LastCoin && !allowed.Contains(type))
+                    allowed.Add(type);
+            }
+            types = allowed.ToArray();
+            return true;
+        }
+
+        public const int PricePacketLength = 13;
+
+        public static void WritePrice(Span<byte> packet, byte slot, ushort type, uint amount)
+        {
+            if (!IsValid(type, amount))
+                throw new ArgumentOutOfRangeException(nameof(amount));
+
+            packet[0] = 0xC3;
+            packet[1] = PricePacketLength;
+            packet[2] = 0x3F;
+            packet[3] = 0x09;
+            BinaryPrimitives.WriteUInt32LittleEndian(packet[4..], type >= FirstCoin ? amount : 0u);
+            BinaryPrimitives.WriteUInt16LittleEndian(packet[8..], type);
+            BinaryPrimitives.WriteUInt16LittleEndian(packet[10..], type < FirstCoin ? (ushort)amount : (ushort)0);
+            packet[12] = slot;
+        }
+    }
 
     internal sealed record PlayerShopBuyResultData(ushort SellerId, byte Result, byte InventorySlot, byte[] ItemData)
     {
@@ -103,20 +152,29 @@ namespace Client.Main.Networking.PacketHandling
 
             if (data[54] > 32) return false;
             var items = new List<(byte Slot, byte[] ItemData, uint Price)>(data[54]);
+            var currencies = new Dictionary<byte, ushort>();
             var slots = new HashSet<byte>();
             int offset = 55;
             for (int i = 0; i < data[54]; i++)
             {
                 if (extended)
                 {
-                    if (data.Length - offset < 14 || BinaryPrimitives.ReadUInt16LittleEndian(data[(offset + 4)..]) != 0 ||
-                        BinaryPrimitives.ReadUInt16LittleEndian(data[(offset + 6)..]) != 0 ||
+                    if (data.Length - offset < 14 ||
                         !ItemDataParser.TryGetExtendedItemLength(data[(offset + 9)..], out int size) ||
                         data.Length - offset < 9 + size)
                         return false;
                     if (!slots.Add(data[offset + 8])) return false;
-                    items.Add((data[offset + 8], data.Slice(offset + 9, size).ToArray(),
-                        BinaryPrimitives.ReadUInt32LittleEndian(data[offset..])));
+                    uint money = BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
+                    ushort type = BinaryPrimitives.ReadUInt16LittleEndian(data[(offset + 4)..]);
+                    ushort count = BinaryPrimitives.ReadUInt16LittleEndian(data[(offset + 6)..]);
+                    if (count > 0 || type != 0)
+                    {
+                        if (count > 0 ? money != 0 || type >= PlayerShopCurrency.FirstCoin
+                                      : type < PlayerShopCurrency.FirstCoin || !PlayerShopCurrency.IsValid(type, money))
+                            return false;
+                        currencies.Add(data[offset + 8], type);
+                    }
+                    items.Add((data[offset + 8], data.Slice(offset + 9, size).ToArray(), count > 0 ? count : money));
                     offset += 9 + size;
                 }
                 else
@@ -131,7 +189,7 @@ namespace Client.Main.Networking.PacketHandling
             if (offset != data.Length) return false;
 
             shop = new PlayerShopList(BinaryPrimitives.ReadUInt16BigEndian(data[6..]),
-                ReadString(data.Slice(8, 10)), ReadString(data.Slice(18, 36)), data[4] == 0x13, items);
+                ReadString(data.Slice(8, 10)), ReadString(data.Slice(18, 36)), data[4] == 0x13, items) { Currencies = currencies };
             return true;
         }
 

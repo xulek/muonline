@@ -7,7 +7,8 @@ using System.Threading.Tasks;
 
 namespace Client.Main.Objects.Monsters
 {
-    public class CastleGate1 : MonsterObject
+    [NpcInfo(524, "Evil Gate")]
+    public class CastleGate1 : ImperialGuardianGate
     {
         public CastleGate1()
         {

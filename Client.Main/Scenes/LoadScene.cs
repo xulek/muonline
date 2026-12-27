@@ -290,6 +290,7 @@ namespace Client.Main.Scenes
 
                 ct.ThrowIfCancellationRequested();
                 await GateDataManager.Instance.LoadData();
+                QuestText.Load(Constants.DataPath);
                 await SkillDatabase.Initialize();
                 ct.ThrowIfCancellationRequested();
                 if (install)

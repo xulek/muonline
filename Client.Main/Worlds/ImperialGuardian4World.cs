@@ -10,12 +10,12 @@ using System.Threading.Tasks;
 
 namespace Client.Main.Worlds
 {
-    [WorldInfo(69, "Imperial Guardian 4")]
+    [WorldInfo(72, "Imperial Guardian 4")]
     public class ImperialGuardian4World : WalkableWorldControl
     {
         private GuardianWeatherSystem _weatherSystem;
 
-        public ImperialGuardian4World() : base(worldIndex: 70) // IMPERIAL GUARDIAN (GAION)
+        public ImperialGuardian4World() : base(worldIndex: 73) // IMPERIAL GUARDIAN (GAION)
         {
 
         }
@@ -30,7 +30,7 @@ namespace Client.Main.Worlds
 
         public override void AfterLoad()
         {
-            Vector2 defaultSpawn = new Vector2(231, 15);
+            Vector2 defaultSpawn = new Vector2(93, 67);
             Walker.Reset();
             bool shouldUseDefaultSpawn = false;
             if (MuGame.Network == null ||

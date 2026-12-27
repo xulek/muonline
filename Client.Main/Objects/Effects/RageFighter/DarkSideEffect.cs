@@ -6,6 +6,7 @@ using Client.Main.Controls;
 using Client.Main.Graphics;
 using Client.Main.Models;
 using Client.Main.Objects.Effects.Joints;
+using Client.Main.Objects.Player;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
@@ -21,9 +22,7 @@ namespace Client.Main.Objects.Effects.RageFighter
     /// strike   MonkSystem.cpp:684 DarksideRendering: MODEL_SHOCKWAVE01 sub 3 (ZzzEffect.cpp:6015, 17129, 17153,
     ///          ZzzObject.cpp:2493) once the dashing ghost is 30 units out, BITMAP_DAMAGE2 particle at the target
     ///          (ZzzEffectParticle.cpp:3857, 8919, 9288), SOUND_RAGESKILL_DARKSIDE_ATTACK with the target list
-    /// Not ported: the ghost body afterimages and dummies of DarksideRendering (per body-part render calls, global
-    /// hero state), the 0x4B target list (up to 5 targets; only the packet target is struck), SHOCKWAVE01 sub 4 of
-    /// the dummies. Without the ghost the strike is released at the first SendDarksideAtt
+    /// Each target owns its body double and trail. Strike starts at the first SendDarksideAtt
     /// ((int)(2.5 / PlaySpeed) attack ticks, ZzzInterface.cpp:2999) at the first ghost distance above 30 (25^2 * 0.05).
     /// </summary>
     internal sealed class DarkSideEffect : SourceSkillEffectBase
@@ -56,6 +55,7 @@ namespace Client.Main.Objects.Effects.RageFighter
         }
 
         private readonly ushort _targetId;
+        private readonly bool _secondary;
         private readonly Wind[] _winds = new Wind[3];
         private readonly Damage[] _damages = new Damage[2];
         private WalkerObject? _target;
@@ -80,6 +80,10 @@ namespace Client.Main.Objects.Effects.RageFighter
         private static readonly Vector3 StrikeGlow = new(1f, 0.85f, 0.7f);
         private float _lightAge;
         private float _strikeAge = -1f;
+        private const float DashTicks = 10f;
+        private Vector3 _dashStart;
+        private Vector3 _dashEnd;
+        private float _dashYaw;
         private Vector3 _strikePosition;
 
         private bool _shockLive;
@@ -91,25 +95,33 @@ namespace Client.Main.Objects.Effects.RageFighter
         private float _shockScale;
         private float _shockLife;
 
-        public DarkSideEffect(WalkerObject caster, ushort targetId)
+        public DarkSideEffect(WalkerObject caster, ushort targetId, bool secondary = false)
             : base(caster, triggerFrame: 0f, triggerTimeoutSeconds: 0f, maxQuads: 256)
         {
             _targetId = (ushort)(targetId & 0x7FFF);
+            _secondary = secondary;
+            if (secondary)
+                _cloudLife = _magicLife = 0f;
         }
 
         protected override async Task LoadEffectContent()
         {
-            _windRenderer = await LoadModel(WindPath);
+            if (!_secondary)
+                _windRenderer = await LoadModel(WindPath);
             _shockRenderer = await LoadModel(ShockWavePath);
             if (_windRenderer != null)
                 _windRenderer.AnimationSpeed = 0f;
             if (_shockRenderer != null)
                 _shockRenderer.AnimationSpeed = 0f;
-            _cloudTexture = await LoadTexture(CloudTexturePath);
-            _magicTexture = await LoadTexture(MagicTexturePath);
+            if (!_secondary)
+            {
+                _cloudTexture = await LoadTexture(CloudTexturePath);
+                _magicTexture = await LoadTexture(MagicTexturePath);
+            }
             _damageTexture = await LoadTexture(Damage2TexturePath);
             _shockRenderer?.OverrideAllTextures(_damageTexture);
-            await SoundController.Instance.PreloadSoundAsync(AttackSoundPath);
+            if (!_secondary)
+                await SoundController.Instance.PreloadSoundAsync(AttackSoundPath);
         }
 
         protected override void OnStart()
@@ -130,12 +142,13 @@ namespace Client.Main.Objects.Effects.RageFighter
                 _playSpeed = actions[(int)PlayerAction.PlayerSkillDarksideReady].PlaySpeed;
             }
 
-            _winds[0] = new Wind { Live = true, SubType = 2, Light = new Vector3(1f, 0.5f, 0.2f), Scale = 1f, LifeTime = 70f, LastMark = -1 };
+            if (!_secondary)
+                _winds[0] = new Wind { Live = true, SubType = 2, Light = new Vector3(1f, 0.5f, 0.2f), Scale = 1f, LifeTime = 70f, LastMark = -1 };
 
-            if (TargetAlive)
-                SoundController.Instance.PlayBuffer(AttackSoundPath);
-            else
+            if (!TargetAlive)
                 _struck = true;
+            else if (!_secondary)
+                SoundController.Instance.PlayBuffer(AttackSoundPath);
         }
 
         private bool TargetAlive => _target != null && _target.Status != GameControlStatus.Disposed && _target.World != null;
@@ -188,7 +201,7 @@ namespace Client.Main.Objects.Effects.RageFighter
             // Slot 0: wind / cloud aura at the cast point.
             _lightAge += factor;
             float aura = EffectLights.Envelope(_lightAge, 45f, 2f, 35f);
-            if (aura > 0f)
+            if (!_secondary && aura > 0f)
                 Lights.Set(0, _origin + new Vector3(0f, 0f, 60f), AuraGlow, 320f, 1.3f * aura * EffectLights.Flicker(time, 0.4f, 0.12f));
             else
                 Lights.Hide(0);
@@ -261,6 +274,9 @@ namespace Client.Main.Objects.Effects.RageFighter
                 direction.Normalize();
             Vector3 position = owner + direction * GhostDistance;
             float yaw = SourceJointMath.CreateAngle2D(owner, target);
+            _dashStart = owner;
+            _dashEnd = target;
+            _dashYaw = MathHelper.ToRadians(yaw);
 
             // MODEL_SHOCKWAVE01 sub 3
             _shockLive = true;
@@ -324,15 +340,34 @@ namespace Client.Main.Objects.Effects.RageFighter
 
         protected override bool HasActiveContent()
         {
-            if (_cloudLife > 0f || _magicLife > 0f || !_struck || _shockLive)
+            if (_cloudLife > 0f || _magicLife > 0f || !_struck || _shockLive || (_strikeAge >= 0f && _strikeAge < DashTicks))
                 return true;
             for (int i = 0; i < _winds.Length; i++) if (_winds[i].Live) return true;
             for (int i = 0; i < _damages.Length; i++) if (_damages[i].Live) return true;
             return false;
         }
 
+        private void DrawDash(PlayerObject player, float age, float opacity)
+        {
+            if (age < 0f)
+                return;
+            float t = MathHelper.Clamp(age / DashTicks, 0f, 1f);
+            Matrix world = Matrix.CreateScale(player.Scale) * Matrix.CreateRotationZ(_dashYaw);
+            world.Translation = Vector3.Lerp(_dashStart, _dashEnd, t * t);
+            float frame = MathF.Min(1.9f, (age + 1f) * 0.2f);
+            ModelObject.DrawFighterGhost(player, PlayerAction.PlayerSkillDarksideAttack, frame, world,
+                opacity * MathF.Min(1f, (DashTicks - _strikeAge) * 0.5f));
+        }
+
         protected override void OnDraw()
         {
+            if (_strikeAge >= 0f && _strikeAge < DashTicks && Caster is PlayerObject player)
+            {
+                if (!_secondary)
+                    DrawDash(player, _strikeAge - 2f, 0.28f);
+                DrawDash(player, _strikeAge, 0.65f);
+            }
+
             var terrain = World?.Terrain;
             double worldTime = FPSCounter.Instance.WorldTime;
 

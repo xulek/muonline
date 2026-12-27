@@ -10,6 +10,7 @@ using Client.Main.Controls.UI.Ornate;
 using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
 using Client.Main.Models;
+using Client.Main.Networking.PacketHandling;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
@@ -43,7 +44,10 @@ namespace Client.Main.Controls.UI.Game.Inventory
         private readonly CharacterState _state;
         private readonly TextFieldControl _title;
         private readonly TextFieldControl _price;
-        private readonly Dictionary<byte, uint> _prices = new();
+        private readonly Dictionary<byte, (uint Amount, ushort? Currency)> _prices = new();
+        private ushort? _currency;
+        private ushort? _pendingCurrency;
+        private static readonly Rectangle CurrencyLocal = new(Pad - 4, SummaryY, WindowWidth - (Pad - 4) * 2, 22);
         private readonly Dictionary<byte, InventoryItem> _shopItems = new();
         private readonly ItemTextureCache _textures = new();
         private byte[]? _pendingItem;
@@ -236,6 +240,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         private void BeginPricing(PricingRequest request, string initialPrice)
         {
             _pricing = request;
+            _currency = _prices.TryGetValue(request.ToSlot, out var current) ? current.Currency : null;
             _price.Value = initialPrice;
             _price.Visible = true;
             FocusField(_price);
@@ -298,9 +303,18 @@ namespace Client.Main.Controls.UI.Game.Inventory
         {
             if (Status == GameControlStatus.Disposed) return;
             if (_pricing is not { } request) return;
-            if (!PlayerShopUi.TryParseZen(_price.Value, out uint price))
+            ushort? currency = _currency;
+            if (currency is ushort type && !Array.Exists(_state.PlayerShopCurrencies, value => value == type))
             {
-                SetStatus("Enter a price between 1 and 2,147,483,647 Zen (e.g. 500k, 1.5kk).", ModernHudTheme.Danger);
+                RequestDialog.ShowInfo("This currency is no longer available.");
+                return;
+            }
+            if (!PlayerShopUi.TryParseZen(_price.Value, out uint price) ||
+                (currency is ushort selected && !PlayerShopCurrency.IsValid(selected, price)))
+            {
+                RequestDialog.ShowInfo(currency is < PlayerShopCurrency.FirstCoin
+                    ? "Enter an item amount between 1 and 65,535."
+                    : "Enter an amount between 1 and 2,147,483,647.");
                 return;
             }
             if (!CanEditItems(out string? reason))
@@ -319,9 +333,39 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 return;
             }
 
-            _lastPrice = _price.Value.Trim();
+            string entered = _price.Value.Trim();
             CancelPricing();
-            _ = SetPrice(request.RawData, request.FromSlot, request.ToSlot, price);
+
+            void ApplyPrice()
+            {
+                if (!Visible || Status == GameControlStatus.Disposed || _pricing != null || !CanEditItems(out _) ||
+                    (currency is ushort id && !Array.Exists(_state.PlayerShopCurrencies, value => value == id)) ||
+                    (request.FromSlot != request.ToSlot &&
+                     !CanPlace(cell.X, cell.Y, request.Item.Definition.Width, request.Item.Definition.Height)))
+                    return;
+                _lastPrice = currency.HasValue ? string.Empty : entered;
+                _ = SetPrice(request.RawData, request.FromSlot, request.ToSlot, price, currency);
+            }
+
+            string? confirmation = null;
+            if (currency.HasValue)
+                confirmation = $"List {PlayerShopUi.GetItemDisplayName(request.Item)} for {PlayerShopUi.FormatPrice(price, currency)}?";
+            else
+            {
+                // MyShopInventory compares against ItemValue(2), which may differ from the NPC payout.
+                var source = Core.Utilities.ItemTooltip.SourceItemTooltip.CreateSourceItem(request.Item);
+                long reference = source == null ? 0 : Core.Utilities.ItemTooltip.SourceItemValue.ItemValue(source, 2);
+                int payout = ItemPriceCalculator.CalculateSellPrice(request.Item);
+                if (price < payout)
+                    confirmation = $"List for {price:N0} Zen? An NPC would pay {payout:N0} Zen.";
+                else if (price < reference)
+                    confirmation = $"List for {price:N0} Zen? The base value is {reference:N0} Zen.";
+            }
+
+            if (confirmation == null)
+                ApplyPrice();
+            else
+                RequestDialog.Show(confirmation, onAccept: ApplyPrice, acceptText: "List", rejectText: "Cancel");
         }
 
         private void SanitizePrice()
@@ -346,7 +390,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         // ─────────────────────────────── Server round-trips ───────────────────────────────
 
-        private async System.Threading.Tasks.Task SetPrice(byte[] rawData, byte fromSlot, byte toSlot, uint price)
+        private async System.Threading.Tasks.Task SetPrice(byte[] rawData, byte fromSlot, byte toSlot, uint price, ushort? currency)
         {
             if (!_state.GetInventorySlot(fromSlot).SequenceEqual(rawData) || !_state.TryBeginPlayerShopPrice(fromSlot, toSlot, price))
             {
@@ -354,8 +398,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 return;
             }
             _pendingItem = rawData;
+            _pendingCurrency = currency;
             var service = MuGame.Network?.GetCharacterService();
-            if ((service == null || !await service.SendPlayerShopSetItemPriceAsync(fromSlot, price)) &&
+            if ((service == null || !await service.SendPlayerShopSetItemPriceAsync(fromSlot, price, currency)) &&
                 Status != GameControlStatus.Disposed && ReferenceEquals(_pendingItem, rawData))
                 _state.CompletePlayerShopPrice(fromSlot, false);
         }
@@ -375,8 +420,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 }
                 if (from == to)
                 {
-                    _prices[to] = price;
-                    SetStatus($"Price set to {PlayerShopUi.FormatZen(price)} Zen.", ModernHudTheme.Success);
+                    _prices[to] = (price, _pendingCurrency);
+                    SetStatus($"Price set to {PlayerShopUi.FormatPrice(price, _pendingCurrency)}.", ModernHudTheme.Success);
                     return;
                 }
                 if (!_state.TryBeginPlayerShopMove(from, to))
@@ -406,8 +451,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (Status == GameControlStatus.Disposed) return;
                 if (success && PlayerShopUi.IsShopSlot(to) && _movingPrice > 0)
                 {
-                    _prices[to] = _movingPrice;
-                    SetStatus($"Item added for {PlayerShopUi.FormatZen(_movingPrice)} Zen.", ModernHudTheme.Success);
+                    _prices[to] = (_movingPrice, _pendingCurrency);
+                    SetStatus($"Item added for {PlayerShopUi.FormatPrice(_movingPrice, _pendingCurrency)}.", ModernHudTheme.Success);
                 }
                 if (success && PlayerShopUi.IsShopSlot(from))
                 {
@@ -553,6 +598,14 @@ namespace Client.Main.Controls.UI.Game.Inventory
             if (leftPressed)
             {
                 if (_closeHovered) { Hide(); return; }
+                if (_pricing != null && Translate(CurrencyLocal).Contains(hit))
+                {
+                    var choices = _state.PlayerShopCurrencies;
+                    int next = _currency.HasValue ? Array.IndexOf(choices, _currency.Value) + 1 : 0;
+                    _currency = next < choices.Length ? choices[next] : null;
+                    FocusField(_price);
+                    return;
+                }
                 if (_confirmHovered) { ConfirmPricing(); return; }
                 if (_cancelHovered) { CancelPricing(); return; }
                 if (_actionHovered)
@@ -579,7 +632,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
             if (leftPressed)
             {
-                string initial = _prices.TryGetValue(slot, out uint current) ? current.ToString() : _lastPrice;
+                string initial = _prices.TryGetValue(slot, out var current) ? current.Amount.ToString() : _lastPrice;
                 BeginPricing(new PricingRequest(item, item.RawData.ToArray(), slot, slot), initial);
             }
             else
@@ -698,7 +751,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 var rect = PlayerShopUi.CellRect(grid, item.GridPosition, item.Definition.Width, item.Definition.Height);
                 bool editing = _pricing != null && _pricing.FromSlot == slot;
                 PlayerShopUi.DrawItem(sb, _textures, item, rect, _hoveredSlot == slot || editing, false, gameTime, Alpha);
-                PlayerShopUi.DrawPriceTag(sb, rect, _prices.TryGetValue(slot, out uint price) ? price : null, null, Alpha);
+                bool priced = _prices.TryGetValue(slot, out var price);
+                PlayerShopUi.DrawPriceTag(sb, rect, priced ? price.Amount : null, null, Alpha, price.Currency);
                 if (editing) UiDrawHelper.DrawBorder(sb, rect, ModernHudTheme.AccentBright * Alpha, 2);
             }
 
@@ -743,12 +797,19 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private void DrawSummary(SpriteBatch sb, bool shopOpen)
         {
-            var panel = Translate(new Rectangle(Pad - 4, SummaryY, WindowWidth - (Pad - 4) * 2, 22));
+            var panel = Translate(CurrencyLocal);
+            if (_pricing != null && (_state.PlayerShopCurrencies.Length > 0 || _currency.HasValue))
+            {
+                string label = PlayerShopUi.Ellipsize("Currency: " + PlayerShopUi.CurrencyName(_currency), 11f, panel.Width - 40);
+                PlayerShopUi.DrawButton(sb, panel, label + "  >", panel.Contains(MuGame.Instance.UiMouseState.Position),
+                    true, ModernHudTheme.AccentBright, Alpha, 11f);
+                return;
+            }
             PlayerShopUi.DrawPanel(sb, panel, ModernHudTheme.BgMid, Alpha);
 
             ulong total = 0;
             foreach (var slot in _shopItems.Keys)
-                if (_prices.TryGetValue(slot, out uint price)) total += price;
+                if (_prices.TryGetValue(slot, out var price) && !price.Currency.HasValue) total += price.Amount;
             string left = _shopItems.Count == 1 ? "1 item" : $"{_shopItems.Count} items";
             PlayerShopUi.DrawText(sb, left, new Vector2(panel.X + 8, panel.Y + 4), ModernHudTheme.TextWhite, 11f, Alpha);
             string? right = shopOpen ? "Selling" : GetOpenBlocker();
@@ -760,7 +821,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             if (total > 0)
             {
                 // The total goes between the count and the status only while it fits there.
-                string totalText = $"Total: {PlayerShopUi.FormatZenShort((uint)Math.Min(total, uint.MaxValue))}";
+                string totalText = $"Zen: {PlayerShopUi.FormatZenShort((uint)Math.Min(total, uint.MaxValue))}";
                 float totalX = panel.X + 16 + PlayerShopUi.Measure(left, 11f).X;
                 if (totalX + PlayerShopUi.Measure(totalText, 11f).X + 10 <= panel.Right - rightSize.X - 8)
                     PlayerShopUi.DrawText(sb, totalText, new Vector2(totalX, panel.Y + 4), ModernHudTheme.TextGold, 11f, Alpha);
@@ -784,7 +845,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (statusActive) { preview = string.Empty; previewColor = Color.Transparent; }
                 else if (PlayerShopUi.TryParseZen(_price.Value, out uint parsed))
                 {
-                    preview = $"= {PlayerShopUi.FormatZen(parsed)} Zen";
+                    preview = "= " + PlayerShopUi.FormatZen(parsed) + (_currency.HasValue ? "" : " Zen");
                     previewColor = PlayerShopUi.GetPriceColor(parsed);
                 }
                 else
@@ -804,7 +865,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     PlayerShopUi.DrawText(sb, preview, new Vector2(area.Right - size.X - 8, area.Y + 6), previewColor, 11f, Alpha);
                 }
 
-                bool valid = PlayerShopUi.TryParseZen(_price.Value, out _);
+                bool valid = PlayerShopUi.TryParseZen(_price.Value, out uint amount) &&
+                    (!_currency.HasValue || PlayerShopCurrency.IsValid(_currency.Value, amount));
                 PlayerShopUi.DrawButton(sb, Translate(ConfirmLocal), "OK", _confirmHovered, valid, ModernHudTheme.Success, Alpha, 12f);
                 PlayerShopUi.DrawButton(sb, Translate(CancelLocal), "Cancel", _cancelHovered, true, ModernHudTheme.Danger, Alpha, 12f);
                 return;
@@ -842,11 +904,14 @@ namespace Client.Main.Controls.UI.Game.Inventory
             if (sb == null) return;
 
             // TOOLTIP_TYPE_MY_SHOP: price (GlobalText 63) or "Right click for price setting" (1101) come from the tooltip.
+            bool priced = _prices.TryGetValue(slot, out var price);
             var lines = ItemUiHelper.BuildTooltipLines(item, new Core.Utilities.ItemTooltip.ItemTooltipContext
             {
-                Type = Core.Utilities.ItemTooltip.ItemTooltipType.MyShop,
-                PersonalShopPrice = _prices.TryGetValue(slot, out uint price) ? price : null,
+                Type = price.Currency.HasValue ? Core.Utilities.ItemTooltip.ItemTooltipType.Inventory : Core.Utilities.ItemTooltip.ItemTooltipType.MyShop,
+                PersonalShopPrice = priced && !price.Currency.HasValue ? price.Amount : null,
             });
+            if (price.Currency.HasValue)
+                lines.Add((PlayerShopUi.FormatPrice(price.Amount, price.Currency), ModernHudTheme.TextGold));
             if (!_state.IsPlayerShopOpen)
                 lines.Add(("Click: change price  |  Right-click: take back", ModernHudTheme.TextGray));
 

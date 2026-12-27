@@ -38,6 +38,11 @@ namespace Client.Main.Objects.NPCS
             var svc = MuGame.Network?.GetCharacterService();
             if (svc != null)
             {
+                var state = MuGame.Network.GetCharacterState();
+                if (state.IsDuelActive || state.IsDuelSpectator) return;
+                // A new conversation can open before its first AA/06 room snapshot arrives.
+                for (int i = 0; i < 4; i++)
+                    state.SetDuelChannel(i, false, false, string.Empty, string.Empty);
                 _ = svc.SendTalkToNpcRequestAsync(NetworkId);
             }
         }

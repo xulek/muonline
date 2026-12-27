@@ -24,7 +24,7 @@ namespace Client.Main.Objects.Effects.RageFighter
     /// bursts   ZzzEffectParticle.cpp:734 / 4970 (ENERGY sub 7), 1837 / 6102 (LIGHTNING_MEGA1), 2149 / 2187 / 6664 / 6710
     ///          (SPARK+1 sub 3 / 8), 2060 / 6589 (SPARK sub 13)
     /// rings    SourceMultiShotPool
-    /// Not ported: RenderCharacter_AfterImage (character afterimages). The dummy waits for the caster to enter the
+    /// RenderCharacter_AfterImage (ZzzObject.cpp:3093). The dummy waits for the caster to enter the
     /// action instead of dying at once.
     /// </summary>
     internal sealed class DragonSlasherEffect : SourceSkillEffectBase
@@ -88,6 +88,7 @@ namespace Client.Main.Objects.Effects.RageFighter
         private float _dummyFrame;
         private float _alphaTarget;
         private Vector3 _dummyPosition;
+        private Vector3 _kickStart;
         private Vector3 _dummyAngle;       // degrees
         private int _windCount;
         private int _burstCount;
@@ -136,6 +137,7 @@ namespace Client.Main.Objects.Effects.RageFighter
             }
 
             _dummyVelocity = _playSpeed * 2f;
+            _kickStart = CasterPosition;
             _dummyPosition = CasterPosition;
             _dummyAngle = OwnerAngleDegrees;
 
@@ -438,6 +440,12 @@ namespace Client.Main.Objects.Effects.RageFighter
 
         protected override void OnDraw()
         {
+            if (_dummyLive && InAction && Caster is PlayerObject player && _actionKeys > 0)
+            {
+                DrawAfterImage(player, CasterFrame - 2.5f, 0.3f);
+                DrawAfterImage(player, CasterFrame - 1f, 0.5f);
+            }
+
             if (_windCount > 0 && Batch.Begin(_windTexture, Blendings.OneOneAdditive, DepthStencilState.DepthRead, SamplerState.LinearClamp))
             {
                 for (int i = 0; i < _winds.Length; i++)
@@ -459,6 +467,15 @@ namespace Client.Main.Objects.Effects.RageFighter
             }
 
             _sparks.DrawSparks(Batch, _spark1Texture);
+        }
+
+        private void DrawAfterImage(PlayerObject player, float frame, float alpha)
+        {
+            if (frame <= 0f)
+                return;
+            Matrix world = player.WorldPosition;
+            world.Translation = Vector3.Lerp(_kickStart, CasterPosition, frame / _actionKeys);
+            ModelObject.DrawFighterGhost(player, PlayerAction.PlayerSkillDragonkick, frame, world, alpha);
         }
 
         private void DrawBursts(Texture2D? texture, int firstKind, int lastKind, SamplerState sampler)

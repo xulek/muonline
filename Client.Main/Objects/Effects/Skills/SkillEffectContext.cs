@@ -18,6 +18,9 @@ namespace Client.Main.Objects.Effects.Skills
         /// </summary>
         public ushort TargetId { get; init; }
 
+        /// <summary>Secondary strikes share the primary strike's cast aura and sound.</summary>
+        public bool IsSecondaryTarget { get; init; }
+
         /// <summary>
         /// The skill ID being cast.
         /// </summary>

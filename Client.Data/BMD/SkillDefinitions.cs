@@ -282,6 +282,9 @@ namespace Client.Data.BMD
             Add(263, 250);  // Dark Side → PlayerSkillDarksideReady
             Add(264, 253);  // Dragon Roar → PlayerSkillDragonlore (MonkSystem: AT_SKILL_DRAGON_LOWER)
             Add(265, 252);  // Dragon Slasher → PlayerSkillDragonkick (MonkSystem: AT_SKILL_DRAGON_KICK)
+            Add(266, 255);  // Ignore Defense → PlayerSkillAttUpOurforces
+            Add(267, 256);  // Increase Health → PlayerSkillHpUpOurforces
+            Add(268, 255);  // Increase Block shares the Rage Fighter party buff cast
             Add(269, 137);  // Charge → PlayerAttackRush (ReceiveMagic: AT_SKILL_OCCUPY)
             Add(270, 254);  // Phoenix Shot → PlayerSkillPhoenixShot
             Add(48, 255);   // Swell Life → PlayerSkillAttUpOurforces

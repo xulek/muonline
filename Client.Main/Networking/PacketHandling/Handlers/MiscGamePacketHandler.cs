@@ -619,6 +619,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             try
             {
                 var status = new DuelStatus(packet);
+                if (packet.Length < DuelStatus.Length) return Task.CompletedTask;
                 for (int i = 0; i < 4; i++)
                 {
                     var channel = status[i];
@@ -644,9 +645,10 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                 if (init.Result == 0)
                 {
-                    _characterState.SetCurrentDuelChannel(init.RoomIndex);
+                    if (init.RoomIndex >= 4) return Task.CompletedTask;
                     _characterState.SetDuelPlayer(CharacterState.DuelPlayerType.Hero, init.Player1Id, init.Player1Name);
                     _characterState.SetDuelPlayer(CharacterState.DuelPlayerType.Enemy, init.Player2Id, init.Player2Name);
+                    _characterState.SetCurrentDuelChannel(init.RoomIndex);
                 }
                 else
                 {
@@ -684,8 +686,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 // SourceMain5.2: if nResult == 0 => clear watcher list
                 if (packet.Length >= 5 && packet.Span[4] == 0)
                 {
-                    _characterState.RemoveAllDuelWatchUsers();
-                    _characterState.SetCurrentDuelChannel(-1);
+                    if (_characterState.IsDuelSpectator)
+                        _characterState.EnableDuel(false);
                 }
             }
             catch (Exception ex)
@@ -717,7 +719,9 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             {
                 var list = new DuelSpectatorList(packet);
                 _characterState.RemoveAllDuelWatchUsers();
-                int count = Math.Min((int)list.Count, 10);
+                // OpenMU fills the fixed name slots but some versions leave Count at zero.
+                // AddDuelWatchUser ignores empty names.
+                int count = Math.Min(list.Count == 0 ? 10 : (int)list.Count, Math.Min(10, (packet.Length - 5) / 10));
                 for (int i = 0; i < count; i++)
                 {
                     _characterState.AddDuelWatchUser(list[i].Name);
@@ -845,6 +849,14 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             return;
         }
 
+        [PacketHandler(0xDE, 0x00)]
+        public Task HandleClassUnlocksAsync(Memory<byte> packet)
+        {
+            if (_targetVersion == TargetProtocolVersion.Season6 && packet.Length == 5)
+                _networkManager.CreationUnlocks = (CharacterCreationUnlockFlags)packet.Span[4];
+            return Task.CompletedTask;
+        }
+
         [PacketHandler(0xF3, 0x00)]  // CharacterList
         public Task HandleCharacterListAsync(Memory<byte> packet)
         {
@@ -867,6 +879,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                             _logger.LogWarning("CharacterList (S6) packet too short for header.");
                             return Task.CompletedTask;
                         }
+                        _networkManager.CreationUnlocks = (CharacterCreationUnlockFlags)packet.Span[4];
                         count = packet.Span[6];
                         offset = 8;
                         int remaining = Math.Max(0, packet.Length - offset);

@@ -10,6 +10,9 @@ using Client.Main.Controls;
 using Client.Main.Controls.UI;
 using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Game.Common;
+using Client.Main.Controls.UI.Game.Inventory;
+using Client.Main.Controls.UI.Ornate;
+using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
 using Client.Main.Helpers;
 using Client.Main.Models;
@@ -121,6 +124,12 @@ namespace Client.Main.Controls.UI.Game
         private string _tooltipText;
         private Vector2 _tooltipPosition;
         private string _worldName;
+        private readonly ClickTracker _commandClicks = new();
+        private static readonly string[] Orders = { "Attack", "Defend", "Wait" };
+        private Rectangle _renderedSource;
+        private int _group = -1;
+        private int _order = -1;
+        private long _nextCommand;
 
         public MiniMapControl(GameScene scene)
         {
@@ -588,6 +597,7 @@ namespace Client.Main.Controls.UI.Game
 
         public void Hide()
         {
+            ResetCommands();
             Visible = false;
             _tooltipText = null;
             if (Scene?.FocusControl == this)
@@ -603,6 +613,7 @@ namespace Client.Main.Controls.UI.Game
                 return;
             }
 
+            Interactive = CanCommand();
             base.Update(gameTime);
 
             if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) &&
@@ -614,6 +625,8 @@ namespace Client.Main.Controls.UI.Game
 
             Point mousePosition = MuGame.Instance.UiMouseState.Position;
             Rectangle mapRectangle = GetMapScreenRectangle();
+            if (Interactive) UpdateCommands(mapRectangle);
+            else ResetCommands();
 
             int scrollDelta = MuGame.Instance.UiMouseState.ScrollWheelValue -
                               MuGame.Instance.PrevUiMouseState.ScrollWheelValue;
@@ -637,6 +650,90 @@ namespace Client.Main.Controls.UI.Game
             }
 
             UpdateTooltip(mousePosition, mapRectangle);
+        }
+
+        private void ResetCommands()
+        {
+            _commandClicks.Reset();
+            _group = _order = -1;
+            Interactive = false;
+        }
+
+        private static bool CanCommand()
+        {
+            var network = MuGame.Network;
+            if (network?.GetCharacterState().MapId != CastleSiegeManager.SiegeMapId)
+                return false;
+            var guild = network.GetGuildManager();
+            var siege = network.GetCastleSiegeManager();
+            return guild.IsGuildMaster && (guild.IsAllianceMaster || guild.OwnGuild?.AllianceName == string.Empty)
+                && siege.IsBattleRunning && siege.Side != CastleSiegeManager.JoinSide.None;
+        }
+
+        // Seven group slots across the top, three orders across the bottom.
+        private static Rectangle CommandButton(Rectangle map, int index)
+        {
+            bool group = index < 7;
+            int width = map.Width / (group ? 7 : 3);
+            return new Rectangle(map.X + (group ? index : index - 7) * width + 3,
+                group ? map.Y : map.Bottom - 34, width - 6, 34);
+        }
+
+        private void UpdateCommands(Rectangle map)
+        {
+            var pointer = OrnatePointer.Capture();
+            int hit = 0;
+            if (IsMouseOver && map.Contains(pointer.Position))
+            {
+                hit = 11;
+                for (int i = 0; i < 10; i++)
+                    if (CommandButton(map, i).Contains(pointer.Position)) { hit = i + 1; break; }
+            }
+
+            int clicked = _commandClicks.Update(hit, pointer) - 1;
+            if (clicked < 0) return;
+            if (clicked < 7)
+            {
+                _group = _group == clicked ? -1 : clicked;
+                _order = -1;
+            }
+            else if (_group >= 0 && clicked < 10)
+            {
+                _order = _order == clicked - 7 ? -1 : clicked - 7;
+            }
+            else if (_order >= 0 && Environment.TickCount64 >= _nextCommand &&
+                     TryGetCommandTile(pointer.Position, map, _renderedSource, out Point tile))
+            {
+                _ = MuGame.Network.GetCastleSiegeService().SendCommandAsync((byte)_group, (byte)tile.X, (byte)tile.Y, (byte)_order);
+                _nextCommand = Environment.TickCount64 + 1000;
+                _order = -1;
+            }
+        }
+
+        // Invert TryGetLocalMapPosition using the last displayed crop, even if the hero moved this frame.
+        internal static bool TryGetCommandTile(Point pointer, Rectangle map, Rectangle source, out Point tile)
+        {
+            tile = default;
+            if (source.IsEmpty || !map.Contains(pointer)) return false;
+            var relative = new Vector2((pointer.X - map.X) / (float)map.Width - 0.5f,
+                                       (pointer.Y - map.Y) / (float)map.Height - 0.5f);
+            if (relative.LengthSquared() > 0.48f * 0.48f) return false;
+            var uv = Vector2.Transform(relative, Matrix.Transpose(MapRotationMatrix)) / MapCoverageScale;
+            tile = new Point((int)MathF.Round(source.Y + (uv.Y + 0.5f) * source.Height - TerrainTexturePadding),
+                             (int)MathF.Round(source.X + (uv.X + 0.5f) * source.Width - TerrainTexturePadding));
+            return (uint)tile.X < TerrainSize && (uint)tile.Y < TerrainSize;
+        }
+
+        private void DrawCommands(SpriteBatch sb)
+        {
+            Rectangle map = GetMapScreenRectangle();
+            for (int i = 0; i < 10; i++)
+            {
+                bool selected = i < 7 ? i == _group : i - 7 == _order;
+                PlayerShopUi.DrawButton(sb, CommandButton(map, i), i < 7 ? $"G{i + 1}" : Orders[i - 7],
+                    _commandClicks.IsHover(i + 1), i < 7 || _group >= 0,
+                    selected ? ModernHudTheme.Success : ModernHudTheme.Accent, Alpha);
+            }
         }
 
         private void UpdateTooltip(Point mousePosition, Rectangle mapRectangle)
@@ -687,7 +784,8 @@ namespace Client.Main.Controls.UI.Game
             try
             {
                 DrawMapSurface(spriteBatch);
-                DrawOverlayCaption(spriteBatch);
+                if (Interactive) DrawCommands(spriteBatch);
+                else DrawOverlayCaption(spriteBatch);
                 DrawTooltip(spriteBatch);
             }
             finally
@@ -778,6 +876,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void RenderMapSurface(GameTime gameTime)
         {
+            _renderedSource = Rectangle.Empty;
             _hoverTargets.Clear();
             if (_terrainMapTexture == null)
             {
@@ -819,6 +918,7 @@ namespace Client.Main.Controls.UI.Game
                     else
                     {
                         Rectangle source = GetMapSourceRectangle(player);
+                    _renderedSource = source;
                         Vector2 drawScale = new(
                             MapSize * MapCoverageScale / source.Width,
                             MapSize * MapCoverageScale / source.Height);
@@ -1016,11 +1116,24 @@ namespace Client.Main.Controls.UI.Game
         {
             var network = MuGame.Network;
             var siege = network?.GetCastleSiegeManager();
-            if (siege == null || network.GetCharacterState().MapId != Core.Client.CastleSiegeManager.SiegeMapId
-                || DateTime.UtcNow - siege.MiniMapUpdated > TimeSpan.FromSeconds(10))
-            {
+            if (siege == null || network.GetCharacterState().MapId != CastleSiegeManager.SiegeMapId)
                 return;
+
+            // Orders reach everyone on the side, not just masters receiving the position snapshots.
+            long now = Environment.TickCount64;
+            for (int i = 0; i < siege.Orders.Count; i++)
+            {
+                var order = siege.Orders[i];
+                if (order.ExpiresAt <= now ||
+                    !TryGetLocalMapPosition(new Vector2(order.X, order.Y), source, drawScale, center, out var point))
+                    continue;
+
+                var color = order.Order switch { 0 => Color.OrangeRed, 1 => Color.Cyan, _ => Color.Gold };
+                DrawProceduralMarker(spriteBatch, point, ProceduralMarkerKind.Portal, color);
+                if (_font != null)
+                    DrawTextWithShadow(spriteBatch, $"G{i + 1} {Orders[order.Order]}", point + new Vector2(8, -14), color, 0.32f);
             }
+            if (DateTime.UtcNow - siege.MiniMapUpdated > TimeSpan.FromSeconds(10)) return;
 
             foreach (var (x, y) in siege.MiniMapPlayers)
             {

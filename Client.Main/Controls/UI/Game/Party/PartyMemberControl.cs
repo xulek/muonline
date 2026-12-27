@@ -13,6 +13,7 @@ namespace Client.Main.Controls.UI.Game.Party
         
         private readonly LabelControl _healthPercentLabel;
         private readonly ButtonControl _leaveButton;
+        private PartyMemberInfo _pressedMember;
 
         private readonly ColorBarControl[] _healthSegments;
 
@@ -23,6 +24,7 @@ namespace Client.Main.Controls.UI.Game.Party
 
         public PartyMemberControl()
         {
+            Interactive = true;
             AutoViewSize = false;
             ViewSize = IsSeason6 ? new Point(240, 42) : new Point(160, 48);
             BackgroundColor = IsSeason6 ? ModernHudTheme.BgDark * 0.94f : new Color(15, 15, 25) * 0.9f;
@@ -150,7 +152,7 @@ namespace Client.Main.Controls.UI.Game.Party
             }
         }
 
-        public void UpdateData(PartyMemberInfo memberInfo, bool isCurrentPlayer = false)
+        public void UpdateData(PartyMemberInfo memberInfo, bool isCurrentPlayer = false, bool isLeader = false)
         {
             MemberInfo = memberInfo;
             IsCurrentPlayer = isCurrentPlayer;
@@ -178,7 +180,7 @@ namespace Client.Main.Controls.UI.Game.Party
             string mapName = MapDatabase.GetMapName(memberInfo.MapId);
             _infoLabel.Text = $"{mapName} ({memberInfo.PositionX}, {memberInfo.PositionY})";
 
-            _leaveButton.Visible = isCurrentPlayer;
+            _leaveButton.Visible = isCurrentPlayer || isLeader;
 
             if (isCurrentPlayer)
             {
@@ -226,13 +228,21 @@ namespace Client.Main.Controls.UI.Game.Party
             }
         }
 
+        public override void Update(GameTime gameTime)
+        {
+            if (CurrentMouseState.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed &&
+                PreviousMouseState.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Released)
+                _pressedMember = _leaveButton.Visible && _leaveButton.DisplayRectangle.Contains(CurrentMouseState.Position)
+                    ? MemberInfo : null;
+            base.Update(gameTime);
+        }
+
         private void OnLeaveButtonClick(object sender, System.EventArgs e)
         {
-            if (IsCurrentPlayer && MemberInfo != null)
-            {
-                var characterService = MuGame.Network?.GetCharacterService();
-                _ = characterService?.SendPartyKickRequestAsync(MemberInfo.Index);
-            }
+            if (_pressedMember != null && Parent is PartyPanelControl panel &&
+                MemberInfo?.Index == _pressedMember.Index && MemberInfo.Name == _pressedMember.Name)
+                panel.RequestRemoval(_pressedMember);
+            _pressedMember = null;
         }
     }
 }

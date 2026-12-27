@@ -228,6 +228,11 @@ float4 MainPS(VertexShaderOutput input) : COLOR0
     float2 extraUv = lowChromeDouble ? chrome2Uv : float2(legacy, 1.0 - legacy);
 
     float2 diffuseUv = uv;
+    if (overlayMode > 7.5) // RENDER_CHROME7
+    {
+        float diagonal = (normal.z + normal.x) * 0.8;
+        diffuseUv = float2(diagonal, diagonal);
+    }
     if (isOverlay)
         diffuseUv += ChromeOverlayUvOffset;
 
@@ -244,7 +249,7 @@ float4 MainPS(VertexShaderOutput input) : COLOR0
     float3 overlayRgb = chrome02;
     if (overlayMode < 1.5)
         overlayRgb = chrome01;
-    else if (overlayMode > 2.5 && overlayMode < 3.5)
+    else if ((overlayMode > 2.5 && overlayMode < 3.5) || overlayMode > 7.5)
         overlayRgb = diffuse.rgb;
     else if (overlayMode > 4.5 && overlayMode < 5.5)
         overlayRgb = shiny01;

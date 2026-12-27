@@ -307,9 +307,14 @@ state.ClearChaosMachineItems();
 
     byte[] itemData = [0xE0, 0x0D, 0, 10, 0];
     state.AddOrUpdateInventoryItem(45, itemData);
+    // A delayed A9 response can still refer to the previous occupant of the slot.
+    state.SetPetInfo(0, 45, 12, 3456, 80);
+    state.ShouldRequestPetInfo(0, 45);
     Check(state.TryBeginStorageMove(ItemStorageKind.Inventory, 45, ItemStorageKind.SeedMountCrafting, 1),
           "The move records the exact destination, including the Seed Researcher storage");
     await Route(C1([0x24, (byte)ItemStorageKind.SeedMountCrafting, 1, .. itemData]));
+    Check(!state.TryGetPetInfo(0, 45, out _) && state.ShouldRequestPetInfo(0, 45),
+          "Reusing a moved inventory slot must not display stale pet data or delay a fresh A9 request");
     Check(state.GetInventoryItems().All(item => item.Key != 45) && state.GetChaosMachineItems().Any(item => item.Key == 1),
           "A confirmed seed storage move updates the mix grid instead of writing to inventory slot 1");
     mixWindow.Hide();
@@ -362,13 +367,22 @@ Check(state.VaultProtectionState == 1, "83 vault locked");
 await Route(C1(0x83, 12));
 Check(state.VaultProtectionState == 12, "83 vault unlocked");
 
-// A9 PetInfoResponse: Dark Horse in inventory slot 20, level 12, 3456 exp, 80 % life.
+// A9 PetInfoResponse: Dark Horse in inventory slot 20, level 12, 3456 exp, 80 durability.
 var pet = new byte[13];
 pet[0] = 0xC1; pet[1] = 13; pet[2] = 0xA9; pet[3] = 1; pet[4] = 0; pet[5] = 20; pet[6] = 12;
 BinaryPrimitives.WriteUInt32LittleEndian(pet.AsSpan(8), 3456);
 pet[12] = 80;
 await Route(pet);
 Check(state.TryGetPetInfo(0, 20, out var petInfo) && petInfo == (12, 3456u, 80), "A9 pet info stored", $"{petInfo}");
+
+// The pet pane must see level-ups immediately and never keep the last pet's stats after removal.
+pet[4] = 0xFE;
+pet[5] = 8;
+pet[6] = 13;
+await Route(pet);
+Check(state.TryGetPetInfo(0, 8, out var equippedPet) && equippedPet.Level == 13, "A9 level-up updates equipped pet");
+state.RemoveInventoryItem(8);
+Check(!state.TryGetPetInfo(0, 8, out _), "A9 old pet details discarded when slot clears");
 
 // F3/20 SummonHealthUpdate and F3/07 PoisonDamage.
 await Route(C1(0xF3, 0x20, 55));
@@ -433,6 +447,20 @@ transformed[38] = 1; transformed[39] = 7; // one effect
 await Route(C2(0x45, transformed));
 var ringer = network.GetScopeManager().GetScopeItems(ScopeObjectType.Npc).OfType<NpcScopeObject>().FirstOrDefault(n => n.Id == 0x0101);
 Check(ringer != null && ringer.TypeNumber == 2 && ringer.Name == "Ringer", "45 transformed player in scope as its skin", $"{ringer?.Name} type {ringer?.TypeNumber}");
+
+// Effect status carries no caster stats. Only a matching self-cast may estimate the amount.
+var buffProbe = new CharacterState(logs) { Id = 0x42, Energy = 700 };
+buffProbe.ActivateBuff(1, 0x42);
+Check(buffProbe.GetActiveBuffs().Single().ValueText == BuffDefinitionRegistry.GetValueText((BuffEffectId)1),
+    "An unknown caster must not inherit the hero's energy");
+buffProbe.NoteLocalSkillCast(28);
+buffProbe.ActivateBuff(1, 0x8042);
+Check(buffProbe.GetActiveBuffs().Single().ValueText.Contains("103"),
+    "Self-cast Greater Damage displays its base plus one damage per seven energy");
+buffProbe.ClearActiveBuffs();
+buffProbe.ActivateBuff(1, 0x42);
+Check(!buffProbe.GetActiveBuffs().Single().ValueText.Contains("103"),
+    "Resetting the character drops the previous cast context");
 
 // Soul Barrier is effect 4 on the wire. Its activation and removal must reach
 // the shared visual manager even when the server sets the high bit of the player ID.
@@ -817,6 +845,20 @@ await Route(selectedInfo);
 _ = DrainLoginOutput();
 Check(network.CurrentState == ClientConnectionState.InGame && state.Name == "Tester",
     "Gameplay updates start after the first character's information arrives");
+
+// Cancellation sends the learned skill, not the buff number. A confirmation for
+// an earlier activation must never cancel a freshly renewed effect.
+state.AddOrUpdateSkill(new SkillEntryState { SkillId = 380, SkillLevel = 1 });
+await Route(C1(0x07, 1, 0x80, 0x42, 138));
+var wizardBuff = state.GetActiveBuffs().Single(b => b.EffectId == 138);
+await network.GetCharacterService().CancelBuffAsync(wizardBuff);
+Check(DrainLoginOutput() is [0xC1, 7, 0x1B, 1, 0x7C, 0, 0x42] && state.HasActiveBuff(138, state.Id),
+    "Cancelling Wizardry Strengthener sends skill 380 and waits for server removal");
+await Route(C1(0x07, 1, 0x00, 0x42, 138));
+await network.GetCharacterService().CancelBuffAsync(wizardBuff);
+Check(DrainLoginOutput().Length == 0, "A stale confirmation cannot remove a replacement buff");
+await Route(C1(0x07, 0, 0x00, 0x42, 138));
+state.RemoveSkill(380);
 
 Check(!await network.SendWalkRequestAsync(1, 2, new byte[16]) && DrainLoginOutput().Length == 0,
     "The four-bit walk count cannot wrap and silently send an empty segment");
@@ -1223,6 +1265,29 @@ state.RemoveInventoryItem(25);
 Check(!state.TryGetItemExpiration(25, out _), "A removed period item does not leave an expiry on the slot");
 
 await Route([0xC3, 9, 0x4A, 0x01, 0x0E, 0, 0x42, 0x80, 0x43]);
+
+// Each 4B is a fresh, ordered cast. The server pads unused slots with 10000.
+{
+    var parseTargets = typeof(Client.Main.Networking.PacketHandling.Handlers.CharacterDataHandler)
+        .GetMethod("GetDarkSideTargets", BindingFlags.Static | BindingFlags.NonPublic)!;
+    ushort[] ReadTargets(byte[] bytes)
+    {
+        MUnique.OpenMU.Network.Packets.ServerToClient.RageAttackRangeResponse response = bytes.AsMemory();
+        return (ushort[])parseTargets.Invoke(null, [response, (ushort)0x42])!;
+    }
+
+    var full = C1(0x4B, 0, 7, 1, 1, 2, 2, 2, 3, 2, 4, 2, 5, 2);
+    var one = C1(0x4B, 0, 0x2F, 2, 0x42, 0, 7, 0, 7, 0, 0x10, 0x27, 0x10, 0x27);
+    var empty = C1(0x4B, 0, 7, 1, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27);
+    Check(ReadTargets(full).SequenceEqual(new ushort[] { 513, 514, 515, 516, 517 }),
+        "Dark Side preserves all five server targets and their little-endian IDs");
+    Check(ReadTargets(one).SequenceEqual(new ushort[] { 7 }) && ReadTargets(empty).Length == 0,
+        "Dark Side excludes caster, duplicates and padding without reusing a previous cast");
+    await Route(full);
+    await Route(one);
+    await Route(empty);
+    await Route(C1(0x4B, 0, 7, 1));
+}
 
 // Nothing of the above may end up as unhandled.
 var unhandled = router.GetUnhandledPacketCounts();

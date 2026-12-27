@@ -68,6 +68,12 @@ namespace Client.Main.Scenes
             _chatLog = chatLog;
             _objectEditorController = objectEditorController;
             _logger = logger ?? NullLogger.Instance;
+            if (_pauseMenu != null)
+                _pauseMenu.Guide.CommandChosen += command =>
+                {
+                    _pauseMenu.ResumeGame();
+                    _chatInput.EditCommand(command);
+                };
 
             _global = new HotkeySet(_logger, "GameScene.Global");
             _inWorld = new HotkeySet(_logger, "GameScene.InWorld");
@@ -177,6 +183,10 @@ namespace Client.Main.Scenes
                     when: WhenMoveCommandFocused);
             }
 
+            hotkeys.OnKeyPressed(Keys.F1, HotkeyModifiers.None, _ => ToggleGuide(false),
+                when: CanToggleGuide, exactModifiers: true);
+            hotkeys.OnKeyPressed(Keys.J, HotkeyModifiers.None, _ => ToggleGuide(true),
+                when: CanToggleGuide, exactModifiers: true);
             hotkeys.OnKeyPressed(Keys.I, ToggleInventory, when: WhenNotUiInput);
             hotkeys.OnKeyPressed(Keys.V, ToggleInventory, when: WhenNotUiInput);
             hotkeys.OnKeyPressed(Keys.C, ToggleCharacterInfo, when: WhenCharacterInfoToggle);
@@ -216,6 +226,19 @@ namespace Client.Main.Scenes
 
             // Space bar to pick up nearest item in range
             hotkeys.OnKeyPressed(Keys.Space, PickupNearestItem, when: WhenNotUiInput);
+        }
+
+        private bool CanToggleGuide(HotkeyContext context) => _pauseMenu != null &&
+            !_chatInput.Visible && !_scene.IsTextInputActive &&
+            _scene.FocusControl is not TextFieldControl { Visible: true } &&
+            (!context.IsUiInputActive || _pauseMenu.Guide.Visible);
+
+        private void ToggleGuide(bool commands)
+        {
+            if (_pauseMenu.Guide.Visible && _pauseMenu.Guide.ShowingCommands == commands)
+                _pauseMenu.ResumeGame();
+            else
+                _pauseMenu.OpenGuide(commands);
         }
 
         private void TogglePauseMenu(HotkeyContext context)

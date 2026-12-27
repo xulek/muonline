@@ -21,6 +21,15 @@ void Check(bool ok, string name)
     if (!ok) failures++;
 }
 
+Check(SkillDefinitions.GetSkillAnimation(265) == (int)PlayerAction.PlayerSkillDragonkick,
+    "Dragon Slasher enters the kick action that drives the two earlier body poses");
+foreach (int skillId in new[] { 266, 267, 268 })
+{
+    var action = (PlayerAction)SkillDefinitions.GetSkillAnimation(skillId);
+    Check(action is PlayerAction.PlayerSkillAttUpOurforces or PlayerAction.PlayerSkillHpUpOurforces,
+        $"Rage Fighter buff {skillId} triggers the animated body flash instead of generic magic");
+}
+
 Check(SkillDefinitions.GetSkillType(236) == SkillType.Area && SkillDefinitions.GetSkillAnimation(236) == 184,
     "Flame Strike uses the area cast and the original animation");
 Check(string.IsNullOrEmpty(SkillDefinitions.GetSkillSound(236)), "Flame Strike sound is reserved for release");

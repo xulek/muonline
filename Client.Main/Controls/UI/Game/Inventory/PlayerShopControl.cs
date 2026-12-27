@@ -73,12 +73,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
         }
 
         public bool AcceptList(ushort ownerId, string ownerName, string storeName,
-            IReadOnlyList<(byte Slot, byte[] ItemData, uint Price)> items, bool isUpdate)
+            IReadOnlyList<(byte Slot, byte[] ItemData, uint Price)> items, bool isUpdate, IReadOnlyDictionary<byte, ushort>? currencies = null)
         {
             if (isUpdate ? !Visible || _ownerId != ownerId : _requestedOwner != ownerId)
                 return false;
             _requestedOwner = null;
-            OpenShop(ownerId, ownerName, storeName, items);
+            OpenShop(ownerId, ownerName, storeName, items, currencies);
             return true;
         }
 
@@ -107,7 +107,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
             RefreshRequested?.Invoke(ownerId, ownerName);
         }
 
-        public void OpenShop(ushort ownerId, string ownerName, string storeName, IReadOnlyList<(byte Slot, byte[] ItemData, uint Price)> items)
+        public void OpenShop(ushort ownerId, string ownerName, string storeName, IReadOnlyList<(byte Slot, byte[] ItemData, uint Price)> items,
+            IReadOnlyDictionary<byte, ushort>? currencies = null)
         {
             bool refresh = Visible && _ownerId == ownerId;
             _ownerId = ownerId;
@@ -127,7 +128,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (!Fits(occupied, cell, item) && !TryFindFree(occupied, item, out cell)) continue;
                 item.GridPosition = cell;
                 Mark(occupied, cell, item);
-                _items.Add(new ShopItemEntry(slot, price, item, known));
+                ushort? currency = currencies != null && currencies.TryGetValue(slot, out ushort type) ? type : null;
+                _items.Add(new ShopItemEntry(slot, price, item, known, currency));
             }
 
             if (!refresh)
@@ -244,7 +246,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 RequestDialog.ShowInfo("This item or its price cannot be identified. Purchase is unavailable.");
                 return;
             }
-            if (entry.Price > CurrentZen)
+            if (entry.Currency == null && entry.Price > CurrentZen)
             {
                 RequestDialog.ShowInfo($"Not enough Zen. {itemName} costs {PlayerShopUi.FormatZen(entry.Price)} Zen, you have {PlayerShopUi.FormatZen(CurrentZen)}.");
                 return;
@@ -252,7 +254,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
             ushort ownerId = _ownerId;
             string ownerName = _ownerName;
-            RequestDialog.Show($"Buy {itemName} for {PlayerShopUi.FormatZen(entry.Price)} Zen?",
+            RequestDialog.Show($"Buy {itemName} for {PlayerShopUi.FormatPrice(entry.Price, entry.Currency)}?",
                 onAccept: () =>
                 {
                     if (Visible && !_purchasePending && _ownerId == ownerId && _ownerName == ownerName && _items.Contains(entry))
@@ -290,9 +292,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 {
                     var item = entry.Item;
                     var itemRect = PlayerShopUi.CellRect(grid, item.GridPosition, item.Definition.Width, item.Definition.Height);
-                    bool affordable = entry.Price <= zen;
+                    bool affordable = entry.Currency.HasValue || entry.Price <= zen;
                     PlayerShopUi.DrawItem(sb, _textures, item, itemRect, entry == _hovered, !affordable, gameTime, Alpha);
-                    PlayerShopUi.DrawPriceTag(sb, itemRect, entry.Price, affordable ? null : ModernHudTheme.Danger, Alpha);
+                    PlayerShopUi.DrawPriceTag(sb, itemRect, entry.Price, affordable ? null : ModernHudTheme.Danger, Alpha, entry.Currency);
                 }
 
                 if (_items.Count == 0)
@@ -347,9 +349,11 @@ namespace Client.Main.Controls.UI.Game.Inventory
             // TOOLTIP_TYPE_PURCHASE_SHOP: price (GlobalText 63) and "short of Zen" (423) come from the tooltip.
             var lines = ItemUiHelper.BuildTooltipLines(_hovered.Item, new Core.Utilities.ItemTooltip.ItemTooltipContext
             {
-                Type = Core.Utilities.ItemTooltip.ItemTooltipType.PurchaseShop,
-                PersonalShopPrice = _hovered.Price,
+                Type = _hovered.Currency.HasValue ? Core.Utilities.ItemTooltip.ItemTooltipType.Inventory : Core.Utilities.ItemTooltip.ItemTooltipType.PurchaseShop,
+                PersonalShopPrice = _hovered.Currency.HasValue ? null : _hovered.Price,
             });
+            if (_hovered.Currency.HasValue)
+                lines.Add((PlayerShopUi.FormatPrice(_hovered.Price, _hovered.Currency), ModernHudTheme.TextGold));
             if (!_hovered.Known)
                 lines.Add(("Unknown item - cannot be bought", ModernHudTheme.Danger));
 
@@ -395,6 +399,6 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 occupied[x, y] = true;
         }
 
-        private sealed record ShopItemEntry(byte Slot, uint Price, InventoryItem Item, bool Known);
+        private sealed record ShopItemEntry(byte Slot, uint Price, InventoryItem Item, bool Known, ushort? Currency);
     }
 }

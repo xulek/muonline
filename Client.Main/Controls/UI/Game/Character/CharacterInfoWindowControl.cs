@@ -780,6 +780,7 @@ namespace Client.Main.Controls.UI.Game.Character
                     {
                         DrawOrnate(spriteBatch);
                     }
+                    DrawStatHint(spriteBatch, font);
                     return;
                 }
 
@@ -791,11 +792,79 @@ namespace Client.Main.Controls.UI.Game.Character
                 DrawTexts(spriteBatch, font);
                 DrawButtons(spriteBatch);
                 DrawHeaderCloseButton(spriteBatch);
+                DrawStatHint(spriteBatch, font);
             }
             finally
             {
                 scope?.Dispose();
             }
+        }
+
+        private void DrawStatHint(SpriteBatch sb, SpriteFont font)
+        {
+            if (_characterState == null || !IsMouseOver)
+                return;
+
+            Point mouse = PointerForHitTest(MuGame.Instance.UiMouseState.Position);
+            Point local = OrnateToLayout(mouse) - DisplayRectangle.Location;
+            bool OverStat(int index)
+            {
+                if (IsSeason6)
+                    return local.X >= 20 && local.X < WINDOW_WIDTH - 72 &&
+                           local.Y >= s_statRowY[index] - 4 && local.Y < s_statRowY[index] + (index == 4 ? 15 : 45);
+                if (_ornateCards.Count <= index)
+                    return false;
+                var card = _ornateCards[index];
+                return card.Local.Contains(local) && !card.PlusLocal.Contains(local);
+            }
+
+            string text;
+            if (OverStat(0))
+            {
+                // OpenMU Luck and ExcellentPhysical/Wizardry/Curse option 6.
+                // Report their contribution only. The server also applies master and set bonuses.
+                int critical = 0, excellent = 0;
+                for (byte slot = 0; slot <= 9; slot++)
+                {
+                    var data = _characterState.GetInventorySlot(slot);
+                    if (slot == 8 || !ItemDatabase.TryGetItemGroupAndNumber(data, out byte group, out _))
+                        continue;
+                    var item = ItemDatabase.ParseItemDetails(data);
+                    if (item.Durability == 0)
+                        continue;
+                    if (item.HasLuck)
+                        critical += 5;
+                    if ((group <= 5 || slot == 9) && (item.ExcellentFlags & 0x20) != 0)
+                        excellent += 10;
+                }
+
+                text = $"Equipment bonuses\nCritical chance (Luck) +{critical}%\nExcellent chance +{excellent}%" +
+                       "\nCritical: max base damage\nExcellent: max base damage +20%";
+            }
+            else if (_lastIsDarkLordFamily && OverStat(4))
+            {
+                // OpenMU ClassDarkLord and Season Six Earthshake, before other modifiers.
+                int cmd = _characterState.TotalLeadership;
+                text = $"Command bonuses\nPvM attack rate +{cmd / 10}" +
+                       $"\nRaven damage +{cmd / 8} ~ +{cmd / 4}\nRaven speed +{cmd / 50}" +
+                       $"\nDark Horse Earthshake +{cmd / 5}";
+            }
+            else
+            {
+                return;
+            }
+
+            const float scale = 0.52f;
+            Vector2 size = font.MeasureString(text) * scale;
+            int width = (int)MathF.Ceiling(size.X) + 16;
+            int height = (int)MathF.Ceiling(size.Y) + 12;
+            int x = mouse.X + 12 + width <= UiScaler.VirtualSize.X ? mouse.X + 12 : Math.Max(0, mouse.X - width - 12);
+            int y = Math.Clamp(mouse.Y, 0, Math.Max(0, UiScaler.VirtualSize.Y - height));
+            var bounds = new Rectangle(x, y, width, height);
+            sb.Draw(GraphicsManager.Instance.Pixel, bounds, new Color(11, 13, 18, 245));
+            UiDrawHelper.DrawBorder(sb, bounds, ModernHudTheme.BorderOuter);
+            sb.DrawString(font, text, new Vector2(x + 8, y + 6), ModernHudTheme.TextWhite,
+                0f, Vector2.Zero, scale, SpriteEffects.None, 0f);
         }
 
         private void DrawTexts(SpriteBatch spriteBatch, SpriteFont font)

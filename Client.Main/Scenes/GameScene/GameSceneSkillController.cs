@@ -3,6 +3,7 @@ using Client.Data.ATT;
 using Client.Main.Controls;
 using Client.Main.Controls.UI.Game;
 using Client.Main.Controls.UI.Game.Hud;
+using Client.Main.Controls.UI.Game.Party;
 using Client.Main.Controls.UI.Game.Skills;
 using Client.Main.Core.Utilities;
 using Client.Main.Objects;
@@ -20,6 +21,7 @@ namespace Client.Main.Scenes
     internal sealed class GameSceneSkillController
     {
         private const ushort TeleportSkillId = 6;
+        private const ushort TeleportAllySkillId = 15;
         private const ushort SoulBarrierSkillId = 16;
         private const ushort InvisibilitySkillId = 70;
         private const ushort CancelInvisibilitySkillId = 71;
@@ -45,6 +47,7 @@ namespace Client.Main.Scenes
         private bool _pendingSkillHasLocation;
         private uint _pendingSkillRange;
         private bool _pendingSkillIsArea;
+        private bool _pendingPartyCast;
         private WalkerObject _pendingSkillTarget;
         private byte _nextAreaSkillAnimationCounter;
         private bool _novaCharging;
@@ -106,6 +109,17 @@ namespace Client.Main.Scenes
             if (_novaCharging && (rightJustReleased || leftJustPressed))
             {
                 TryReleaseNovaCharge(hero, walkableForSkills);
+                return;
+            }
+
+            // BaseScene has already consumed the card's UI click. Only the top card may
+            // redirect a support skill, never its removal button or a covered row.
+            if (_scene.MouseControl is PartyMemberControl card && card.IsMouseOver &&
+                (rightJustPressed || (MuGame.Instance.UiMouseState.LeftButton == ButtonState.Pressed &&
+                                      MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Released)))
+            {
+                CastFromPartyCard(card, skill, hero, walkableForSkills);
+                _scene.SetMouseInputConsumed();
                 return;
             }
 
@@ -680,7 +694,8 @@ namespace Client.Main.Scenes
 
             if (walker is PlayerObject targetPlayer)
             {
-                if (targetPlayer.IsDead || !CanUseSkillOnPlayer(_pendingSkill.SkillId, targetPlayer))
+                if (targetPlayer.IsDead || !CanUseSkillOnPlayer(_pendingSkill.SkillId, targetPlayer) ||
+                    (_pendingPartyCast && (!targetPlayer.Visible || !IsPartyMember(targetPlayer))))
                 {
                     ClearPendingSkill();
                     return;
@@ -733,6 +748,7 @@ namespace Client.Main.Scenes
             _pendingSkillHasLocation = false;
             _pendingSkillRange = 0;
             _pendingSkillIsArea = false;
+            _pendingPartyCast = false;
             _pendingSkillTarget = null;
         }
 
@@ -905,6 +921,71 @@ namespace Client.Main.Scenes
             return true;
         }
 
+        private void CastFromPartyCard(PartyMemberControl card, Core.Client.SkillEntryState skill,
+            PlayerObject hero, WalkableWorldControl world)
+        {
+            var member = card.MemberInfo;
+            if (skill == null || (!IsPartySupportSkill(skill.SkillId) && skill.SkillId != TeleportAllySkillId) ||
+                hero == null || hero.IsDead ||
+                world == null || member == null || member.MapId != world.MapId || _novaCharging ||
+                world.Terrain.RequestTerrainFlag((int)hero.Location.X, (int)hero.Location.Y).HasFlag(TWFlags.SafeZone))
+                return;
+
+            if (card.IsCurrentPlayer)
+            {
+                if (skill.SkillId == TeleportAllySkillId)
+                    return;
+                ClearPendingSkill();
+                UseSelfSkill(skill, hero);
+                return;
+            }
+
+            if (member.Id == 0 || !world.TryGetWalkerById(member.Id, out var walker) ||
+                walker is not PlayerObject target || target.World != world || !target.Visible || target.IsDead ||
+                !string.Equals(member.Name, target.Name, StringComparison.OrdinalIgnoreCase) || !IsPartyMember(target))
+                return;
+
+            ClearPendingSkill();
+            uint range = SkillDatabase.GetSkillRange(skill.SkillId);
+            if (skill.SkillId == TeleportAllySkillId)
+            {
+                if (IsInSkillRange(target.Location, range))
+                    TeleportAlly(skill, hero, target, world);
+                return;
+            }
+            if (IsInSkillRange(target.Location, range))
+                UseSkillOnPlayerTarget(skill, target);
+            else
+            {
+                QueueSkillCast(skill, target, range, isAreaSkill: false);
+                _pendingPartyCast = _pendingSkill != null;
+            }
+        }
+
+        private void TeleportAlly(Core.Client.SkillEntryState skill, PlayerObject hero, PlayerObject target,
+            WalkableWorldControl world)
+        {
+            // ClassAttack.cpp picks an adjacent destination. Leave the actual move to the server.
+            int start = Random.Shared.Next(8);
+            for (int i = 0; i < 8; i++)
+            {
+                int slot = (start + i) % 8;
+                if (slot >= 4) slot++; // skip the caster's tile
+                int x = (int)hero.Location.X + slot % 3 - 1;
+                int y = (int)hero.Location.Y + slot / 3 - 1;
+                if (x < 0 || y < 0 || x >= Constants.TERRAIN_SIZE || y >= Constants.TERRAIN_SIZE ||
+                    !world.IsWalkable(new Vector2(x, y)) || world.Terrain.RequestTerrainFlag(x, y).HasFlag(TWFlags.SafeZone))
+                    continue;
+
+                if (TryBeginSkillCast(skill, hero))
+                    _ = MuGame.Network.GetCharacterService().SendTeleportAllyAsync(target.NetworkId, (byte)x, (byte)y);
+                return;
+            }
+        }
+
+        private static bool IsPartySupportSkill(ushort id) =>
+            IsElfSupportSkill(id) || id is SoulBarrierSkillId or 217 or 403 or 404 or 413 or 417 or 420 or 422 or 423;
+
         private static bool IsPartyMember(PlayerObject target) =>
             MuGame.Network?.GetPartyManager()?.IsMember(target.NetworkId) == true;
 
@@ -914,7 +995,7 @@ namespace Client.Main.Scenes
         private bool CanUseSkillOnPlayer(ushort skillId, PlayerObject target) =>
             skillId is InvisibilitySkillId or CancelInvisibilitySkillId or AbolishMagicSkillId ||
             IsElfSupportSkill(skillId) ||
-            (skillId == SoulBarrierSkillId ? IsPartyMember(target) : _isDuelAttackTarget(target));
+            (IsPartySupportSkill(skillId) ? IsPartyMember(target) : _isDuelAttackTarget(target));
 
         private bool UseAreaSkill(Core.Client.SkillEntryState skill, ushort extraTargetId = 0, Vector2? targetLocationOverride = null)
         {
@@ -1064,6 +1145,10 @@ namespace Client.Main.Scenes
         /// </summary>
         private void SpawnLocalSkillVisual(ushort skillId, PlayerObject hero, ushort targetId, Vector3 targetPosition)
         {
+            // The server can replace the selected target or return an empty Dark Side list.
+            if (skillId is 263 or 559 && MuGame.Network?.TargetVersion == Core.Client.TargetProtocolVersion.Season6)
+                return;
+
             if (skillId is NovaSkillId or NovaStartSkillId or TeleportSkillId ||
                 _scene.World is not WalkableWorldControl world)
                 return;

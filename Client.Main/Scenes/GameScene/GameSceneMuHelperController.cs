@@ -11,7 +11,9 @@ using Client.Main.Core.Utilities;
 using Client.Main.Models;
 using Client.Main.Objects;
 using Client.Main.Objects.Player;
+using Client.Main.Objects.Pets;
 using Microsoft.Xna.Framework;
+using MUnique.OpenMU.Network.Packets.ClientToServer;
 
 namespace Client.Main.Scenes
 {
@@ -50,6 +52,8 @@ namespace Client.Main.Scenes
         private Vector2 _origin;
         private double _nextTickMs, _nextPotionMs, _awaySinceMs;
         private ushort _targetId;
+        private double _startedSeconds;
+        private bool _ravenCommandSent;
         private int _comboStep;
 
         public GameSceneMuHelperController(GameScene scene)
@@ -103,7 +107,7 @@ namespace Client.Main.Scenes
 
             double now = gameTime.TotalGameTime.TotalMilliseconds;
             if (!_active)
-                Begin(hero, world);
+                Begin(hero, world, gameTime.TotalGameTime.TotalSeconds);
             if (hero.IsDead) { Stop("MU Helper stopped: character died."); return; }
             if (!ReferenceEquals(world, _world)) { Stop("MU Helper stopped: map changed."); return; }
             if (world.Terrain.RequestTerrainFlag((int)hero.Location.X, (int)hero.Location.Y).HasFlag(TWFlags.SafeZone))
@@ -118,6 +122,14 @@ namespace Client.Main.Scenes
             var config = MuHelperState.GetConfig(state.Name);
             int range = Math.Max(1, config.HuntingRange);
 
+            if (!_ravenCommandSent && config.UseDarkRaven && config.DarkRavenMode is >= 0 and <= 2 &&
+                hero.EquippedHelper?.Kind == FlyingHelperKind.DarkRaven)
+            {
+                // The three helper choices match Normal, AttackRandom and AttackWithOwner.
+                _ravenCommandSent = true;
+                _ = network.GetCharacterService().SendDarkRavenCommandAsync((PetCommandMode)config.DarkRavenMode, 0xFFFF);
+            }
+
             DrinkPotion(config, state, now);
             if (hero.IsAttackOrSkillAnimationPlaying())
                 return;
@@ -125,14 +137,16 @@ namespace Client.Main.Scenes
                 return;
             if (hero.IsMoving || hero.MovementIntent)
                 return;
-            if (Regroup(config, hero, range, now))
+            if (Regroup(config, hero, world, range, now))
                 return;
             Attack(config, hero, world, state, range, now);
         }
 
-        private void Begin(HeroObject hero, WorldControl world)
+        private void Begin(HeroObject hero, WorldControl world, double startedSeconds)
         {
             _active = true;
+            _startedSeconds = startedSeconds;
+            _ravenCommandSent = false;
             _world = world;
             _origin = hero.Location;
             _targetId = 0;
@@ -214,7 +228,7 @@ namespace Client.Main.Scenes
                         return true;
             }
 
-            if (c.UseDrainLife && HpPercent(state) <= c.DrainLifeThreshold && FindTarget(world, hero, range, now) is { } target)
+            if (c.UseDrainLife && HpPercent(state) <= c.DrainLifeThreshold && FindTarget(c, world, hero, range, now) is { } target)
             {
                 foreach (ushort id in DrainLifeSkillIds)
                     if (state.FindSkill(id) is { } drain && InSkillRange(hero, target, id) && Skills.CastSkillFromHotbar(drain, target))
@@ -371,7 +385,7 @@ namespace Client.Main.Scenes
         // ─────────────────────────────── Hunting ───────────────────────────────
 
         /// <summary>Walks back to the start position when out of range, or after the max. time away.</summary>
-        private bool Regroup(MuHelperConfig c, HeroObject hero, int range, double now)
+        private bool Regroup(MuHelperConfig c, HeroObject hero, WalkableWorldControl world, int range, double now)
         {
             float distance = Vector2.Distance(hero.Location, _origin);
             if (distance <= AtOrigin)
@@ -383,7 +397,10 @@ namespace Client.Main.Scenes
             if (_awaySinceMs < 0)
                 _awaySinceMs = now;
             bool awayTooLong = c.ReturnToOriginalPosition && c.MaxSecondsAway > 0 && now - _awaySinceMs >= c.MaxSecondsAway * 1000.0;
-            if (!awayTooLong && distance <= range)
+            // Let the hero finish a counterattack outside the hunting circle, but honor the return timer.
+            if (!awayTooLong && (distance <= range || (c.LongRangeCounterAttack && _targetId != 0 &&
+                world.TryGetWalkerById(_targetId, out var walker) && walker is MonsterObject monster &&
+                !monster.IsDead && AttackingHero(monster, hero))))
                 return false;
 
             _targetId = 0;
@@ -394,7 +411,7 @@ namespace Client.Main.Scenes
 
         private void Attack(MuHelperConfig c, HeroObject hero, WalkableWorldControl world, CharacterState state, int range, double now)
         {
-            var target = FindTarget(world, hero, range, now);
+            var target = FindTarget(c, world, hero, range, now);
             if (target == null)
             {
                 if (Vector2.Distance(hero.Location, _origin) > AtOrigin)
@@ -487,43 +504,59 @@ namespace Client.Main.Scenes
             {
                 bool attacking = first ? c.Skill1ConditionAttacking : c.Skill2ConditionAttacking;
                 int needed = (first ? c.Skill1SubCondition : c.Skill2SubCondition) + 2;
-                return CountMonsters(world, hero, range, attacking) >= needed;
+                return CountMonsters(c, world, hero, range, attacking) >= needed;
             }
 
             return false;
         }
 
-        private bool IsHuntable(MonsterObject monster, WorldControl world, int range)
-            => monster != null && !monster.IsDead && !monster.IsSummoned && monster.World == world &&
-               Vector2.Distance(monster.Location, _origin) <= range;
+        private bool AttackingHero(MonsterObject monster, HeroObject hero) =>
+            monster.LastAttackStartedSeconds >= _startedSeconds && monster.LastAttackTargetId != 0 &&
+            (monster.LastAttackTargetId & 0x7FFF) == (hero.NetworkId & 0x7FFF);
 
-        private int CountMonsters(WalkableWorldControl world, HeroObject hero, int range, bool attackingHero)
+        private bool IsHuntable(MuHelperConfig c, MonsterObject monster, WalkableWorldControl world, HeroObject hero, int range)
+            => monster != null && !monster.IsDead && !monster.IsSummoned && monster.World == world &&
+               (Vector2.DistanceSquared(monster.Location, _origin) <= range * range ||
+                (c.LongRangeCounterAttack && AttackingHero(monster, hero)));
+
+        private int CountMonsters(MuHelperConfig c, WalkableWorldControl world, HeroObject hero, int range, bool attackingHero)
         {
             int count = 0;
-            ushort heroId = (ushort)(hero.NetworkId & 0x7FFF);
             var monsters = world.Monsters;
             for (int i = 0; i < monsters.Count; i++)
             {
                 var monster = monsters[i];
-                if (IsHuntable(monster, world, range) && (!attackingHero || (monster.LastAttackTargetId & 0x7FFF) == heroId))
+                if (IsHuntable(c, monster, world, hero, range) && (!attackingHero || AttackingHero(monster, hero)))
                     count++;
             }
             return count;
         }
 
-        /// <summary>Keeps the current target while it is alive and inside the hunting area, else takes the nearest monster.</summary>
-        private MonsterObject FindTarget(WalkableWorldControl world, HeroObject hero, int range, double now)
+        /// <summary>Self defense lets a new attack interrupt the current target. Sightings alone never interrupt.</summary>
+        private MonsterObject FindTarget(MuHelperConfig c, WalkableWorldControl world, HeroObject hero, int range, double now)
         {
-            if (_targetId != 0 && world.TryGetWalkerById(_targetId, out var walker) && walker is MonsterObject current && IsHuntable(current, world, range))
-                return current;
+            MonsterObject current = null;
+            if (_targetId != 0 && world.TryGetWalkerById(_targetId, out var walker) && walker is MonsterObject previous &&
+                IsHuntable(c, previous, world, hero, range) && !IsIgnored(_targetId, now))
+            {
+                if (!c.UseSelfDefense)
+                    return previous;
+                current = previous;
+            }
 
+            MonsterObject attacker = null;
             MonsterObject best = null;
             float bestDistance = float.MaxValue;
             var monsters = world.Monsters;
             for (int i = 0; i < monsters.Count; i++)
             {
                 var monster = monsters[i];
-                if (!IsHuntable(monster, world, range) || IsIgnored(monster.NetworkId, now))
+                if (!IsHuntable(c, monster, world, hero, range) || IsIgnored(monster.NetworkId, now))
+                    continue;
+                if (c.UseSelfDefense && AttackingHero(monster, hero) &&
+                    (attacker == null || monster.LastAttackStartedSeconds > attacker.LastAttackStartedSeconds))
+                    attacker = monster;
+                if (current != null || attacker != null)
                     continue;
                 float distance = Vector2.DistanceSquared(hero.Location, monster.Location);
                 if (distance < bestDistance)
@@ -533,6 +566,7 @@ namespace Client.Main.Scenes
                 }
             }
 
+            best = attacker ?? current ?? best;
             _targetId = best?.NetworkId ?? 0;
             return best;
         }

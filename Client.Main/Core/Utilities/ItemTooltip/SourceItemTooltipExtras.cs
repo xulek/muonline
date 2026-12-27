@@ -123,10 +123,8 @@ public sealed partial class SourceItemTooltip
     // ------------------------------------------------------------------ pets (GIPetManager.cpp)
 
     // giPetManager::CalcPetInfo (GIPetManager.cpp:379)
-    private void CalcPetInfo(SourcePetInfo pPetInfo)
+    internal static void CalcPetInfo(SourcePetInfo pPetInfo, int Charisma, int Strength)
     {
-        int Charisma = Hero.Charisma + Hero.AddCharisma;
-        int Strength = Hero.Strength + Hero.AddStrength;
         int Level = pPetInfo.m_wLevel + 1;
         switch (pPetInfo.m_dwPetType)
         {
@@ -171,7 +169,7 @@ public sealed partial class SourceItemTooltip
     {
         var pPetInfo = pItem.PetInfo;
         if (pPetInfo == null || pPetInfo.m_dwPetType < 0) return false;
-        CalcPetInfo(pPetInfo);
+        CalcPetInfo(pPetInfo, Hero.Charisma + Hero.AddCharisma, Hero.Strength + Hero.AddStrength);
         if (pItem.Type == ITEM_DARK_HORSE_ITEM) SetPetItemConvert(pItem, pPetInfo); // SetPetInfo -> SetPetItemConvert for the equipped horse
 
         int RequireLevel = 0;

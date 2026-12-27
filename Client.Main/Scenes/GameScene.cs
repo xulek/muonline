@@ -139,6 +139,7 @@ namespace Client.Main.Scenes
         public InventoryControl InventoryControl => _inventoryControl;
         public TradeControl TradeControl => TradeControl.Instance;
         public PauseMenuControl PauseMenu => _pauseMenu;
+        internal DuelWatchWindow DuelWatch { get; private set; }
         internal ModernBottomHud ModernHud => _modernHud;
         internal GameSceneSkillController SkillController => _skillController;
         internal Controls.UI.Game.Skills.MasterSkillTreeControl MasteryTree => _masteryTree;
@@ -486,6 +487,8 @@ namespace Client.Main.Scenes
 
             var duelHud = new DuelHudControl(characterState);
             Controls.Add(duelHud);
+            DuelWatch = new DuelWatchWindow(characterState);
+            Controls.Add(DuelWatch);
             Controls.Add(new GuildWarHudControl(_guildManager));
             Controls.Add(DevilSquareCountdownControl.Instance);
 
@@ -1256,6 +1259,7 @@ namespace Client.Main.Scenes
             SkillVisualEffectRegistry.Initialize();
 
             return Task.WhenAll(
+                Task.Run(PlayerSoundEvents.Preload),
                 // Upload common impact textures while the loading screen is active, so
                 // the first hit does not pay for decoding or creating GPU resources.
                 MonsterHitEffect.PreloadAsync(),

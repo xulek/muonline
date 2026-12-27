@@ -111,6 +111,7 @@ namespace Client.Main.Controls.UI.Game
             new Dictionary<NpcWindowResponse.NpcWindow, MixWindow>
             {
                 [NpcWindowResponse.NpcWindow.ChaosMachine] = Goblin,
+                [NpcWindowResponse.NpcWindow.CombineLuckyItem] = new("DAVID - LUCKY ITEMS", CharacterState.LuckyItemTrade),
                 [NpcWindowResponse.NpcWindow.PetTrainer] = new("PET TRAINER", ItemStorageKind.PetTrainer, MixInventoryType.Trainer),
                 [NpcWindowResponse.NpcWindow.ElphisRefinery] = new("HARMONY REFINERY", ItemStorageKind.Refinery, MixInventoryType.Elpis),
                 [NpcWindowResponse.NpcWindow.RefineStoneMaking] = new("REFINE STONE", ItemStorageKind.Smelting, MixInventoryType.Osbourne),
@@ -123,6 +124,7 @@ namespace Client.Main.Controls.UI.Game
 
         // Several server-side crafting storages share one NPC window.
         public static bool IsMixStorage(ItemStorageKind kind) =>
+            kind is CharacterState.LuckyItemTrade or CharacterState.LuckyItemRefinery ||
             System.Enum.IsDefined(kind) && kind is not (ItemStorageKind.Inventory or ItemStorageKind.Trade
                 or ItemStorageKind.Vault or ItemStorageKind.PlayerShop);
 
@@ -133,7 +135,24 @@ namespace Client.Main.Controls.UI.Game
         private readonly List<byte> _socketChoices = new();
         private byte _socketSlot;
 
-        public ItemStorageKind StorageKind => _window.StorageKind;
+        private const int ExchangeTicket = 51;
+        private const int RefineArmor = 52;
+        private bool IsDavid => _window.StorageKind == CharacterState.LuckyItemTrade;
+        private ItemStorageKind? _luckyOutputStorage;
+
+        private static bool IsLuckyTicket(InventoryItem item) =>
+            item.Definition is { Group: 13, Id: >= 135 and <= 144 };
+
+        private static bool IsLuckyArmor(InventoryItem item) =>
+            item.Definition is { Group: >= 7 and <= 11, Id: >= 62 and <= 72 };
+
+        // David uses different move packets for tickets and armor. The reward stays
+        // in the original storage until picked up, even when it is itself lucky armor.
+        internal ItemStorageKind GetDropStorage(InventoryItem item) =>
+            IsDavid && IsLuckyArmor(item) ? CharacterState.LuckyItemRefinery : _window.StorageKind;
+
+        public ItemStorageKind StorageKind => _luckyOutputStorage ??
+            (IsDavid && _items.Count == 1 ? GetDropStorage(_items[0]) : _window.StorageKind);
 
         private readonly NetworkManager _networkManager;
         private readonly ILogger<ChaosMixControl> _logger;
@@ -220,6 +239,7 @@ namespace Client.Main.Controls.UI.Game
         {
             if (_mixInProgress) return;
             _window = window ?? Goblin;
+            _luckyOutputStorage = null;
             _recipes = _window.Groups.SelectMany(MixRecipeDatabase.GetRecipes).ToList();
             _socketSlot = 0;
             ForceAlignNow();
@@ -904,7 +924,8 @@ namespace Client.Main.Controls.UI.Game
             var evaluation = _evaluation;
 
             string socket = mixId is MountSeed or RemoveSeed ? $"\nSocket: {socketSlot + 1}" : string.Empty;
-            string message = $"Proceed with mix?\nChance: {chance}%\nCost: {FormatZen(cost)} Zen{socket}\n\nFailure may destroy items.";
+            string action = IsDavid ? $"Proceed with {FormatMixType(mixId)}?" : "Proceed with mix?";
+            string message = $"{action}\nChance: {chance}%\nCost: {FormatZen(cost)} Zen{socket}\n\nFailure may destroy items.";
 
             RequestDialog.Show(
                 message,
@@ -933,8 +954,29 @@ namespace Client.Main.Controls.UI.Game
             _ = svc.SendChaosMachineMixRequestAsync(mixId, socketSlot);
         }
 
-        public void NotifyCraftingResult(ItemCraftingResult.CraftingResult result)
+        public void NotifyCraftingResult(ItemCraftingResult.CraftingResult result, byte[] resultItem = null)
         {
+            if (IsDavid && _mixInProgress && _characterState != null)
+            {
+                // David does not send the usual 0x31 item list after a mix.
+                if (result == ItemCraftingResult.CraftingResult.Success)
+                {
+                    if (resultItem == null) return;
+                    _luckyOutputStorage = StorageKind;
+                    if (!_characterState.ReplaceChaosMachineItems(new[] { ((byte)0, resultItem) }))
+                        return;
+                    RefreshChaosMachineContent();
+                }
+                else if (StorageKind == CharacterState.LuckyItemRefinery &&
+                         (result == ItemCraftingResult.CraftingResult.Failed || (byte)result == 0x20))
+                {
+                    // A failed refining roll consumes the armor. A rejected exchange keeps its ticket.
+                    _characterState.ClearChaosMachineItems();
+                    RefreshChaosMachineContent();
+                }
+                // Rejected recipes (including an unavailable refinery) retain their input.
+            }
+
             _mixInProgress = false;
             _mixTimeoutAt = null;
             if (_mixTimeoutPrompt is { Parent: not null }) _mixTimeoutPrompt.Close();
@@ -1025,7 +1067,23 @@ namespace Client.Main.Controls.UI.Game
 
         private void UpdateRecipeInfo()
         {
-            _evaluation = MixRecipeDatabase.Evaluate(_items, _recipes ??= MixRecipeDatabase.GetChaosMachineRecipes());
+            if (IsDavid)
+            {
+                if (_items.Count == 0)
+                    _luckyOutputStorage = null;
+                var input = _items.Count == 1 && !_luckyOutputStorage.HasValue ? _items[0] : null;
+                _evaluation = input != null && (IsLuckyTicket(input) || IsLuckyArmor(input))
+                    ? new ChaosMixEvaluation
+                    {
+                        CurrentRecipe = new MixRecipe { MixId = IsLuckyTicket(input) ? ExchangeTicket : RefineArmor },
+                        SuccessRate = IsLuckyTicket(input) ? 100 : 50
+                    }
+                    : null;
+            }
+            else
+            {
+                _evaluation = MixRecipeDatabase.Evaluate(_items, _recipes ??= MixRecipeDatabase.GetChaosMachineRecipes());
+            }
             if (_characterState?.CraftingPreview is { } preview && _evaluation?.CurrentRecipe?.MixId == preview.MixType)
             {
                 _evaluation = new ChaosMixEvaluation
@@ -1057,7 +1115,19 @@ namespace Client.Main.Controls.UI.Game
             }
             else
             {
-                _infoLines.Add("Put items into the mix box.");
+                if (IsDavid)
+                {
+                    if (_luckyOutputStorage.HasValue)
+                        _infoLines.Add("Collect your reward.");
+                    else
+                    {
+                        _infoLines.Add("Place one Lucky Ticket to exchange");
+                        _infoLines.Add("or Lucky Armor to refine.");
+                        _infoLines.Add("Refining needs server support.");
+                    }
+                }
+                else
+                    _infoLines.Add("Put items into the mix box.");
                 if (similar != null)
                 {
                     _infoLines.Add($"Closest mix: {FormatMixType(similar.MixId)}");
@@ -1066,7 +1136,7 @@ namespace Client.Main.Controls.UI.Game
             }
 
             var showRecipe = recipe ?? similar;
-            if (showRecipe != null)
+            if (showRecipe != null && !IsDavid)
             {
                 _infoLines.Add("Requirements:");
                 int count = Math.Clamp(showRecipe.NumSources, 0, showRecipe.Sources.Length);
@@ -1116,6 +1186,8 @@ namespace Client.Main.Controls.UI.Game
 
         private static string FormatMixType(int mixId)
         {
+            if (mixId == ExchangeTicket) return "Lucky Ticket Exchange";
+            if (mixId == RefineArmor) return "Lucky Armor Refining";
             if (s_mixTypeNames.TryGetValue(mixId, out var cached))
             {
                 return cached;
@@ -1392,7 +1464,9 @@ namespace Client.Main.Controls.UI.Game
         public Point GetSlotAtScreenPosition(Point screenPos)
             => ItemGridRenderHelper.GetSlotAtScreenPosition(DisplayRectangle, _gridRect, Columns, Rows, SLOT_WIDTH, SLOT_HEIGHT, screenPos);
 
-        public bool CanPlaceAt(Point gridSlot, InventoryItem item) => !_mixInProgress && CanPlaceItem(item, gridSlot);
+        public bool CanPlaceAt(Point gridSlot, InventoryItem item) =>
+            !_mixInProgress && CanPlaceItem(item, gridSlot) &&
+            (!IsDavid || (_items.Count == 0 && (IsLuckyTicket(item) || IsLuckyArmor(item))));
 
         private bool CanPlaceItem(InventoryItem item, Point slot)
         {

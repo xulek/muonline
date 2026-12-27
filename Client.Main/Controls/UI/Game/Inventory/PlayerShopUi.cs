@@ -58,6 +58,18 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         // ─────────────────────────────── Formatting ───────────────────────────────
 
+        public static string CurrencyName(ushort? currency) => currency switch
+        {
+            null => "Zen",
+            0xFFF0 => "WCoin C",
+            0xFFF1 => "WCoin P",
+            0xFFF2 => "Goblin Points",
+            ushort type => ItemDatabase.GetItemName((byte)(type >> 12), (short)(type & 0xFFF))
+                ?? $"Item {type >> 12}/{type & 0xFFF}"
+        };
+
+        public static string FormatPrice(uint amount, ushort? currency) => $"{FormatZen(amount)} {CurrencyName(currency)}";
+
         public static string FormatZen(uint value) => value.ToString("N0", CultureInfo.InvariantCulture);
 
         /// <summary>Compact MU-style price: 950, 25k, 1.5kk, 2kkk.</summary>
@@ -271,12 +283,13 @@ namespace Client.Main.Controls.UI.Game.Inventory
         }
 
         /// <summary>Draws a price strip along the top edge of an item. <c>null</c> price renders a "no price" warning.</summary>
-        public static void DrawPriceTag(SpriteBatch sb, Rectangle itemRect, uint? price, Color? overrideColor, float alpha)
+        public static void DrawPriceTag(SpriteBatch sb, Rectangle itemRect, uint? price, Color? overrideColor, float alpha, ushort? currency = null)
         {
             var pixel = GraphicsManager.Instance.Pixel;
             if (pixel == null) return;
 
-            string text = price.HasValue ? FormatZenShort(price.Value) : "NO PRICE";
+            string text = currency.HasValue ? Ellipsize(CurrencyName(currency), 9f, itemRect.Width - 4)
+                : price.HasValue ? FormatZenShort(price.Value) : "NO PRICE";
             Color color = overrideColor ?? (price.HasValue ? GetPriceColor(price.Value) : ModernHudTheme.Danger);
             const float size = 9f;
             var measured = Measure(text, size);

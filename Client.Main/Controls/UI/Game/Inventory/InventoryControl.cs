@@ -214,6 +214,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
         private readonly List<InventoryItem> _items = new();
         private readonly List<(InventoryItem Item, Rectangle Rect)> _jewelEntries = new();
         private readonly Dictionary<byte, InventoryItem> _equippedItems = new();
+        private bool _showPets;
+        private byte _petSlot = 8;
         private InventoryItem[,] _itemGrid;
 
         private readonly NetworkManager _networkManager;
@@ -490,6 +492,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         public void Hide()
         {
+            _showPets = false;
             RestorePickedItemToOriginalLocation();
 
             Visible = false;
@@ -695,6 +698,10 @@ namespace Client.Main.Controls.UI.Game.Inventory
             bool leftJustPressed = leftPressed && MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Released;
             bool leftJustReleased = !leftPressed && MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Pressed;
 
+            if (leftJustPressed && !_isDragging && _pickedItemRenderer.Item == null &&
+                HandlePetClick(PointerForHitTest(mousePos)))
+                return;
+
             if (leftJustPressed && HandleChromeClick())
             {
                 return;
@@ -757,6 +764,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 // Simple click without moving should keep the item picked up; only place after a drag.
                 if (!_itemDragMoved)
                 {
+                    return;
+                }
+
+                if (_showPets && Translate(_paperdollPanelRect).Contains(mousePos))
+                {
+                    RestorePickedItemToOriginalLocation();
                     return;
                 }
 
@@ -838,8 +851,16 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (IsSeason6)
                     DrawEquipHighlights(spriteBatch);
                 DrawInventoryItems(spriteBatch);
-                DrawEquippedItems(spriteBatch);
+                if (_showPets)
+                    DrawPetPanel(spriteBatch);
+                else
+                    DrawEquippedItems(spriteBatch);
                 DrawChrome(spriteBatch);
+                if (CanShowPets || _showPets)
+                {
+                    var hovered = PetButton.Contains(PointerForHitTest(ToLayout(MuGame.Instance.UiMouseState.Position)));
+                    OrnateWidgets.Button(spriteBatch, PetButton, _showPets ? "Gear" : "Pets", new WidgetState(Hover: hovered), Alpha, 0.1f);
+                }
                 DrawTexts(spriteBatch);
             }
 
@@ -1915,7 +1936,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (drop.X >= 0 && chaos.CanPlaceAt(drop, item))
                 {
                     byte toSlot = (byte)(drop.Y * Client.Main.Controls.UI.Game.ChaosMixControl.Columns + drop.X);
-                    if (TryMovePickedItem(slotIndex, chaos.StorageKind, toSlot))
+                    if (TryMovePickedItem(slotIndex, chaos.GetDropStorage(item), toSlot))
                         ReleasePickedItem();
                 }
                 else
@@ -2888,6 +2909,87 @@ namespace Client.Main.Controls.UI.Game.Inventory
             }
         }
 
+        // Switch only the equipment pane. The backpack remains usable in both themes.
+        private bool CanShowPets => _networkManager?.GetCharacterState()?.Class is
+            CharacterClassNumber.DarkLord or CharacterClassNumber.LordEmperor;
+
+        private Rectangle PetButton => Translate(new Rectangle(IsSeason6 ? 34 : 18, _closeButtonRect.Y, 72, 32));
+
+        private Rectangle PetTab(byte slot)
+        {
+            Rectangle panel = Translate(_paperdollPanelRect);
+            int half = panel.Width / 2;
+            return new Rectangle(panel.X + (slot == 8 ? 0 : half) + 10, panel.Y + 10, half - 20, 36);
+        }
+
+        private bool HandlePetClick(Point point)
+        {
+            if ((_showPets || CanShowPets) && PetButton.Contains(point))
+            {
+                _showPets = !_showPets;
+                if (_showPets)
+                    _petSlot = EquippedPet(8) == null && EquippedPet(1) != null ? (byte)1 : (byte)8;
+            }
+            else if (_showPets && PetTab(8).Contains(point))
+                _petSlot = 8;
+            else if (_showPets && PetTab(1).Contains(point))
+                _petSlot = 1;
+            else
+                return false;
+
+            Scene?.SetMouseInputConsumed();
+            SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
+            return true;
+        }
+
+        private InventoryItem EquippedPet(byte slot) =>
+            _equippedItems.TryGetValue(slot, out var item) && item.Definition?.Group == 13 &&
+            item.Definition.Id == (slot == 8 ? 4 : 5) ? item : null;
+
+        private void DrawPetPanel(SpriteBatch sb)
+        {
+            Rectangle panel = Translate(_paperdollPanelRect);
+            sb.Draw(GraphicsManager.Instance.Pixel, panel, Theme.BgDarkest);
+            UiDrawHelper.DrawBorder(sb, panel, Theme.BorderOuter);
+            Point point = PointerForHitTest(ToLayout(MuGame.Instance.UiMouseState.Position));
+
+            void Tab(byte slot, string title)
+            {
+                Rectangle tab = PetTab(slot);
+                OrnateWidgets.Button(sb, tab, title, new WidgetState(Hover: tab.Contains(point)), Alpha, 0.15f);
+                if (_petSlot == slot)
+                    sb.Draw(GraphicsManager.Instance.Pixel, new Rectangle(tab.X + 8, tab.Bottom + 3, tab.Width - 16, 2), OrnateStyle.Gold * Alpha);
+            }
+
+            Tab(8, "Dark Horse");
+            Tab(1, "Dark Raven");
+            var item = EquippedPet(_petSlot);
+            var state = _networkManager?.GetCharacterState();
+            var pet = GetPetInfo(item, _petSlot);
+            if (pet == null || state == null)
+            {
+                OrnateDraw.TextCentered(sb, item == null ? "Not equipped" : "Waiting for pet information...", panel, 14f, OrnateStyle.TextMuted, Alpha);
+                return;
+            }
+
+            Core.Utilities.ItemTooltip.SourceItemTooltip.CalcPetInfo(pet, state.TotalLeadership, state.TotalStrength);
+            int rowHeight = (panel.Height - 64) / 6;
+            Rectangle row = new(panel.X + 20, panel.Y + 56, panel.Width - 40, rowHeight);
+            void Stat(string label, string value)
+            {
+                OrnateDraw.TextLeft(sb, label, row, 14f, OrnateStyle.TextMuted, Alpha);
+                OrnateDraw.TextRight(sb, value, row, 14f, OrnateStyle.TextLight, Alpha);
+                row.Y += rowHeight;
+            }
+
+            Stat("Level", pet.m_wLevel.ToString());
+            Stat("Life", $"{pet.m_wLife} / 255");
+            Stat("Experience", $"{pet.m_dwExp1:N0} / {pet.m_dwExp2:N0}");
+            Stat("Base damage", $"{pet.m_wDamageMin} - {pet.m_wDamageMax}");
+            Stat("Attack speed", pet.m_wAttackSpeed.ToString());
+            Stat("Attack rating", pet.m_wAttackSuccess.ToString());
+        }
+
         /// <summary>
         /// Event entry items used from the inventory (NewUIMyInventory.cpp): Armor of Guardsman (13,29) and the
         /// Chaos Castle free ticket (13,121) ask for the Chaos Castle opening state (0x91) and enter after the
@@ -2941,10 +3043,16 @@ namespace Client.Main.Controls.UI.Game.Inventory
         /// </summary>
         private Core.Utilities.ItemTooltip.SourcePetInfo GetPetInfo(InventoryItem item)
         {
-            if (item?.Definition == null || item.Definition.Group != 13 || item.Definition.Id is not (4 or 5)) return null;
+            if (item == null) return null;
             byte slot = _hoveredEquipSlot >= 0
                 ? (byte)_hoveredEquipSlot
                 : (byte)(12 + item.GridPosition.Y * Columns + item.GridPosition.X);
+            return GetPetInfo(item, slot);
+        }
+
+        private Core.Utilities.ItemTooltip.SourcePetInfo GetPetInfo(InventoryItem item, byte slot)
+        {
+            if (item?.Definition == null || item.Definition.Group != 13 || item.Definition.Id is not (4 or 5)) return null;
             var state = _networkManager?.GetCharacterState();
             if (state == null) return null;
 
@@ -2977,7 +3085,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             {
                 lines.Add(($"Pet Level: {info.Level}", new Color(255, 210, 120)));
                 lines.Add(($"Pet Experience: {info.Experience:N0}", new Color(200, 200, 200)));
-                lines.Add(($"Pet Life: {info.Health}%", info.Health < 30 ? new Color(255, 100, 100) : new Color(140, 230, 140)));
+                lines.Add(($"Pet Life: {info.Health} / 255", info.Health < 77 ? new Color(255, 100, 100) : new Color(140, 230, 140)));
             }
         }
 
@@ -3247,6 +3355,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private int GetEquipSlotAtScreenPosition(Point screenPos)
         {
+            if (_showPets) return -1;
             foreach (var layout in _equipSlots.Values)
             {
                 var slotRect = Translate(layout.Rect);

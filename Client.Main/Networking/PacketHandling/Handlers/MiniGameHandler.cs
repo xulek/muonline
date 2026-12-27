@@ -135,7 +135,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 uint zen = BinaryPrimitives.ReadUInt32LittleEndian(span[25..]);
                 // Blood Castle and Chaos Castle (OpenMU IBloodCastleScoreTableViewPlugin) use this layout.
                 _logger.LogInformation("Event score (0x93): success {Success}, score {Score}, exp {Exp}, zen {Zen}.", success, score, exp, zen);
-                MuGame.ScheduleOnMainThread(() => BloodCastleResultControl.Instance?.ShowResult(success, exp, (int)zen, (int)score));
+                MuGame.ScheduleOnMainThread(() => BloodCastleHandler.ShowResult(success, exp, (int)zen, (int)score));
                 return Task.CompletedTask;
             }
 

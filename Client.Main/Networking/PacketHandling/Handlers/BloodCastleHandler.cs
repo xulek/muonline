@@ -63,6 +63,18 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                 MuGame.ScheduleOnMainThread(() =>
                 {
+                    // OpenMU uses 0x00FF for no owner and level + 1 for the weapon.
+                    // SourceMain also accepts the 0xFFFF no-owner sentinel.
+                    bool hasWeapon = questItemType is >= 1 and <= 3;
+                    bool hasCarrier = hasWeapon && questItemCarrierIndex is not (0x00FF or 0xFFFF);
+                    if ((playState is 0 or 1 or 2 or 4) &&
+                        MuGame.Instance?.ActiveScene?.World is WalkableWorldControl { WorldIndex: 12 or 52 } castle)
+                    {
+                        castle.BloodCastleCarrier = playState != 2 && hasCarrier
+                            ? ((ushort)(questItemCarrierIndex & 0x7FFF), questItemType)
+                            : null;
+                    }
+
                     switch (playState)
                     {
                         case 0: // Event start
@@ -72,24 +84,16 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                         case 1: // Playing - phase 1
                         case 4: // Playing - phase 2
-                            bool hasCarrier = questItemCarrierIndex is not (0x00FF or 0xFFFF) && questItemType != 0xFF;
                             string objective = playState switch
                             {
                                 1 when maxKillMonster > 1 => $"Kill monsters: {curKillMonster}/{maxKillMonster}",
                                 1 => "Destroy the castle gate",
                                 _ when maxKillMonster > 0 => $"Kill sorcerers: {curKillMonster}/{maxKillMonster}",
                                 _ when hasCarrier => "Bring weapon to the Archangel",
-                                _ when questItemType != 0xFF => "Pick up the weapon",
+                                _ when hasWeapon => "Pick up the weapon",
                                 _ => "Destroy the statue",
                             };
                             BloodCastleTimeControl.Instance.ShowWindow(objective, remainSec);
-
-                            if (hasCarrier)
-                            {
-                                ushort maskedIndex = (ushort)(questItemCarrierIndex & 0x7FFF);
-                                _logger.LogDebug("Quest item carrier: Index={Index}, Type={Type}", maskedIndex, questItemType);
-                                // TODO: Display quest item on character model (EtcPart)
-                            }
                             break;
 
                         case 2: // Event end
@@ -223,10 +227,14 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             _logger.LogInformation("Blood Castle Result: Success={Success}, Exp={Exp}, Zen={Zen}, Score={Score}",
                 success, experience, zen, score);
 
-            MuGame.ScheduleOnMainThread(() =>
-            {
-                BloodCastleResultControl.Instance?.ShowResult(success, experience, zen, score);
-            });
+            MuGame.ScheduleOnMainThread(() => ShowResult(success, experience, zen, score));
+        }
+
+        internal static void ShowResult(bool success, ulong experience, int zen, int score)
+        {
+            if (MuGame.Instance?.ActiveScene?.World is WalkableWorldControl castle)
+                castle.BloodCastleCarrier = null;
+            BloodCastleResultControl.Instance?.ShowResult(success, experience, zen, score);
         }
     }
 }

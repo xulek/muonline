@@ -72,7 +72,6 @@ namespace Client.Main.Controls.UI
 
         // State
         private InputMessageType _currentInputType = InputMessageType.Chat;
-        private bool _isWhisperLocked = false; // Corresponds to m_bBlockWhisper
         private bool _isWhisperSendMode = true; // Corresponds to m_bWhisperSend (true = show ID box)
         private bool _suppressNextEnter;
         private readonly ChatLogWindow _chatLogWindowRef; // Reference to the chat log
@@ -94,7 +93,7 @@ namespace Client.Main.Controls.UI
 
         // Properties
         public InputMessageType CurrentInputType => _currentInputType;
-        public bool IsWhisperLocked => _isWhisperLocked;
+        public bool IsWhisperLocked => _chatLogWindowRef.IsWhisperLocked;
 
         // Event for sending messages
         public event EventHandler<ChatMessageEventArgs> MessageSendRequested;
@@ -399,6 +398,17 @@ namespace Client.Main.Controls.UI
             SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
         }
 
+        internal void EditCommand(string command)
+        {
+            // A previous whisper recipient or guild channel must never receive a command.
+            _whisperIdInput.Value = string.Empty;
+            SetInputType(InputMessageType.Chat);
+            Show();
+            _suppressNextEnter = false;
+            _chatInput.Value = command;
+            _chatInput.MoveCursorToEnd();
+        }
+
         public void StartWhisperTo(string targetName)
         {
             if (string.IsNullOrWhiteSpace(targetName))
@@ -691,7 +701,7 @@ namespace Client.Main.Controls.UI
 
         private void ToggleWhisperLock()
         {
-            _isWhisperLocked = !_isWhisperLocked;
+            _chatLogWindowRef.IsWhisperLocked = !IsWhisperLocked;
             UpdateVisualStates();
         }
 
@@ -790,7 +800,7 @@ namespace Client.Main.Controls.UI
                     DrawDisabledOverlay(_typeButtons[i]);
             }
 
-            if (!_isWhisperLocked) DrawDisabledOverlay(_whisperToggleButton);
+            if (!IsWhisperLocked) DrawDisabledOverlay(_whisperToggleButton);
             if (!_chatLogWindowRef.IsSysMsgVisible) DrawDisabledOverlay(_systemToggleButton);
             if (!_chatLogWindowRef.IsChatLogVisible) DrawDisabledOverlay(_chatLogToggleButton);
             if (!_chatLogWindowRef.IsFrameVisible) DrawDisabledOverlay(_frameToggleButton);
@@ -833,7 +843,7 @@ namespace Client.Main.Controls.UI
                 if (!buttons[i].Visible)
                     continue;
                 Rectangle rect = buttons[i].DisplayRectangle;
-                bool selected = i < 4 && i == (int)_currentInputType;
+                bool selected = i == 4 ? IsWhisperLocked : i < 4 && i == (int)_currentInputType;
                 Color fill = selected ? ModernHudTheme.AccentDim : ModernHudTheme.SlotBg;
                 UiDrawHelper.DrawPanel(spriteBatch, rect, fill,
                     selected ? ModernHudTheme.Accent : ModernHudTheme.BorderInner,

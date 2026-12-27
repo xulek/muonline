@@ -136,7 +136,8 @@ handler.SelectQuest(new QuestLog.QuestId(18, 1));
 await Route(Extended(0x0C, 18, 2, new[] { (ConditionType.MonsterKills, 3, 10u, 10u) }, new[] { (RewardType.Item, (14 << 9) | 13, 1u) }));
 q = log.ActiveQuests.GetValueOrDefault((ushort)18);
 Check(q != null && q.Id == new QuestLog.QuestId(18, 2) && q.AllConditionsMet && log.SelectedQuest == null
-      && q.Rewards.SingleOrDefault() == new QuestLog.Reward(RewardType.Item, (14 << 9) | 13, 1),
+      && q.Rewards.SingleOrDefault() is { Type: RewardType.Item, Count: 1, ItemData.Length: > 2 } itemReward
+      && itemReward.RewardId == ((14 << 9) | 13),
     "F6/0C quest progress (C2 extended) parsed and answers the selection",
     q == null ? "missing" : $"{q.Id} {string.Join(";", q.Conditions)} {string.Join(";", q.Rewards)}");
 
@@ -191,6 +192,11 @@ Check(log.ActiveQuests.ContainsKey(22), "F6/1A truncated state list preserves ac
 // Journal view model: what the window displays.
 await Route(Basic(0x1B, 22, 3, new[] { (ConditionType.MonsterKills, 7, 5u, 5u) }, new[] { (RewardType.Money, 0, 5000u), (RewardType.Experience, 0, 1000u) }));
 var rows = QuestJournalWindow.BuildRows(log);
+var fullQuest = new QuestLog.Quest(new(30, 2),
+    Enumerable.Repeat(new QuestLog.Condition(ConditionType.MonsterKills, 7, 1, 0), 5).ToArray(),
+    Enumerable.Repeat(new QuestLog.Reward(RewardType.Money, 0, 100), 5).ToArray());
+Check(QuestJournalWindow.MaxDetailScroll(fullQuest) == 4 && QuestJournalWindow.MaxDetailScroll(log.ActiveQuests[22]) == 0,
+    "Eight visible detail rows must reach both headings, five conditions and the last of five rewards without scrolling short quests");
 Check(rows.Select(r => (r.Title, r.Status, r.Ready)).SequenceEqual(new[] { ("Quest 20/9", "Step 9", false), ("Quest 22/3", "Ready", true) }),
     "Journal rows: ordered by group with step / ready state", string.Join("; ", rows));
 var lines = QuestJournalWindow.ConditionLines(log.ActiveQuests[20]);

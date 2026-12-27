@@ -7,10 +7,12 @@ using System.Threading.Tasks;
 
 namespace Client.Main.Objects.Monsters
 {
+    [NpcInfo(526, "Stone Statue")]
     public class StoneStatue1 : MonsterObject
     {
         public StoneStatue1()
         {
+            Blood = false;
         }
 
         public override async Task Load()

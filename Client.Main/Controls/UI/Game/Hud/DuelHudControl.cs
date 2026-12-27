@@ -89,7 +89,7 @@ namespace Client.Main.Controls.UI.Game.Hud
         {
             MuGame.ScheduleOnMainThread(() =>
             {
-                bool shouldBeVisible = _characterState.IsDuelActive;
+                bool shouldBeVisible = _characterState.IsDuelActive || _characterState.IsDuelSpectator;
                 if (Visible != shouldBeVisible)
                 {
                     Visible = shouldBeVisible;
@@ -106,7 +106,7 @@ namespace Client.Main.Controls.UI.Game.Hud
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
-            Visible = _characterState.IsDuelActive;
+            Visible = _characterState.IsDuelActive || _characterState.IsDuelSpectator;
         }
 
         public override void Draw(GameTime gameTime)

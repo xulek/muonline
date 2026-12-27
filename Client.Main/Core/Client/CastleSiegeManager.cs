@@ -84,6 +84,9 @@ namespace Client.Main.Core.Client
         public Dictionary<ushort, bool> GateOpen { get; } = new();
         public Dictionary<ushort, byte> LifeStoneBuildTime { get; } = new();
         public string LastCommand { get; private set; } = string.Empty;
+        public readonly record struct GuildOrder(byte X, byte Y, byte Order, long ExpiresAt);
+        private readonly GuildOrder[] _orders = new GuildOrder[7];
+        public IReadOnlyList<GuildOrder> Orders => _orders;
 
         /// <summary>Commander mini map (0xB6 / 0xBB): own side players and the gates/statues.</summary>
         public IReadOnlyList<(byte X, byte Y)> MiniMapPlayers { get; private set; } = Array.Empty<(byte, byte)>();
@@ -158,7 +161,12 @@ namespace Client.Main.Core.Client
             CrownAccumulatedMs = accumulatedMs;
         }
 
-        public void SetCommand(string text) => LastCommand = text;
+        public void SetCommand(byte group, byte x, byte y, byte order, string text)
+        {
+            if (group >= _orders.Length || order > 2) return;
+            _orders[group] = new GuildOrder(x, y, order, Environment.TickCount64 + 5000);
+            LastCommand = text;
+        }
 
         public void SetMiniMapPlayers(IReadOnlyList<(byte X, byte Y)> players)
         {
@@ -262,6 +270,7 @@ namespace Client.Main.Core.Client
             Switches.Clear();
             LifeStoneBuildTime.Clear();
             LastCommand = string.Empty;
+            Array.Clear(_orders);
             MiniMapPlayers = Array.Empty<(byte, byte)>();
             MiniMapNpcs = Array.Empty<(bool, byte, byte)>();
         }

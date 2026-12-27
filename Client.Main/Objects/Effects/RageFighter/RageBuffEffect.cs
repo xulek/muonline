@@ -21,7 +21,7 @@ namespace Client.Main.Objects.Effects.RageFighter
     /// wind     ZzzEffect.cpp:6125 (LifeTime 50; sub 3: 70), 17241 (Scale += 0.1F max 3, Light *= 0.9; sub 3 at LifeTime 40 / 30
     ///          with Light *= 0.85), ZzzObject.cpp:2527 (BodyLight * 6)
     /// magic    ZzzEffect.cpp:1216, 8166, 19148      burst  ZzzEffect.cpp:6010, 17118, ZzzObject.cpp:2486 (BodyLight * 15, x2)
-    /// Not ported: the caster body passes of CMonkSystem::RageFighterEffect (MonkSystem.cpp:497).
+    /// PlayerObject.DrawAfter drives the caster flash from the action frame, independently of particle lifetime.
     /// </summary>
     internal sealed class RageBuffEffect : SourceSkillEffectBase
     {

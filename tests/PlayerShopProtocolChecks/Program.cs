@@ -50,7 +50,30 @@ Check(PlayerShopListParser.TryParse(extended, true, out var ext), "extended pack
 Check(ext!.Items[0].Slot == 207 && ext.Items[0].Price == 98765 && ext.Items[0].ItemData.Length == 5, "extended item parsed incorrectly");
 extended[59] = 1;
 Check(!PlayerShopListParser.TryParse(extended, true, out _), "unsupported item currency accepted as Zen");
-extended[59] = 0;
+BinaryPrimitives.WriteUInt16LittleEndian(extended.AsSpan(59), 0xFFF1);
+Check(PlayerShopListParser.TryParse(extended, true, out var coinOffer) &&
+      coinOffer!.Items[0].Price == 98765 && coinOffer.Currencies[207] == 0xFFF1,
+      "account coin amount must not be presented as Zen");
+BinaryPrimitives.WriteUInt16LittleEndian(extended.AsSpan(59), 0xE00D);
+extended[61] = 7;
+Check(!PlayerShopListParser.TryParse(extended, true, out _), "mixed item and money payment is ambiguous");
+BinaryPrimitives.WriteUInt32LittleEndian(extended.AsSpan(55), 0);
+Check(PlayerShopListParser.TryParse(extended, true, out var itemOffer) &&
+      itemOffer!.Items[0].Price == 7 && itemOffer.Currencies[207] == 0xE00D,
+      "item payment must preserve the amount, group and number");
+Check(PlayerShopCurrency.TryParseTypes([0xC1, 9, 0x3F, 0x0A, 2, 13, 0xE0, 0xF1, 0xFF], out var currencies) &&
+      currencies is [0xE00D, 0xFFF1], "the server determines the offered price types");
+Check(!PlayerShopCurrency.TryParseTypes([0xC1, 7, 0x3F, 0x0A, 2, 13, 0xE0], out _),
+      "a partial announcement must not enable an unadvertised currency");
+var priceRequest = new byte[PlayerShopCurrency.PricePacketLength];
+PlayerShopCurrency.WritePrice(priceRequest, 12, 0xE00D, 7);
+Check(priceRequest is [0xC3, 13, 0x3F, 9, 0, 0, 0, 0, 13, 0xE0, 7, 0, 12],
+      "extended item prices must never debit Zen");
+PlayerShopCurrency.WritePrice(priceRequest, 204, 0xFFF2, 65536);
+Check(priceRequest is [0xC3, 13, 0x3F, 9, 0, 0, 1, 0, 0xF2, 0xFF, 0, 0, 204],
+      "coin amount needs 32 bits and must clear any previous item count");
+Check(!PlayerShopCurrency.IsValid(0xE00D, 65536), "item amounts must not wrap at 16 bits");
+extended.AsSpan(59, 4).Clear();
 extended[68] = 0x80;
 Check(!PlayerShopListParser.TryParse(extended, true, out _), "truncated socket item accepted");
 var invalidSockets = Header(76, 1);

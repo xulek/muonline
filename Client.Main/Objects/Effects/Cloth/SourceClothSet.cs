@@ -2,6 +2,7 @@
 using Client.Main.Content;
 using Client.Main.Controllers;
 using Client.Main.Graphics;
+using Client.Main.Objects.Effects.Joints;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using System;
@@ -38,7 +39,7 @@ namespace Client.Main.Objects.Effects.Cloth
     /// (ZzzCharacter.cpp:8630-8648 monsters, 9734-9795 players): Create on first use, Move2 every frame,
     /// DeleteCloth of the whole set when one tears (created again next frame), then CPhysicsCloth::Render
     /// (PhysicsManager.cpp:761-874).
-    /// Not ported: PCT_MASK_LIGHT sprites (Dark Lord hair only) and the cloth shadow (ZzzBMD.cpp:2299).
+    /// Cloth shadows (ZzzBMD.cpp:2299) are not rendered here.
     /// </summary>
     public sealed class SourceClothSet
     {
@@ -65,6 +66,7 @@ namespace Client.Main.Objects.Effects.Cloth
 
         private readonly List<Entry> _entries = new(2);
         private double _lastMoveTime = double.NaN;
+        private Texture2D? _lightTexture;
 
         public SourceClothSet(params ClothDefinition[] definitions)
         {
@@ -86,6 +88,8 @@ namespace Client.Main.Objects.Effects.Cloth
                     ? entry.Front
                     : await TryLoad(entry.Definition.BackTexture);
                 any |= entry.Front != null;
+                if ((entry.Definition.Type & PhysicsClothType.MaskLight) != 0)
+                    _lightTexture = await TryLoad("Effect/flare01.jpg");
             }
             HasTextures = any;
         }
@@ -235,7 +239,9 @@ namespace Client.Main.Objects.Effects.Cloth
 
                     FillVertices(entry);
                     PhysicsClothType draw = cloth.Type & PhysicsClothType.MaskDraw;
-                    switch (draw)
+                    bool lit = (cloth.Type & PhysicsClothType.MaskLight) != 0;
+                    effect.DiffuseColor = lit ? new Vector3(LightIntensity * alpha) : color;
+                    switch (lit ? PhysicsClothType.DrawBlend : draw)
                     {
                         case PhysicsClothType.DrawAlpha: // EnableAlphaTest: SRC_ALPHA / 1-SRC_ALPHA, alpha > 0.25, no culling
                             gd.BlendState = BlendState.NonPremultiplied;
@@ -261,8 +267,7 @@ namespace Client.Main.Objects.Effects.Cloth
                     }
 
                     DrawFace(gd, effect, entry, entry.Front, entry.FrontIndices);
-                    // PCT_MASK_LIGHT is not ported, so the back face is always drawn (PhysicsManager.cpp:822-825).
-                    if (entry.Back != null)
+                    if (entry.Back != null && (!lit || draw != PhysicsClothType.DrawBlend))
                         DrawFace(gd, effect, entry, entry.Back, entry.BackIndices);
                 }
             }
@@ -282,6 +287,32 @@ namespace Client.Main.Objects.Effects.Cloth
                 gd.RasterizerState = previousRasterizer;
                 gd.SamplerStates[0] = previousSampler;
             }
+        }
+
+        private static float LightIntensity => MathF.Sin((float)(FPSCounter.Instance.WorldTime * 0.001)) * 0.1f + 0.4f;
+
+        // PhysicsManager.cpp, SpawnLights: consecutive groups of NumVer vertices share one intensity.
+        internal void DrawLights(SourceQuadBatch batch, float alpha)
+        {
+            if (!batch.Begin(_lightTexture, Blendings.OneOneAdditive, DepthStencilState.DepthRead, SamplerState.LinearClamp))
+                return;
+
+            float intensity = LightIntensity * alpha;
+            foreach (Entry entry in _entries)
+            {
+                var cloth = entry.Cloth;
+                if (!cloth.IsCreated || entry.Front == null || (cloth.Type & PhysicsClothType.MaskLight) == 0)
+                    continue;
+
+                int vertex = 0;
+                for (int i = 0; i < cloth.HorizontalCount; i++)
+                {
+                    var light = new Vector3(intensity * (cloth.HorizontalCount - i) / 5f);
+                    for (int j = 0; j < cloth.VerticalCount; j++)
+                        batch.AddSprite(cloth.Positions[vertex++], i * 0.2f + 0.4f, light);
+                }
+            }
+            batch.End();
         }
 
         // RenderVertex (PhysicsManager.cpp:868-874): u = x / (NumHor - 1), v = min(0.99, y / (NumVer - 1)).

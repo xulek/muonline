@@ -52,6 +52,9 @@ namespace Client.Main.Objects.Worlds.Common
             Add(35, 57, Fire(1f, 0.6f, 0.2f, 3f, 1f, hide: false));
             Add(35, 71, Fire(1f, 0.6f, 0.2f, 3f, 0.9f, hide: false));
 
+            // GMCryingWolf2nd: hidden TRUE_FIRE anchor, three-tile orange terrain light.
+            Add(36, 3, Fire(1f, 0.6f, 0.2f, 3f, 0.45f));
+
             // Kanturu 1st: Type 60 hidden red light (range 3), Type 61 hidden TRUE_FIRE (range 3).
             Add(38, 60, Light(0.9f, 0.2f, 0.1f, 3f, 1f, flicker: 0.2f, z: 40f, hide: true));
             Add(38, 61, Fire(1f, 0.6f, 0.2f, 3f, 1f));

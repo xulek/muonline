@@ -166,7 +166,7 @@ namespace Client.Main.Objects.Wings
     ///                    PCT_FLAT | PCT_COTTON | PCT_ELASTIC_RAGE_L / _R | PCT_MASK_ALPHA)                                      9597, 9622-9628
     ///   RF spheres (+-10, -10, -10, 35, 17), (+-10, -10, 20, 37, 17); ribbon spheres (0, -15, -20, 35, 2), (0, 0, 0, 45 | 50, 17)
     /// Moved with Move2(0.005, 5) once per frame after the owner's skeleton update, rendered with CloakLight = white.
-    /// Not ported: Dark Lord hair cloths [0] [1] and armour skirt [3], stun / sleep freeze (Flag = 0).
+    /// Dark Lord hair and default armour cloth are owned by the player independently of the wing slot.
     /// </summary>
     internal sealed class CapeClothObject : EffectObject
     {
@@ -364,7 +364,7 @@ namespace Client.Main.Objects.Wings
             if (player == null || TotalAlpha <= 0.001f || player.GetBoneTransforms() is not { Length: > 0 })
                 return;
 
-            _set.Move(player, 0.005f);
+            _set.Move(player, player.ClothTimeStep);
         }
 
         public override void Draw(GameTime gameTime)

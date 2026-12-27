@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using MUnique.OpenMU.Network.Packets;
+using MUnique.OpenMU.Network.Packets.ServerToClient;
 
 namespace Client.Main.Controls.UI.SelectCharacter
 {
@@ -9,6 +10,20 @@ namespace Client.Main.Controls.UI.SelectCharacter
         /// <param name="PreviewModel">Creation preview bust in <c>Data/Logo</c>. NewFace01..07 follow the base class
         /// order Wizard, Knight, Elf, Gladiator, Lord, Summoner, Rage Fighter (MODEL_FACE + class in the original client).</param>
         public sealed record Info(CharacterClassNumber Class, string Name, string Description, string Emblem, string PreviewModel);
+
+        internal static bool IsUnlocked(CharacterClassNumber characterClass)
+        {
+            var required = characterClass switch
+            {
+                CharacterClassNumber.Summoner => CharacterCreationUnlockFlags.Summoner,
+                CharacterClassNumber.DarkLord => CharacterCreationUnlockFlags.DarkLord,
+                CharacterClassNumber.MagicGladiator => CharacterCreationUnlockFlags.MagicGladiator,
+                CharacterClassNumber.RageFighter => CharacterCreationUnlockFlags.RageFighter,
+                _ => CharacterCreationUnlockFlags.None
+            };
+            var network = MuGame.Network;
+            return network == null || (network.CreationUnlocks & required) == required;
+        }
 
         /// <summary>Classes offered by character creation, in display order.</summary>
         public static IReadOnlyList<Info> Creatable { get; } = new[]

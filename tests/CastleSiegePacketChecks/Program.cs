@@ -193,6 +193,12 @@ Check(siege.Side == JoinSide.None && siege.Switches.Count == 0 && siege.CrownAcc
 var mark = Client.Main.Networking.Services.CastleSiegeService.BuildMarkRegistrationPacket(20);
 Check(mark.SequenceEqual(new byte[] { 0xC1, 5, 0xB2, 0x04, 8 }), "B2/04 mark registration sends the backpack index", Convert.ToHexString(mark));
 
+// The UI displays G7, but both the server relay and receivers index the seventh marker at six.
+var command = Client.Main.Networking.Services.CastleSiegeService.BuildCommandPacket(6, 39, 203, 2);
+Check(command.SequenceEqual(new byte[] { 0xC1, 8, 0xB2, 0x1D, 6, 39, 203, 2 }), "B2/1D command uses zero-based group and world X/Y");
+await Route(command);
+Check(siege.LastCommand.Contains("group 7") && siege.LastCommand.Contains("Wait at 39, 203"), "B2/1D relay preserves destination and order");
+
 // Senior window: outgoing B2/05, B2/07, B2/1F, B2/09 (hunting zone fee).
 var buyReq = Client.Main.Networking.Services.CastleSiegeService.BuildDefenseBuyPacket(283, 5);
 Check(buyReq.SequenceEqual(new byte[] { 0xC1, 12, 0xB2, 0x05, 0x1B, 0x01, 0, 0, 5, 0, 0, 0 }), "B2/05 defense buy request", Convert.ToHexString(buyReq));

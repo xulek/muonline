@@ -138,6 +138,16 @@ namespace Client.Main.Networking.Services
             return SendAsync("castle siege machine fire", 0xB7, 0x01, body);
         }
 
+        public Task<bool> SendCommandAsync(byte group, byte x, byte y, byte order)
+            => SendPacketAsync("castle siege guild command", BuildCommandPacket(group, x, y, order));
+
+        public static byte[] BuildCommandPacket(byte group, byte x, byte y, byte order)
+        {
+            if (group >= 7) throw new ArgumentOutOfRangeException(nameof(group));
+            if (order > 2) throw new ArgumentOutOfRangeException(nameof(order));
+            return BuildPacket(0xB2, 0x1D, new[] { group, x, y, order });
+        }
+
         /// <summary>Guild mark of the castle owner (0xB9/0x02).</summary>
         public Task<bool> SendOwnerLogoRequestAsync() => SendAsync("castle owner logo request", 0xB9, 0x02);
 

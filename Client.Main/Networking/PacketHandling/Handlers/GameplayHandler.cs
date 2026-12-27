@@ -379,7 +379,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 {
                     1 => "The vault is locked. Unlock it with your PIN to move items or Zen.",
                     10 => "Wrong vault PIN.",
-                    11 => "Unlock the vault before changing the PIN.",
+                    11 => "PIN change failed. Check vault access and account password.",
                     12 => "The vault has been unlocked.",
                     13 => "Wrong password: the vault PIN was not removed.",
                     _ => null,

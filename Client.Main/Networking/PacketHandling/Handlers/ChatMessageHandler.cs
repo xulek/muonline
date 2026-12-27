@@ -9,6 +9,7 @@ using MUnique.OpenMU.Network.Packets.ServerToClient;
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace Client.Main.Networking.PacketHandling.Handlers
@@ -35,6 +36,46 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         }
 
         // ─────────────────────── Packet Handlers ────────────────────────
+
+        [PacketHandler(0xF5, 0x01)]
+        public Task HandleAvailableChatCommandAsync(Memory<byte> packet)
+        {
+            // OpenMU sends one C2 packet per command. Newer parameter entries append type hints.
+            const int headerSize = 345;
+            var bytes = packet.Span;
+            if (bytes.Length < headerSize || bytes[0] != 0xC2 || bytes[5] >= bytes[6] ||
+                MuGame.Instance?.ActiveScene is not GameScene scene)
+                return Task.CompletedTask;
+
+            int index = bytes[5], count = bytes[6], parameters = bytes[8];
+            int stride = parameters == 0 ? 0 : (bytes.Length - headerSize) / parameters;
+            if (headerSize + parameters * stride != bytes.Length || (parameters > 0 && stride < 102))
+                return Task.CompletedTask;
+
+            static string Read(ReadOnlySpan<byte> field)
+            {
+                int end = field.IndexOf((byte)0);
+                return Encoding.UTF8.GetString(end < 0 ? field : field[..end]).ReplaceLineEndings(" ").Trim();
+            }
+
+            string command = Read(bytes.Slice(9, 32));
+            if (!command.StartsWith('/') || command.Length < 2 || command.Contains(' '))
+                return Task.CompletedTask;
+
+            var hint = new StringBuilder();
+            for (int i = 0; i < parameters; i++)
+            {
+                var entry = bytes.Slice(headerSize + i * stride, stride);
+                string name = Read(entry.Slice(2, 32));
+                string key = Read(entry.Slice(34, 20));
+                if (key.Length > 0)
+                    name = key + "=" + name;
+                hint.Append(entry[0] != 0 ? $" <{name}>" : $" [{name}]");
+            }
+            string description = parameters == 0 ? Read(bytes.Slice(89, 256)) : hint.ToString().Trim();
+            MuGame.ScheduleOnMainThread(() => scene.PauseMenu?.Guide.ReceiveCommand(index, count, command, description));
+            return Task.CompletedTask;
+        }
 
         [PacketHandler(0x0D, PacketRouter.NoSubCode)]  // ServerMessage (0x0D)
         public Task HandleServerMessageAsync(Memory<byte> packet)
@@ -170,9 +211,6 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             try
             {
                 var chatMsg = new ChatMessage(packet);
-                _logger.LogInformation(
-                    "Received ChatMessage (0x00): From={Sender}, Type={Type}, Message='{Message}'",
-                    chatMsg.Sender, chatMsg.Type, chatMsg.Message);
 
                 string sender = chatMsg.Sender;
                 string rawText = chatMsg.Message;
@@ -180,14 +218,6 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                 var dispatch = new ChatDispatch(scene, sender, rawText, type);
                 MuGame.ScheduleOnMainThread(ProcessChatOnMainThread, dispatch);
-
-                string prefix = type switch
-                {
-                    ChatMessage.ChatMessageType.Whisper => $"Whisper [{sender}]: ",
-                    ChatMessage.ChatMessageType.Normal => $"[{sender}]: ",
-                    _ => $"[{sender} ({type})]: "
-                };
-                Console.WriteLine($"{prefix}{rawText}");
             }
             catch (Exception ex)
             {
@@ -221,9 +251,9 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
             if (type == ChatMessage.ChatMessageType.Whisper)
             {
-                uiType = Models.MessageType.Whisper;
-                // Play whisper sound when receiving a whisper message
-                Controllers.SoundController.Instance.PlayBuffer("Sound/iWhisper.wav");
+                if (chatLog.IsWhisperLocked)
+                    return;
+                uiType = Models.MessageType.Whisper; // ChatLogWindow owns the notification sound.
             }
             else if (rawText.StartsWith("~"))
             {

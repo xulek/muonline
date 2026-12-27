@@ -227,6 +227,10 @@ namespace Client.Main.Objects.Effects.Joints
         /// <summary>True: the chrome pass uses RENDER_CHROME5 (RenderBody(... RENDER_CHROME5 | RENDER_BRIGHT)) instead of RENDER_CHROME.</summary>
         public bool ChromePass5 { get; set; }
 
+        /// <summary>Explicit texture for the CHROME7 pass, whose UVs drift along the diagonal.</summary>
+        public Texture2D? Chrome7Texture { get; set; }
+        public float Chrome7Offset { get; set; }
+
         /// <summary>HiddenMesh argument of the chrome RenderBody call (-1: every mesh).</summary>
         public int ChromePassHiddenMesh { get; set; } = -1;
 
@@ -247,6 +251,13 @@ namespace Client.Main.Objects.Effects.Joints
 
             GraphicsDevice device = GraphicsDevice;
             RasterizerState previousRasterizer = device.RasterizerState;
+            // ItemMaterial binds diffuse, upgrade, shadow and bone samplers (s0..s5).
+            // Keep the caller's state across both the base model and additive pass.
+            var previousBlend = ChromeBrightPass ? device.BlendState : null;
+            var samplers = device.SamplerStates;
+            var previousSamplers = ChromeBrightPass
+                ? (samplers[0], samplers[1], samplers[2], samplers[3], samplers[4], samplers[5])
+                : default;
             try
             {
                 device.RasterizerState = RasterizerState.CullNone;
@@ -258,17 +269,26 @@ namespace Client.Main.Objects.Effects.Joints
                 DrawModel(true);
                 if (ChromeBrightPass && Model.Meshes != null)
                 {
-                    Vector3 chromeLight = alpha < 0.99f ? light * alpha : light;
+                    bool chrome7 = Chrome7Texture is { IsDisposed: false };
+                    var mode = chrome7 ? ItemOverlayMode.Chrome7 : ChromePass5 ? ItemOverlayMode.Chrome5 : ItemOverlayMode.Chrome;
+                    // The overlay shader already multiplies by TotalAlpha.
+                    Vector3 chromeLight = !chrome7 && alpha < 0.99f ? light * alpha : light;
                     for (int i = 0; i < Model.Meshes.Length; i++)
                     {
                         if (i != ChromePassHiddenMesh)
-                            DrawMeshItemOverlay(i, ChromePass5 ? ItemOverlayMode.Chrome5 : ItemOverlayMode.Chrome, chromeLight);
+                            DrawMeshItemOverlay(i, mode, chromeLight, chrome7 ? Chrome7Texture : null,
+                                chrome7 ? new Vector2(Chrome7Offset) : Vector2.Zero);
                     }
                 }
             }
             finally
             {
                 device.RasterizerState = previousRasterizer;
+                if (previousBlend != null)
+                {
+                    device.BlendState = previousBlend;
+                    (samplers[0], samplers[1], samplers[2], samplers[3], samplers[4], samplers[5]) = previousSamplers;
+                }
             }
         }
     }

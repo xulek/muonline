@@ -117,6 +117,12 @@ namespace Client.Main.Controls.UI.SelectCharacter
             }
             else if (hit >= HitClass && hit - HitClass != _selected)
             {
+                if (!CharacterClasses.IsUnlocked(CharacterClasses.Creatable[hit - HitClass].Class))
+                {
+                    _error = "This class is locked for your account.";
+                    return;
+                }
+                _error = null;
                 PlayClickSound();
                 _selected = hit - HitClass;
                 SelectionChanged?.Invoke(this, EventArgs.Empty);
@@ -134,7 +140,9 @@ namespace Client.Main.Controls.UI.SelectCharacter
         private void TryCreate()
         {
             string name = _nameField.Value?.Trim() ?? string.Empty;
-            _error = CharacterClasses.ValidateName(name);
+            _error = CharacterClasses.IsUnlocked(SelectedClass.Class)
+                ? CharacterClasses.ValidateName(name)
+                : "This class is locked for your account.";
             if (_error == null)
                 CreateRequested?.Invoke(this, (name, SelectedClass.Class));
         }
@@ -183,8 +191,11 @@ namespace Client.Main.Controls.UI.SelectCharacter
 
             int grow = selected ? 4 : hover ? 2 : 0;
             rect.Inflate(grow, grow);
-            float alpha = selected || hover ? 1f : 0.62f;
+            bool unlocked = CharacterClasses.IsUnlocked(CharacterClasses.Creatable[index].Class);
+            float alpha = !unlocked ? 0.22f : selected || hover ? 1f : 0.62f;
             OrnateDraw.Icon(sb, CharacterClasses.Creatable[index].Emblem, rect, alpha * a);
+            if (!unlocked)
+                OrnateDraw.TextCentered(sb, "Locked", rect, 12f, OrnateStyle.TextMuted, a);
         }
     }
 }

@@ -31,6 +31,7 @@ namespace Client.Main.Objects
         private ushort _observedAttackSkill;
         private int _nextAttackVariation;
         private double _attackStartedAt;
+        internal double LastAttackStartedSeconds => _attackStartedAt;
         private double _attackTick;
         private double _attackFrame;
         private Vector3? _attackPoint;

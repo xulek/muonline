@@ -65,6 +65,11 @@ namespace Client.Main.Networking
         private bool _loginAccepted;
         private List<ServerInfo> _serverList = new();
         private List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> _lastCharacterList;
+        // Legacy lists carry no permissions. Season 6 sends a full mask, including zero.
+        internal volatile CharacterCreationUnlockFlags CreationUnlocks = AllCreationUnlocks;
+        private const CharacterCreationUnlockFlags AllCreationUnlocks =
+            CharacterCreationUnlockFlags.Summoner | CharacterCreationUnlockFlags.DarkLord |
+            CharacterCreationUnlockFlags.MagicGladiator | CharacterCreationUnlockFlags.RageFighter;
         private CancellationTokenSource _managerCts;
         private CancellationTokenSource _mapReadySession;
 
@@ -103,6 +108,32 @@ namespace Client.Main.Networking
         }
 
         public CharacterService GetCharacterService() => _characterService;
+
+        internal async Task RequestChatCommandsAsync()
+        {
+            if (!IsConnected || _currentState < ClientConnectionState.InGame || TargetVersion != TargetProtocolVersion.Season6)
+                return;
+
+            try
+            {
+                var connection = _connectionManager.Connection;
+                await connection.SendAsync(() =>
+                {
+                    // OpenMU ChatCommandListRequest (C1 F5 00) has no payload.
+                    var packet = connection.Output.GetSpan(4);
+                    packet[0] = 0xC1;
+                    packet[1] = 4;
+                    packet[2] = 0xF5;
+                    packet[3] = 0;
+                    return 4;
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Unable to load the chat command list.");
+            }
+        }
+
         public ScopeManager GetScopeManager() => _scopeManager;
         public PartyManager GetPartyManager() => _partyManager;
         public GuildManager GetGuildManager() => _guildManager;
@@ -761,6 +792,7 @@ namespace Client.Main.Networking
                     _loginAccepted = false;
                     _selectedCharacterNameForLogin = string.Empty;
                     _lastCharacterList = null;
+                    CreationUnlocks = AllCreationUnlocks;
                     _currentHost = string.Empty;
                     _currentPort = 0;
                     SetConnectionState(newState);

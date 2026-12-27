@@ -80,6 +80,21 @@ namespace Client.Main.Controls.UI.Game.Buffs
             _showTooltip = IsMouseOver && _buff != null;
         }
 
+        public override bool OnClick()
+        {
+            var buff = _buff;
+            var network = MuGame.Network;
+            if (buff == null || network == null || network.GetCharacterState().GetCancelSkill(buff) == 0)
+                return base.OnClick();
+
+            RequestDialog.Show($"Remove {buff.Name}?", onAccept: () =>
+            {
+                if (ReferenceEquals(MuGame.Network, network))
+                    _ = network.GetCharacterService().CancelBuffAsync(buff);
+            }, acceptText: "Remove", rejectText: "Keep");
+            return true;
+        }
+
         public override void Draw(GameTime gameTime)
         {
             if (Status != GameControlStatus.Ready || !Visible)
@@ -134,6 +149,9 @@ namespace Client.Main.Controls.UI.Game.Buffs
             string tooltip = string.IsNullOrWhiteSpace(_buff.ValueText)
                 ? $"{name}\n{timeText}"
                 : $"{name}\n{_buff.ValueText}\n{timeText}";
+
+            if (MuGame.Network?.GetCharacterState()?.GetCancelSkill(_buff) > 0)
+                tooltip += "\nTap to remove";
 
             float scale = 0.52f;
             Vector2 textSize = font.MeasureString(tooltip) * scale;

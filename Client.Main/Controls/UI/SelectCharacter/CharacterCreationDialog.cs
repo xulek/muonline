@@ -544,7 +544,10 @@ namespace Client.Main.Controls.UI.SelectCharacter
 
         private void ChangeClass(int direction)
         {
-            _selectedClassIndex = (_selectedClassIndex + direction + _availableClasses.Count) % _availableClasses.Count;
+            do
+            {
+                _selectedClassIndex = (_selectedClassIndex + direction + _availableClasses.Count) % _availableClasses.Count;
+            } while (!CharacterClasses.IsUnlocked(SelectedClass));
             UpdateClassDisplay();
         }
 
@@ -553,6 +556,12 @@ namespace Client.Main.Controls.UI.SelectCharacter
 
         private void UpdateClassDisplay()
         {
+            if (!CharacterClasses.IsUnlocked(SelectedClass))
+            {
+                MessageWindow.Show("This class is locked for your account.");
+                return;
+            }
+
             var selectedClass = _availableClasses[_selectedClassIndex];
             _classLabel.Text = selectedClass.Name;
             _classDescriptionLabel.Text = selectedClass.Description;
@@ -636,7 +645,9 @@ namespace Client.Main.Controls.UI.SelectCharacter
                     _classicPressedClass < _classicClassRects.Count &&
                     _classicClassRects[_classicPressedClass].Contains(mouse))
                 {
-                    if (_selectedClassIndex != _classicPressedClass)
+                    if (!CharacterClasses.IsUnlocked(_availableClasses[_classicPressedClass].Class))
+                        MessageWindow.Show("This class is locked for your account.");
+                    else if (_selectedClassIndex != _classicPressedClass)
                     {
                         _selectedClassIndex = _classicPressedClass;
                         UpdateClassDisplay();
@@ -737,13 +748,14 @@ namespace Client.Main.Controls.UI.SelectCharacter
             {
                 Rectangle rect = _classicClassRects[i];
                 bool selected = i == _selectedClassIndex;
-                bool hover = rect.Contains(mouse) || _classicPressedClass == i;
+                bool unlocked = CharacterClasses.IsUnlocked(_availableClasses[i].Class);
+                bool hover = unlocked && (rect.Contains(mouse) || _classicPressedClass == i);
                 Rectangle source = selected
                     ? ClassicClassSelectedSource
                     : hover ? ClassicClassHoverSource : ClassicClassDefaultSource;
                 DrawPieceAspectFit(sprite, pixel, _s6ClassButton, rect, source);
                 DrawCentered(sprite, font, _availableClasses[i].Name, rect,
-                    selected ? ModernHudTheme.TextGold : ModernHudTheme.TextWhite, 0.42f);
+                    !unlocked ? Color.Gray : selected ? ModernHudTheme.TextGold : ModernHudTheme.TextWhite, 0.42f);
 
             }
 

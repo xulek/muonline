@@ -16,7 +16,7 @@ namespace Client.Main.Objects.Effects.Skills
             if (context.Caster == null || context.World == null)
                 return null;
 
-            return new DarkSideEffect(context.Caster, context.TargetId);
+            return new DarkSideEffect(context.Caster, context.TargetId, context.IsSecondaryTarget);
         }
     }
 }

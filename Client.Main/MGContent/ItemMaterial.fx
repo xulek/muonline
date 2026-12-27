@@ -346,8 +346,14 @@ float4 ShadeOverlay(float3 normal, float2 uv, float mode)
         float c = (normal.z + normal.x) * 0.8 + wave2 * 2.0;
         rgb = tex2D(Chrome02Sampler, float2(c, c)).rgb;
     }
-    else if (mode < 3.5)
+    else if (mode < 3.5 || mode > 7.5)
     {
+        // CHROME7 uses the wrapping fur texture, with identical S and T.
+        if (mode > 7.5)
+        {
+            float diagonal = (normal.z + normal.x) * 0.8;
+            uv = float2(diagonal, diagonal);
+        }
         // glBlendFunc(GL_ONE, GL_ONE) ignores the texture alpha.
         rgb = tex2D(DiffuseSampler, uv + ChromeOverlayUvOffset).rgb;
     }

@@ -1296,17 +1296,45 @@ namespace Client.Main.Networking.Services
             _logger.LogInformation(
                 "Sending skill request: SkillID={SkillId}, TargetID={TargetId}...",
                 skillId, targetId);
-            MuGame.Network?.GetCharacterState()?.NoteLocalSkillCast(skillId);
+            _characterState.NoteLocalSkillCast((targetId & 0x7FFF) == (_characterState.Id & 0x7FFF) ? skillId : (ushort)0);
 
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildSkillRequestPacket(_connectionManager.Connection.Output, skillId, targetId));
+                if (skillId is 263 or 559 && MuGame.Network?.TargetVersion == TargetProtocolVersion.Season6)
+                {
+                    // Dark Side: OpenMU resolves the attack on 4B. The following 4A only
+                    // broadcasts the animation for observers (SkillCast.cpp:905–906).
+                    var connection = _connectionManager.Connection;
+                    await connection.SendRageAttackRangeRequestAsync(skillId, targetId);
+                    await connection.SendRageAttackRequestAsync(skillId, targetId);
+                }
+                else
+                {
+                    await _connectionManager.Connection.SendAsync(() =>
+                        PacketBuilder.BuildSkillRequestPacket(_connectionManager.Connection.Output, skillId, targetId));
+                }
                 _logger.LogInformation("Skill request sent: SkillID={SkillId}, TargetID={TargetId}.", skillId, targetId);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error sending skill request for skill {SkillId} on target {TargetId}.", skillId, targetId);
+            }
+        }
+
+        public async Task CancelBuffAsync(ActiveBuffState buff)
+        {
+            ushort skillId = _characterState.GetCancelSkill(buff);
+            if (skillId == 0 || !_connectionManager.IsConnected)
+                return;
+
+            try
+            {
+                // Only an incoming effect status may remove the buff.
+                await _connectionManager.Connection.SendMagicEffectCancelRequestAsync(skillId, _characterState.Id);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to request cancellation of skill {SkillId}.", skillId);
             }
         }
 
@@ -1335,6 +1363,21 @@ namespace Client.Main.Networking.Services
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error sending Dark Raven command {Mode}.", commandMode);
+            }
+        }
+
+        public async Task SendTeleportAllyAsync(ushort targetId, byte x, byte y)
+        {
+            if (!_connectionManager.IsConnected)
+                return;
+
+            try
+            {
+                await _connectionManager.Connection.SendTeleportTargetAsync(targetId, x, y);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error sending Teleport Ally for {TargetId}.", targetId);
             }
         }
 
@@ -1889,6 +1932,42 @@ namespace Client.Main.Networking.Services
             }
         }
 
+        // A missing PIN requests removal. A missing password requests unlock.
+        // Clear all unused fields in the pooled buffer, including the unlock password.
+        internal async Task<bool> SendVaultProtectionAsync(ushort? pin, string password)
+        {
+            if (!_connectionManager.IsConnected || pin is > 9999 ||
+                (password == null && pin == null) ||
+                (password != null && (password.Length == 0 || password.Contains('\0') ||
+                    System.Text.Encoding.UTF8.GetByteCount(password) > 20)))
+                return false;
+
+            try
+            {
+                var connection = _connectionManager.Connection;
+                await connection.SendAsync(() =>
+                {
+                    int length = password == null ? UnlockVault.Length :
+                        pin.HasValue ? SetVaultPin.Length : RemoveVaultPin.Length;
+                    var buffer = connection.Output.GetMemory(length).Slice(0, length);
+                    buffer.Span.Clear();
+                    if (password == null)
+                        _ = new UnlockVault(buffer) { Pin = pin.Value };
+                    else if (pin.HasValue)
+                        _ = new SetVaultPin(buffer) { Pin = pin.Value, Password = password };
+                    else
+                        _ = new RemoveVaultPin(buffer) { Password = password };
+                    return length;
+                });
+                return true;
+            }
+            catch (Exception)
+            {
+                _logger.LogWarning("Could not send vault protection request.");
+                return false;
+            }
+        }
+
         /// <summary>
         /// Requests to move money between inventory and vault storage.
         /// </summary>
@@ -2388,8 +2467,10 @@ namespace Client.Main.Networking.Services
         /// <summary>
         /// Sets the price of an item in the personal shop.
         /// </summary>
-        public async Task<bool> SendPlayerShopSetItemPriceAsync(byte itemSlot, uint price)
+        public async Task<bool> SendPlayerShopSetItemPriceAsync(byte itemSlot, uint price, ushort? currency = null)
         {
+            if (currency is ushort type && (!UseExtendedItemFormat || !PlayerShopCurrency.IsValid(type, price)))
+                return false;
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("Not connected - cannot set shop item price.");
@@ -2401,6 +2482,13 @@ namespace Client.Main.Networking.Services
             {
                 await _connectionManager.Connection.SendAsync(() =>
                 {
+                    if (currency is ushort payment)
+                    {
+                        const int size = PlayerShopCurrency.PricePacketLength;
+                        PlayerShopCurrency.WritePrice(_connectionManager.Connection.Output.GetMemory(size).Span[..size], itemSlot, payment, price);
+                        return size;
+                    }
+
                     var len = PlayerShopSetItemPrice.Length;
                     var packet = new PlayerShopSetItemPrice(
                         _connectionManager.Connection.Output.GetMemory(len).Slice(0, len));

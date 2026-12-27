@@ -141,6 +141,14 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             return Task.CompletedTask;
         }
 
+        [PacketHandler(0x3F, 0x0A)]
+        public Task HandlePlayerShopCurrenciesAsync(Memory<byte> packet)
+        {
+            if (_useExtendedItemFormat && PlayerShopCurrency.TryParseTypes(packet.Span, out var types))
+                _characterState.PlayerShopCurrencies = types;
+            return Task.CompletedTask;
+        }
+
         [PacketHandler(0x3F, 0x05)]
         public Task HandlePlayerShopListAsync(Memory<byte> packet)
         {
@@ -154,7 +162,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             MuGame.ScheduleOnMainThread(() =>
             {
                 var window = (MuGame.Instance?.ActiveScene as GameScene)?.PlayerShop;
-                if (window?.AcceptList(shop.OwnerId, shop.OwnerName, shop.ShopName, shop.Items, shop.IsUpdate) == true)
+                if (window?.AcceptList(shop.OwnerId, shop.OwnerName, shop.ShopName, shop.Items, shop.IsUpdate, shop.Currencies) == true)
                     window.BringToFront();
             });
             return Task.CompletedTask;
@@ -267,6 +275,10 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     {
                         BloodCastleEnterControl.Instance.ShowWindow();
                     });
+                }
+                else if (resp.Window == NpcWindowResponse.NpcWindow.DoorkeeperTitusDuelWatch)
+                {
+                    MuGame.ScheduleOnMainThread(() => (MuGame.Instance?.ActiveScene as GameScene)?.DuelWatch?.OpenLobby());
                 }
                 else if (resp.Window == NpcWindowResponse.NpcWindow.LugardDoppelgangerEntry)
                 {
@@ -410,15 +422,38 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                var res = new ItemCraftingResult(packet);
-                _logger.LogInformation("ItemCraftingResult: Result={Result}", res.Result);
+                if (packet.Length < 4 || packet.Span[1] != packet.Length)
+                    return Task.CompletedTask;
+
+                ItemCraftingResult response = packet;
+                var result = response.Result;
+                _logger.LogInformation("ItemCraftingResult: Result={Result}", result);
+
+                // Copy the reward before the network buffer is reused. OpenMU pads the
+                // variable-length result to the item serializer's maximum record size.
+                byte[] reward = null;
+                if (_lastWindow == NpcWindowResponse.NpcWindow.CombineLuckyItem &&
+                    result == ItemCraftingResult.CraftingResult.Success)
+                {
+                    var item = response.ItemData;
+                    if (_useExtendedItemFormat && ItemDataParser.TryGetExtendedItemLength(item, out int length) && length <= item.Length)
+                        item = item[..length];
+                    if (ItemDataParser.IsCompleteItem(item, _targetVersion, _useExtendedItemFormat) &&
+                        item.IndexOfAnyExcept((byte)0) >= 0)
+                        reward = ItemDataParser.ReadStoredItem(item, _targetVersion);
+                    if (reward == null)
+                    {
+                        _logger.LogWarning("Missing Lucky Item reward. Waiting for the storage recovery prompt.");
+                        return Task.CompletedTask;
+                    }
+                }
 
                 MuGame.ScheduleOnMainThread(() =>
                 {
-                    ChaosMixControl.Instance?.NotifyCraftingResult(res.Result);
+                    ChaosMixControl.Instance?.NotifyCraftingResult(result, reward);
 
                     var scene = MuGame.Instance?.ActiveScene as GameScene;
-                    string msg = res.Result switch
+                    string msg = result switch
                     {
                         ItemCraftingResult.CraftingResult.Success => "Mix succeeded.",
                         ItemCraftingResult.CraftingResult.Failed => "Mix failed.",
@@ -429,7 +464,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         ItemCraftingResult.CraftingResult.IncorrectMixItems => "Incorrect mix items.",
                         ItemCraftingResult.CraftingResult.InvalidItemLevel => "Invalid item level.",
                         ItemCraftingResult.CraftingResult.CharacterClassTooLow => "Character class too low.",
-                        _ => $"Mix result: {res.Result}"
+                        _ => $"Mix result: {result}"
                     };
 
                     scene?.ChatLog?.AddMessage("System", msg, Client.Main.Models.MessageType.System);

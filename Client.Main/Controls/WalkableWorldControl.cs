@@ -19,6 +19,9 @@ namespace Client.Main.Controls
     {
         // --- Fields ---
 
+        // The 0x9B owner can enter scope after the packet. Never carry the ID to the next map.
+        internal (ushort Id, byte Weapon)? BloodCastleCarrier { get; set; }
+
         private CursorObject _cursor;
         private float _cursorNextMoveTime;
         private int _previousScrollValue;

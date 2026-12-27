@@ -6,6 +6,8 @@ using Client.Main.Controllers;
 using Client.Main.Controls.UI.Game.Common;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Core.Client;
+using Client.Main.Core.Utilities;
+using Client.Main.Data;
 using Client.Main.Graphics;
 using Client.Main.Models;
 using Microsoft.Xna.Framework;
@@ -17,7 +19,7 @@ namespace Client.Main.Controls.UI.Game.Quest
     /// <summary>
     /// Quest journal (hotkey T): active Season 6 quests (F6) with conditions, rewards and a cancel button.
     /// Opening it sends ActiveQuestListRequest; the QuestStateList answer makes QuestHandler request each QuestState.
-    /// Quest text files are not loaded, so quests are named by group and number.
+    /// Unknown quest IDs use the numeric fallback when the local scripts have no matching subject.
     /// </summary>
     public sealed class QuestJournalWindow : UIControl
     {
@@ -31,12 +33,16 @@ namespace Client.Main.Controls.UI.Game.Quest
         private const int ListHeight = VisibleRows * RowHeight + 8;
         private const int DetailY = ListY + ListHeight + 8;
         private const int DetailHeight = 190;
+        private const int DetailRowHeight = 22;
+        private const int DetailRows = 8;
         private const int ButtonY = DetailY + DetailHeight + 12;
         private const int ButtonHeight = 32;
 
         private static readonly Rectangle CloseLocal = new(WindowWidth - 34, 12, 22, 22);
         private static readonly Rectangle ListLocal = new(Pad, ListY, BodyWidth, ListHeight);
         private static readonly Rectangle DetailLocal = new(Pad, DetailY, BodyWidth, DetailHeight);
+        private static readonly Rectangle UpLocal = new(WindowWidth - Pad - 36, DetailY + 6, 30, 34);
+        private static readonly Rectangle DownLocal = new(WindowWidth - Pad - 36, DetailY + DetailHeight - 40, 30, 34);
         private static readonly Rectangle CancelLocal = new(Pad, ButtonY, BodyWidth, ButtonHeight);
 
         public readonly record struct Row(QuestLog.QuestId Id, string Title, string Status, bool Ready);
@@ -45,6 +51,10 @@ namespace Client.Main.Controls.UI.Game.Quest
         private readonly QuestLog _log;
         private ushort? _selectedGroup;
         private int _scroll;
+        private int _detailScroll;
+        private QuestLog.Quest? _detailQuest;
+        private readonly ItemTextureCache _textures = new();
+        private readonly Dictionary<int, InventoryItem> _rewardItems = new();
         private int _hoveredRow = -1;
         private bool _closeHovered;
         private bool _cancelHovered;
@@ -66,7 +76,7 @@ namespace Client.Main.Controls.UI.Game.Quest
 
         public static List<Row> BuildRows(QuestLog log) => log.ActiveQuests.Values
             .OrderBy(q => q.Id.Group)
-            .Select(q => new Row(q.Id, $"Quest {q.Id.Group}/{q.Id.Number}", Ready(q) ? "Ready" : $"Step {q.Id.Number}", Ready(q)))
+            .Select(q => new Row(q.Id, QuestText.Title(q.Id), Ready(q) ? "Ready" : $"Step {q.Id.Number}", Ready(q)))
             .ToList();
 
         public static List<Line> ConditionLines(QuestLog.Quest quest) => quest.Conditions
@@ -74,6 +84,9 @@ namespace Client.Main.Controls.UI.Game.Quest
             .ToList();
 
         public static List<string> RewardLines(QuestLog.Quest quest) => quest.Rewards.Select(QuestLog.RewardText).ToList();
+
+        public static int MaxDetailScroll(QuestLog.Quest quest) =>
+            Math.Max(0, 2 + Math.Max(1, quest.Conditions.Count) + Math.Max(1, quest.Rewards.Count) - DetailRows);
 
         /// <summary>The selected group if it is still active, otherwise the first active quest.</summary>
         public static QuestLog.Quest? ResolveSelection(QuestLog log, ushort? selectedGroup)
@@ -108,7 +121,7 @@ namespace Client.Main.Controls.UI.Game.Quest
         private void ConfirmCancel(QuestLog.QuestId id)
         {
             RequestDialog.Show(
-                $"Cancel quest {id.Group}/{id.Number}?\nIts progress will be lost.",
+                $"Cancel {QuestText.Title(id)}?\nIts progress will be lost.",
                 onAccept: () => _ = MuGame.Network?.GetCharacterService()?.SendQuestCancelRequestAsync(id.Number, id.Group),
                 acceptText: "Cancel quest",
                 rejectText: "Keep");
@@ -151,6 +164,24 @@ namespace Client.Main.Controls.UI.Game.Quest
                 _scroll = Math.Clamp(_scroll - Math.Sign(mouse.ScrollWheelValue - previous.ScrollWheelValue), 0, Math.Max(0, rows.Count - VisibleRows));
 
             var selected = ResolveSelection(_log, _selectedGroup);
+            if (!ReferenceEquals(selected, _detailQuest))
+            {
+                if (_detailQuest?.Id != selected?.Id) _detailScroll = 0;
+                _detailQuest = selected;
+                _rewardItems.Clear();
+                _textures.Clear();
+            }
+            if (selected != null)
+            {
+                int delta = 0;
+                if (Translate(DetailLocal).Contains(position))
+                {
+                    delta = Math.Sign(previous.ScrollWheelValue - mouse.ScrollWheelValue);
+                    if (leftPressed && Translate(UpLocal).Contains(position)) delta = -1;
+                    if (leftPressed && Translate(DownLocal).Contains(position)) delta = 1;
+                }
+                _detailScroll = Math.Clamp(_detailScroll + delta, 0, MaxDetailScroll(selected));
+            }
             _closeHovered = Translate(CloseLocal).Contains(position);
             _cancelHovered = selected != null && Translate(CancelLocal).Contains(position);
             _hoveredRow = -1;
@@ -161,7 +192,7 @@ namespace Client.Main.Controls.UI.Game.Quest
             Scene?.SetMouseInputConsumed();
 
             if (_closeHovered) { Hide(); return; }
-            if (_hoveredRow >= 0) { _selectedGroup = rows[_hoveredRow].Id.Group; return; }
+            if (_hoveredRow >= 0) { _selectedGroup = rows[_hoveredRow].Id.Group; _detailScroll = 0; return; }
             if (_cancelHovered && selected != null) { ConfirmCancel(selected.Id); return; }
             if (Translate(new Rectangle(0, 0, WindowWidth, HeaderHeight)).Contains(position))
             {
@@ -199,8 +230,8 @@ namespace Client.Main.Controls.UI.Game.Quest
                     bool isSelected = selected != null && row.Id == selected.Id;
                     if (isSelected || _hoveredRow == _scroll + i)
                         sb.Draw(GraphicsManager.Instance.Pixel, rect, (isSelected ? ModernHudTheme.SlotSelected : ModernHudTheme.SlotHover) * Alpha);
-                    PlayerShopUi.DrawText(sb, row.Title, new Vector2(rect.X + 8, rect.Y + 4), isSelected ? ModernHudTheme.TextGold : ModernHudTheme.TextWhite, 12f, Alpha);
                     var size = PlayerShopUi.Measure(row.Status, 11f);
+                    PlayerShopUi.DrawText(sb, PlayerShopUi.Ellipsize(row.Title, 12f, rect.Width - 24 - size.X), new Vector2(rect.X + 8, rect.Y + 4), isSelected ? ModernHudTheme.TextGold : ModernHudTheme.TextWhite, 12f, Alpha);
                     PlayerShopUi.DrawText(sb, row.Status, new Vector2(rect.Right - 8 - size.X, rect.Y + 5), row.Ready ? ModernHudTheme.Success : ModernHudTheme.TextGray, 11f, Alpha);
                 }
 
@@ -209,7 +240,7 @@ namespace Client.Main.Controls.UI.Game.Quest
 
                 var detail = Translate(DetailLocal);
                 PlayerShopUi.DrawPanel(sb, detail, ModernHudTheme.BgDarkest, Alpha);
-                if (selected != null) DrawDetail(sb, detail, selected);
+                if (selected != null) DrawDetail(sb, detail, selected, gameTime);
 
                 PlayerShopUi.DrawButton(sb, Translate(CancelLocal), "CANCEL QUEST", _cancelHovered, selected != null, ModernHudTheme.Danger, Alpha, 13f);
             }
@@ -221,41 +252,80 @@ namespace Client.Main.Controls.UI.Game.Quest
             base.Draw(gameTime);
         }
 
-        private void DrawDetail(SpriteBatch sb, Rectangle body, QuestLog.Quest quest)
+        private InventoryItem? RewardItem(QuestLog.Quest quest, int slot)
         {
-            float y = body.Y + 8;
-            float maxWidth = body.Width - 80;
-            PlayerShopUi.DrawText(sb, "Conditions", new Vector2(body.X + 10, y), ModernHudTheme.TextGold, 12f, Alpha);
-            y += 20;
+            if (!ReferenceEquals(_detailQuest, quest)) return null;
+            if (_rewardItems.TryGetValue(slot, out var item)) return item;
+            var reward = quest.Rewards[slot];
+            if (reward.ItemData is not { Length: > 2 } data) return null;
+            var definition = ItemDatabase.GetItemDefinition((byte)(reward.RewardId >> 9), (short)(reward.RewardId & 511));
+            if (definition == null) return null;
+            item = new InventoryItem(definition, Point.Zero, data, durability: data[2]);
+            _rewardItems.Add(slot, item);
+            return item;
+        }
+
+        private void DrawDetail(SpriteBatch sb, Rectangle body, QuestLog.Quest quest, GameTime gameTime)
+        {
+            int max = MaxDetailScroll(quest);
+            int right = body.Right - (max > 0 ? 44 : 12);
+            int rewardsHeader = Math.Max(1, quest.Conditions.Count) + 1;
+            var pointer = MuGame.Instance.UiMouseState.Position;
             var conditions = ConditionLines(quest);
-            if (conditions.Count == 0)
-            {
-                PlayerShopUi.DrawText(sb, "-", new Vector2(body.X + 14, y), ModernHudTheme.TextGray, 11f, Alpha);
-                y += 18;
-            }
-
-            foreach (var line in conditions)
-            {
-                PlayerShopUi.DrawText(sb, PlayerShopUi.Ellipsize(line.Text, 11f, maxWidth), new Vector2(body.X + 14, y), ModernHudTheme.TextWhite, 11f, Alpha);
-                var size = PlayerShopUi.Measure(line.Value, 11f);
-                PlayerShopUi.DrawText(sb, line.Value, new Vector2(body.Right - 12 - size.X, y), line.Met ? ModernHudTheme.Success : ModernHudTheme.Warning, 11f, Alpha);
-                y += 18;
-            }
-
-            y += 6;
-            sb.Draw(GraphicsManager.Instance.Pixel, new Rectangle(body.X + 10, (int)y, body.Width - 20, 1), ModernHudTheme.BorderInner * 0.35f * Alpha);
-            y += 6;
-            PlayerShopUi.DrawText(sb, "Rewards", new Vector2(body.X + 10, y), ModernHudTheme.TextGold, 12f, Alpha);
-            y += 20;
             var rewards = RewardLines(quest);
-            if (rewards.Count == 0)
-                PlayerShopUi.DrawText(sb, "-", new Vector2(body.X + 14, y), ModernHudTheme.TextGray, 11f, Alpha);
-            foreach (var reward in rewards)
+            InventoryItem? hovered = null;
+            Rectangle avoid = default;
+            for (int row = 0; row < DetailRows; row++)
             {
-                if (y > body.Bottom - 16) break; // ponytail: 5 conditions + 5 rewards overflow the panel; scroll when real quests need it
-                PlayerShopUi.DrawText(sb, PlayerShopUi.Ellipsize(reward, 11f, body.Width - 24), new Vector2(body.X + 14, y), ModernHudTheme.TextWhite, 11f, Alpha);
-                y += 18;
+                int index = _detailScroll + row;
+                int y = body.Y + 7 + row * DetailRowHeight;
+                var pos = new Vector2(body.X + 12, y + 3);
+                if (index == 0 || index == rewardsHeader)
+                {
+                    PlayerShopUi.DrawText(sb, index == 0 ? "Conditions" : "Rewards", pos, ModernHudTheme.TextGold, 12f, Alpha);
+                    continue;
+                }
+
+                float width = right - pos.X;
+                string label = "-";
+                if (index < rewardsHeader && conditions.Count > 0)
+                {
+                    var line = conditions[index - 1];
+                    float size = PlayerShopUi.Measure(line.Value, 11f).X;
+                    PlayerShopUi.DrawText(sb, line.Value, new Vector2(right - size, pos.Y), line.Met ? ModernHudTheme.Success : ModernHudTheme.Warning, 11f, Alpha);
+                    label = line.Text;
+                    width -= size + 8;
+                }
+                else if (index > rewardsHeader)
+                {
+                    int slot = index - rewardsHeader - 1;
+                    if (slot >= Math.Max(1, rewards.Count)) break;
+                    if (slot < rewards.Count)
+                    {
+                        label = rewards[slot];
+                        if (RewardItem(quest, slot) is { } item)
+                        {
+                            var area = new Rectangle((int)pos.X, y, (int)width, DetailRowHeight);
+                            bool over = area.Contains(pointer);
+                            PlayerShopUi.DrawItem(sb, _textures, item, new Rectangle(area.X, y, 20, 20), over, false, gameTime, Alpha);
+                            if (over) { hovered = item; avoid = area; }
+                            pos.X += 24;
+                            width -= 24;
+                        }
+                    }
+                }
+                PlayerShopUi.DrawText(sb, PlayerShopUi.Ellipsize(label, 11f, width), pos, ModernHudTheme.TextWhite, 11f, Alpha);
             }
+
+            if (max > 0)
+            {
+                var up = Translate(UpLocal);
+                var down = Translate(DownLocal);
+                PlayerShopUi.DrawButton(sb, up, "^", up.Contains(pointer), _detailScroll > 0, ModernHudTheme.Accent, Alpha);
+                PlayerShopUi.DrawButton(sb, down, "v", down.Contains(pointer), _detailScroll < max, ModernHudTheme.Accent, Alpha);
+            }
+            if (hovered != null)
+                PlayerShopUi.DrawTooltip(sb, ItemUiHelper.BuildTooltipLines(hovered), hovered, avoid);
         }
     }
 }

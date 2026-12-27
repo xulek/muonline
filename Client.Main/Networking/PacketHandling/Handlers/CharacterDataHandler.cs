@@ -118,10 +118,15 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 _logger.LogDebug("MagicEffectCancelled received: Skill ID: {SkillId}, Target ID: {TargetId}",
                     skillId, targetId);
 
-                // Map skill ID to effect ID and deactivate
-                // For now, we'll use the lower byte of skill ID as effect ID
-                // This mapping may need to be adjusted based on actual game data
-                byte effectId = (byte)(skillId & 0xFF);
+                // 1B carries a skill id. Preserve the legacy effect-byte fallback for other entries.
+                byte effectId = skillId switch
+                {
+                    77 or 441 => 6,
+                    233 => 82,
+                    380 => 138,
+                    383 => 139,
+                    _ => (byte)(skillId & 0xFF)
+                };
                 _characterState.DeactivateBuff(effectId, targetId);
                 _buffManager.ProcessMagicEffectStatus(targetId, effectId, false);
                 HandleElfBuffVisual(effectId, targetId, false);
@@ -1321,21 +1326,68 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         }
 
         [PacketHandler(0x4A, PacketRouter.NoSubCode)] // RageAttack
-        public Task HandleRageAttackAsync(Memory<byte> packet) =>
-            _targetVersion == TargetProtocolVersion.Season6 && packet.Length == RageAttack.Length
-                ? HandleSkillAnimationAsync(packet)
-                : Task.CompletedTask;
+        public Task HandleRageAttackAsync(Memory<byte> packet)
+        {
+            if (_targetVersion != TargetProtocolVersion.Season6 || packet.Length != RageAttack.Length)
+                return Task.CompletedTask;
+
+            RageAttack attack = packet;
+            // Only the caster receives 4B. Its list replaces the caster's single-target
+            // echo, while spectators still see the explicit target from 4A.
+            if (attack.SkillId is 263 or 559 && attack.SourceId == _characterState.Id)
+                return Task.CompletedTask;
+
+            return HandleSkillAnimationAsync(packet);
+        }
+
+        [PacketHandler(0x4B, PacketRouter.NoSubCode)]
+        public Task HandleRageAttackRangeAsync(Memory<byte> packet)
+        {
+            if (_targetVersion != TargetProtocolVersion.Season6 || packet.Length != RageAttackRangeResponse.Length)
+                return Task.CompletedTask;
+
+            RageAttackRangeResponse response = packet;
+            if (response.SkillId is not (263 or 559))
+                return Task.CompletedTask;
+
+            // Snapshot before dispatch because the packet buffer is reused. Each response
+            // is self-contained, including an empty result when the target left range.
+            ushort playerId = _characterState.Id;
+            ushort[] targets = GetDarkSideTargets(response, playerId);
+            return targets.Length == 0 ? Task.CompletedTask
+                : ProcessSkillAnimationAsync(playerId, response.SkillId, targets[0], targets);
+        }
+
+        internal static ushort[] GetDarkSideTargets(RageAttackRangeResponse response, ushort playerId)
+        {
+            const ushort undefinedTarget = 10000; // OpenMU ShowRageAttackRangePlugIn
+            Span<ushort> targets = stackalloc ushort[5];
+            int count = 0;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                ushort id = (ushort)(response[i].TargetId & 0x7FFF);
+                if (id is 0 or undefinedTarget or 0x7FFF || id == playerId || targets[..count].Contains(id))
+                    continue;
+
+                targets[count++] = id;
+            }
+            return targets[..count].ToArray();
+        }
 
         [PacketHandler(0x19, PacketRouter.NoSubCode)] // SkillAnimation (Targeted)
         public Task HandleSkillAnimationAsync(Memory<byte> packet)
         {
+            if (packet.Length < SkillAnimation.Length)
+                return Task.CompletedTask;
+
+            SkillAnimation skillAnim = packet;
+            return ProcessSkillAnimationAsync(skillAnim.PlayerId, skillAnim.SkillId, skillAnim.TargetId);
+        }
+
+        private Task ProcessSkillAnimationAsync(ushort playerId, ushort skillId, ushort targetId, ushort[] darkSideTargets = null)
+        {
             try
             {
-                SkillAnimation skillAnim = packet;
-                ushort playerId = skillAnim.PlayerId;
-                ushort skillId = skillAnim.SkillId;
-                ushort targetId = skillAnim.TargetId;
-
                 _logger.LogDebug("SkillAnimation: Player={PlayerId}, Skill={SkillId}, Target={TargetId}",
                     playerId, skillId, targetId);
 
@@ -1352,10 +1404,14 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     RemoveBuffEffect.ClearTargetBuffs(_characterState, _buffManager, targetId);
                 }
 
+                ushort castMap = _characterState.MapId;
                 MuGame.ScheduleOnMainThread(() =>
                 {
                     var activeScene = MuGame.Instance?.ActiveScene as GameScene;
                     if (activeScene?.Hero == null) return;
+
+                    if (darkSideTargets != null && (playerId != _characterState.Id || castMap != _characterState.MapId))
+                        return;
 
                     // ReceiveMagic plays this impact when Dragon Lower reaches its target.
                     if (skillId == 264 && activeScene.World is WalkableWorldControl impactWorld &&
@@ -1384,7 +1440,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                             animationId = activeScene.Hero.ApplySlashSwordCount(skillId, animationId);
                         string soundPath = isDragonLowerHit
                             ? null
-                            : Client.Data.BMD.SkillDefinitions.GetSkillSound(skillId);
+                            : Client.Data.BMD.SkillDefinitions.GetSkillSound(skillId == 559 ? 263 : skillId);
 
                         // Play skill sound if available
                         if (!string.IsNullOrEmpty(soundPath))
@@ -1416,7 +1472,27 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         }
 
                         // Spawn skill visual effect via registry, unless the local cast already created it.
-                        if (!isDragonLowerHit && activeScene.Hero.ConsumeLocalSkillVisual(skillId))
+                        if (darkSideTargets != null && activeScene.World is WalkableWorldControl rageWorld)
+                        {
+                            bool secondary = false;
+                            foreach (ushort id in darkSideTargets)
+                            {
+                                if (!rageWorld.TryGetWalkerById(id, out var walker) || walker.Status == GameControlStatus.Disposed)
+                                    continue;
+
+                                var strike = new Objects.Effects.Skills.SkillEffectContext
+                                {
+                                    Caster = activeScene.Hero,
+                                    TargetId = id,
+                                    IsSecondaryTarget = secondary,
+                                    SkillId = skillId,
+                                    TargetPosition = walker.WorldPosition.Translation,
+                                    World = rageWorld
+                                };
+                                secondary |= Objects.Effects.Skills.SkillVisualEffectRegistry.SpawnInWorld(263, strike, rageWorld);
+                            }
+                        }
+                        else if (!isDragonLowerHit && activeScene.Hero.ConsumeLocalSkillVisual(skillId))
                         {
                         }
                         else if (activeScene.World is WalkableWorldControl world)

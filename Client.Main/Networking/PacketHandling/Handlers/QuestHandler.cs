@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Client.Main.Controls.UI;
 using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
+using Client.Main.Data;
 using Client.Main.Models;
 using Client.Main.Networking.Services;
 using Client.Main.Scenes;
@@ -19,7 +20,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
     /// QuestSelectRequest → QuestStepInfo with the starting number (0B) → accept/refuse (QuestProceedRequest) →
     /// QuestStepInfo + QuestProgress (0C). Picking an already active quest answers with QuestProgress, which offers
     /// the completion (QuestCompletionRequest → 0D) when all conditions are met.
-    /// Quest text files are not loaded by this client, so quests are shown by group and number.
+    /// Optional local text uses the same group/step pair as the server.
     /// </summary>
     public class QuestHandler : IGamePacketHandler
     {
@@ -130,20 +131,15 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         Quests.SelectedQuest = null;
                         if (selected.Number != step)
                         {
-                            ShowSystemMessage($"Quest {group}: step {step}.");
+                            ShowSystemMessage(QuestText.Dialogue(new(group, step)));
                             return;
                         }
 
-                        RequestDialog.Show(
-                            $"Quest {group}/{step}\nAccept this quest?",
-                            onAccept: () => _ = _characterService.SendQuestProceedRequestAsync(step, group, accept: true),
-                            onReject: () => _ = _characterService.SendQuestProceedRequestAsync(step, group, accept: false),
-                            acceptText: "Accept",
-                            rejectText: "Refuse");
+                        ShowOffer(selected, QuestText.Dialogue(selected, offer: true));
                         return;
                     }
 
-                    ShowSystemMessage($"Quest {group}: step {step}.");
+                    ShowSystemMessage(QuestText.Dialogue(new(group, step)));
                 });
             }
             catch (Exception ex)
@@ -373,7 +369,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 for (int i = 0; i < Math.Min((int)p.RewardCount, MaxRewards); i++)
                 {
                     var r = p.GetQuestRewardExtended(i);
-                    rewards.Add(new(r.Type, r.RewardId, r.RewardCount));
+                    rewards.Add(new(r.Type, r.RewardId, r.RewardCount,
+                        r.Type == RewardType.Item ? r.RewardedItemData.ToArray() : null));
                 }
             }
             else
@@ -391,7 +388,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 for (int i = 0; i < Math.Min((int)p.RewardCount, MaxRewards); i++)
                 {
                     var r = p.GetQuestReward(i);
-                    rewards.Add(new(r.Type, r.RewardId, r.RewardCount));
+                    rewards.Add(new(r.Type, r.RewardId, r.RewardCount,
+                        r.Type == RewardType.Item ? r.RewardedItemData.ToArray() : null));
                 }
             }
 
@@ -399,6 +397,25 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 return null;
 
             return new QuestLog.Quest(new QuestLog.QuestId(group, number), conditions, rewards);
+        }
+
+        private void ShowOffer(QuestLog.QuestId id, string text)
+        {
+            // Paginate the narrative without treating Next as a server action.
+            const int pageLength = 300;
+            int split = text.Length > pageLength ? text.LastIndexOfAny(new[] { ' ', '\n' }, pageLength) : -1;
+            if (text.Length > pageLength && split <= 0) split = pageLength;
+            RequestDialog.Show(split > 0 ? text[..split] : text,
+                onAccept: () =>
+                {
+                    if (split > 0)
+                        MuGame.ScheduleOnMainThread(() => ShowOffer(id, text[split..].TrimStart()));
+                    else
+                        _ = _characterService.SendQuestProceedRequestAsync(id.Number, id.Group, accept: true);
+                },
+                onReject: () => _ = _characterService.SendQuestProceedRequestAsync(id.Number, id.Group, accept: false),
+                acceptText: split > 0 ? "Next" : "Accept",
+                rejectText: "Refuse");
         }
 
         private void ShowAvailableQuest(int index)
@@ -409,7 +426,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             var quest = quests[index];
             bool last = index == quests.Count - 1;
             RequestDialog.Show(
-                $"{NpcDatabase.GetNpcName(Quests.AvailableQuestsNpc)} - quest {index + 1} of {quests.Count}\nQuest {quest.Group}/{quest.Number}",
+                $"{NpcDatabase.GetNpcName(Quests.AvailableQuestsNpc)} - quest {index + 1} of {quests.Count}\n{QuestText.Title(quest)}",
                 onAccept: () => SelectQuest(quest),
                 onReject: last
                     ? () => _ = _characterService.SendCloseNpcRequestAsync()
@@ -428,7 +445,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         private static string Describe(QuestLog.Quest quest)
         {
             var parts = quest.Conditions.Select(c => $"{QuestLog.ConditionText(c)} {c.CurrentCount}/{c.RequiredCount}").ToList();
-            string text = $"Quest {quest.Id.Group}/{quest.Id.Number}: " + (parts.Count > 0 ? string.Join(", ", parts) : "no conditions");
+            string text = QuestText.Title(quest.Id) + ": " + (parts.Count > 0 ? string.Join(", ", parts) : "no conditions");
             if (quest.Rewards.Count > 0)
                 text += ". Reward: " + string.Join(", ", quest.Rewards.Select(QuestLog.RewardText));
             return text;

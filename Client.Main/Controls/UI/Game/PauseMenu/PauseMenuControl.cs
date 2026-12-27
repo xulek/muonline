@@ -18,6 +18,7 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
 
         private readonly OrnateMenuWindow _menu;
         private readonly SettingsWindow _settings;
+        internal GuideWindow Guide { get; } = new() { Visible = false };
         private bool _wasVisible;
         private float _openSeconds;
 
@@ -40,6 +41,7 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
             {
                 new OrnateMenuEntry("Resume Game", "resume", ResumeGame),
                 new OrnateMenuEntry("Settings", "settings", OpenSettings),
+                new OrnateMenuEntry("Help & Commands", "interface", () => OpenGuide(false)),
                 new OrnateMenuEntry("Character Select", "character", () => _ = ReturnToCharacterSelectAsync()),
                 new OrnateMenuEntry("Server Select", "server", () =>
                 {
@@ -59,6 +61,9 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
             _settings.ResumeRequested += (_, _) => ResumeGame();
             _settings.CloseRequested += (_, _) => ResumeGame();
             Controls.Add(_settings);
+            Guide.CloseRequested += (_, _) => ResumeGame();
+            Guide.BackRequested += CloseSettings;
+            Controls.Add(Guide);
         }
 
         public bool IsSettingsOpen => _settings.Visible;
@@ -70,7 +75,7 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
         /// <summary>ESC inside the menu: leave the settings window first, then close the menu.</summary>
         public void HandleEscape()
         {
-            if (_settings.Visible)
+            if (_settings.Visible || Guide.Visible)
                 CloseSettings();
             else
                 ResumeGame();
@@ -85,6 +90,8 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
 
         public void OpenSettings()
         {
+            Guide.ReleaseInput();
+            Guide.Visible = false;
             OptionsClicked?.Invoke(this, EventArgs.Empty);
             _settings.Reopen();
             _settings.Visible = true;
@@ -93,8 +100,18 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
 
         public void CloseSettings()
         {
+            Guide.ReleaseInput();
+            Guide.Visible = false;
             _settings.Visible = false;
             _menu.Visible = true;
+        }
+
+        internal void OpenGuide(bool commands)
+        {
+            Visible = true;
+            BringToFront();
+            _menu.Visible = _settings.Visible = false;
+            Guide.Open(commands);
         }
 
         /// <summary>Diagnostics: show the settings window on the given category.</summary>
@@ -117,16 +134,17 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
         {
             if (Visible && !_wasVisible)
             {
-                // Freshly opened: always start on the game menu and fade in.
+                // F1 and J open the guide directly.
                 _openSeconds = 0f;
-                CloseSettings();
+                if (!Guide.Visible)
+                    CloseSettings();
             }
             _wasVisible = Visible;
 
             if (Visible)
                 _openSeconds += (float)gameTime.ElapsedGameTime.TotalSeconds;
 
-            _menu.Opacity = _settings.Opacity = Opacity;
+            _menu.Opacity = _settings.Opacity = Guide.Opacity = Opacity;
             _menu.Busy = IsBusy;
 
             base.Update(gameTime);

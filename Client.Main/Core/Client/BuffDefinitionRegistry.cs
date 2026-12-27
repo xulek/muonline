@@ -43,7 +43,7 @@ namespace Client.Main.Core.Client
             Add(5, "Critical Damage", "Critical damage increased", 60, 10f, 64);          // CriticalDamageIncrease
             Add(6, "Infinity Arrow", "Arrows are not consumed", 600, 0f, 77);             // InfiniteArrow
             Add(7, "AG Recovery", "AG recovery increased", null);                         // eBuff_AddAG
-            Add(8, "Swell Life", "Maximum HP increased", 60, 5f, 48);                     // GreaterFortitude
+            Add(8, "Swell Life", "Maximum HP increased", 60, 180f, 48);                   // LifeSwell
             Add(9, "Mana Increase", "Maximum mana increased", null);                      // eBuff_AddMana
             Add(10, "Potion of Bless", "Damage to castle objects increased", 120);        // PotionOfBless
             Add(11, "Potion of Soul", "Attack speed and AG recovery increased", 60);      // PotionOfSoul
@@ -67,12 +67,14 @@ namespace Client.Main.Core.Client
             Add(76, "Weakness", "Attack decreased", 10, isDebuff: true);                   // Weakness
             Add(77, "Innovation", "Defense decreased", null, isDebuff: true);              // eDeBuff_DefenseDown
             Add(81, "Berserker", "Wizardry increased, defense reduced", 30, 20f, 218);    // Berserker
-            Add(82, "Swell of Magic Power", "Wizardry increased", 1200);                   // WizEnhance
+            Add(82, "Swell of Magic Power", "Wizardry increased", 1800);                   // WizEnhance
+            Add(138, "Swell of Magic Power (Strengthener)", "Wizardry increased", 1800);
+            Add(139, "Swell of Magic Power (Mastery)", "Wizardry and critical chance increased", 1800);
             Add(85, "Lightning Shock", "Lightning Shock", null, isDebuff: true);           // eDeBuff_LightningShockDamage
             Add(86, "Blow of Destruction", "Unable to move", null, isDebuff: true);        // eDeBuff_BlowOfDestruction
-            Add(129, "Ignore Defense", "Ignores part of the enemy defense", 60, 10f);      // IgnoreDefense
-            Add(130, "Increase Health", "Maximum health increased", 60, 10f);              // IncreaseHealth
-            Add(131, "Increase Block", "Defense rate increased", 60, 10f);                 // IncreaseBlock
+            Add(129, "Ignore Defense", "Ignores part of the enemy defense", 60, 5f, 266);
+            Add(130, "Increase Health", "Vitality increased", 60, 5f, 267);
+            Add(131, "Increase Block", "Defense rate increased", 60, 5f, 268);
         }
 
         public static BuffDefinition Get(BuffEffectId effectId)
@@ -93,6 +95,26 @@ namespace Client.Main.Core.Client
 
         public static string? GetValueText(BuffEffectId effectId) => Get(effectId).ValueText;
 
+        // MagicEffectStatus omits the caster and amount. Estimate only after a matching
+        // self-cast, using the base OpenMU skill initializers (before master modifiers).
+        internal static string? Describe(BuffDefinition definition, ushort? selfCast, CharacterState hero)
+        {
+            int energy = hero.TotalEnergy;
+            return ((byte)definition.EffectId, selfCast) switch
+            {
+                (1, 28) => $"Attack ~+{3 + energy / 7}",
+                (2, 27) => $"Defense ~+{2 + energy / 8}",
+                (4, 16) => $"Absorption ~{10 + energy / 200f + hero.TotalAgility / 50f:0.#}%\nMana per hit: 2%",
+                (5, 64) => $"Critical damage ~+{(int)(energy / 30f + hero.TotalLeadership / 25f)}",
+                (8, 48) => $"Base HP bonus ~{Math.Min(200f, 12f + energy / 20f + hero.TotalVitality / 100f):0.#}% (before party bonus)",
+                (82, 233) => $"Minimum wizardry ~+{Math.Min(100, energy / 45)}",
+                (129, 266) => $"Ignore defense ~{Math.Clamp(energy / 100f - 1.04f, 0f, 10f):0.##}%",
+                (130, 267) => $"Vitality ~+{Math.Min(200, (int)(16.8f + energy / 10f))}",
+                (131, 268) => $"Defense rate ~+{Math.Min(100, 2 + energy / 10)}",
+                _ => definition.ValueText
+            };
+        }
+
         /// <summary>
         /// Duration of an effect: the base, plus the hero's energy bonus when the hero itself cast one of the
         /// effect's skills just before (the energy of another caster is unknown, so only the base is used).
@@ -110,6 +132,8 @@ namespace Client.Main.Core.Client
                 seconds += heroEnergy / definition.EnergyPerSecond;
             }
 
+            if ((byte)effectId is 5 or 8 or 129 or 130 or 131)
+                seconds = Math.Min(180, seconds);
             return TimeSpan.FromSeconds(seconds);
         }
 
