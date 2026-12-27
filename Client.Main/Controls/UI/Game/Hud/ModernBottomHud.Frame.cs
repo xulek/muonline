@@ -20,7 +20,7 @@ namespace Client.Main.Controls.UI.Game.Hud
     {
         private const int SlotSize = 40, SlotGap = 3, PotionGroupGap = 10;
         private const int OrbDiameter = 112;
-        private const int BarBandHeight = 80, BarEndOverlap = 70;
+        private const int BarBandHeight = 80, BarEndOverlap = 84;
         private const int ExpHeight = 12, BottomMargin = 2;
         private const int MenuButtonSize = 42, MenuButtonGap = 4, TrayPadding = 18, TrayBandHeight = 58;
 
@@ -112,7 +112,9 @@ namespace Client.Main.Controls.UI.Game.Hud
             _btnRects = new Rectangle[ButtonLabels.Length];
             int trayWidth = MenuButtonSize * 3 + MenuButtonGap * 2 + TrayPadding * 2;
             int trayTop = _bandRect.Bottom - TrayBandHeight;
-            // On narrow screens the trays slide under the ring wings instead of leaving the screen.
+            // If the wing would cover a button, lift both trays above the rings.
+            if (_hpRingRect.Left < trayWidth - 6)
+                trayTop = Math.Max(0, ringTop - TrayBandHeight - 22);
             _leftTrayRect = new Rectangle(Math.Max(4, _hpRingRect.X - 4 - trayWidth), trayTop, trayWidth, TrayBandHeight);
             _rightTrayRect = new Rectangle(Math.Min(vw - 4 - trayWidth, _mpRingRect.Right + 4), trayTop, trayWidth, TrayBandHeight);
             int buttonsY = trayTop + (int)(TrayBandHeight * (BarChannelTop + BarChannelBottom) / 2f) - MenuButtonSize / 2;
@@ -123,17 +125,28 @@ namespace Client.Main.Controls.UI.Game.Hud
                 _btnRects[i] = new Rectangle(_rightTrayRect.X + offset, buttonsY, MenuButtonSize, MenuButtonSize);
             }
 
-            int top = Math.Min(_hpRingRect.Y, bandTop - 30);
+            int top = Math.Min(trayTop, Math.Min(_hpRingRect.Y, bandTop - 30));
             X = 0;
             Y = top;
             ControlSize = new Point(vw, vh - top);
             ViewSize = ControlSize;
+            if (_potionPickerOpen) LayoutPotionPicker();
         }
 
         /// <summary>True where the HUD art covers the point (clicks there do not reach the world).</summary>
-        private bool IsOverFrame(Point p) =>
-            _bandRect.Contains(p) || _expBarRect.Contains(p) || _leftTrayRect.Contains(p) || _rightTrayRect.Contains(p) ||
-            InCircle(_hpOrbRect, p) || InCircle(_mpOrbRect, p);
+        internal override bool ContainsUiPoint(Point p) => IsModernRenderer &&
+            (_bandRect.Contains(p) || _expBarRect.Contains(p) ||
+             TrayBounds(_leftTrayRect).Contains(p) || TrayBounds(_rightTrayRect).Contains(p) ||
+             InCircle(_hpOrbRect, p) || InCircle(_mpOrbRect, p) ||
+             (_potionPickerOpen && _potionPickerRect.Contains(p)));
+
+        private static Rectangle TrayBounds(Rectangle tray) => new(tray.X, tray.Y, tray.Width, tray.Height + 16);
+
+        private Rectangle MenuButtonBounds(int index)
+        {
+            var icon = _btnRects[index];
+            return new Rectangle(icon.X - 2, icon.Y, icon.Width + 4, _rightTrayRect.Bottom + 16 - icon.Y);
+        }
 
         private static bool InCircle(Rectangle r, Point p)
         {
@@ -183,7 +196,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             else
                 OrnateDraw.Inset(sb, _bandRect, alpha, 0.8f);
 
-            DrawMenuButtons(sb, alpha); // before the rings, which may overlap the trays on narrow screens
+            DrawMenuButtons(sb, alpha);
             DrawGauge(sb, _sdBarRect, _displaySdPct, SdFillDark, SdFill, time, alpha);
             DrawGauge(sb, _agBarRect, _displayAgPct, AgFillDark, AgFill, time, alpha);
             DrawQuickSlots(sb, GraphicsManager.Instance.Pixel);
@@ -388,6 +401,11 @@ namespace Client.Main.Controls.UI.Game.Hud
                 {
                     OrnateDraw.Icon(sb, MenuIcons[i], rect, alpha);
                 }
+
+                var caption = new Rectangle(_btnRects[i].X - 2, _rightTrayRect.Bottom, MenuButtonSize + 4, 16);
+                sb.Draw(GraphicsManager.Instance.Pixel, caption, Color.Black * (0.66f * alpha));
+                OrnateDraw.TextCentered(sb, ButtonLabels[i], caption, OrnateDraw.FitSize(ButtonLabels[i], 11f, caption.Width - 2),
+                    hover ? Color.White : OrnateStyle.Gold, alpha, bold: true);
             }
         }
 

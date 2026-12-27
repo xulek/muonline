@@ -55,8 +55,7 @@ namespace Client.Main.Scenes
         private VirtualJoystickControl _classicJoystick;
         private SkillImprintControl _classicSkillImprint;
         private PotionImprintControl _classicPotionImprint;
-        private Controls.UI.Game.Skills.MasterSkillTreeControl _masteryTree;
-        private MasteryTreeControl _classicMasteryTree;
+        private MasteryTreeControl _masteryTree;
         private EquipmentDurabilityHud _equipmentDurabilityHud;
         private GameSceneMapController _mapController;
         private MapListControl _mapListControl;
@@ -96,8 +95,6 @@ namespace Client.Main.Scenes
         private Controls.UI.Game.Skills.SkillSelectionPanel _skillSelectionPanel; // Skill selection panel (independent)
         private bool _modernSkillSelectionWasVisible;
         private bool _modernSkillSelectionWasInteractive;
-        private bool _modernMasteryWasVisible;
-        private bool _modernMasteryWasInteractive;
         private bool _uiThemeVisibilityInitialized;
         private UiThemeId _lastAppliedUiTheme;
         private CurrentLocationControl _currentLocationControl; // Current map + coordinates (top-left)
@@ -142,8 +139,92 @@ namespace Client.Main.Scenes
         internal DuelWatchWindow DuelWatch { get; private set; }
         internal ModernBottomHud ModernHud => _modernHud;
         internal GameSceneSkillController SkillController => _skillController;
-        internal Controls.UI.Game.Skills.MasterSkillTreeControl MasteryTree => _masteryTree;
-        internal MasteryTreeControl ClassicMasteryTree => _classicMasteryTree;
+        internal CharacterInfoWindowControl CharacterWindow => _characterInfoWindow;
+        internal MiniMapControl MapWindow => _miniMap;
+
+        internal void PickupNearestItem() => _hotkeys?.PickupNearestItem();
+
+        internal void OpenChat()
+        {
+            if (_chatInput.Visible)
+                _chatInput.BringToFront();
+            else
+                _chatInput.Show();
+        }
+
+        internal void OpenPersonalShop()
+        {
+            if (!_inventoryControl.Visible)
+                _inventoryControl.Show();
+            OwnPlayerShop.Show();
+        }
+
+        internal void OpenWarp()
+        {
+            if (NpcShopControl.Instance.Visible)
+            {
+                RequestDialog.ShowInfo("Close the NPC shop before choosing a destination.");
+                return;
+            }
+            if (!_moveCommandWindow.Visible)
+                _moveCommandWindow.ToggleVisibility();
+            _moveCommandWindow.BringToFront();
+            FocusControl = _moveCommandWindow;
+        }
+
+        internal void TogglePartyPanel()
+        {
+            if (_partyPanel.Controls.Count == 0)
+            {
+                RequestDialog.ShowInfo("To invite a player, hold your finger on them or use Alt + right-click.");
+                return;
+            }
+            _partyPanel.TogglePanel();
+        }
+
+        internal void OpenHelper()
+        {
+            if (MuHelper.Window.Visible)
+                MuHelper.Window.BringToFront();
+            else
+                MuHelper.Window.Show();
+        }
+
+        internal void OpenMastery()
+        {
+            if (!_masteryTree.Visible)
+                _masteryTree.Toggle();
+            _masteryTree.BringToFront();
+            FocusControl = _masteryTree;
+        }
+
+        internal void OpenSkillAssignment()
+        {
+            if (UiThemeManager.CurrentId != UiThemeId.Classic)
+            {
+                _modernHud.BeginActiveSkillAssignment();
+                return;
+            }
+
+            if (!_classicSkillImprint.Visible)
+                _classicSkillImprint.Toggle();
+            _classicSkillImprint.Interactive = true;
+            _classicSkillImprint.BringToFront();
+        }
+
+        internal void OpenPotionAssignment()
+        {
+            if (UiThemeManager.CurrentId != UiThemeId.Classic)
+            {
+                _modernHud.BeginPotionAssignment();
+                return;
+            }
+
+            if (!_classicPotionImprint.Visible)
+                _classicPotionImprint.Toggle();
+            _classicPotionImprint.Interactive = true;
+            _classicPotionImprint.BringToFront();
+        }
 
         public override bool CanRenderWhileInitializing => true;
 
@@ -467,10 +548,8 @@ namespace Client.Main.Scenes
             Controls.Add(_classicPotionImprint);
             Controls.Add(_classicTouchMenu);
 
-            _masteryTree = new Controls.UI.Game.Skills.MasterSkillTreeControl();
-            _classicMasteryTree = new MasteryTreeControl(characterState);
+            _masteryTree = new MasteryTreeControl(characterState);
             Controls.Add(_masteryTree);
-            Controls.Add(_classicMasteryTree);
             _equipmentDurabilityHud = new EquipmentDurabilityHud(characterState);
             Controls.Add(_equipmentDurabilityHud);
             _skillController = new GameSceneSkillController(
@@ -558,7 +637,7 @@ namespace Client.Main.Scenes
             _classicJoystick.BringToFront();
             _classicSkillImprint.BringToFront();
             _classicPotionImprint.BringToFront();
-            _classicMasteryTree.BringToFront();
+            _masteryTree.BringToFront();
             _classicTouchMenu.BringToFront();
             _equipmentDurabilityHud.BringToFront();
             _currentLocationControl.BringToFront();
@@ -1357,21 +1436,11 @@ namespace Client.Main.Scenes
                 return;
 
             bool classic = !ChatUiTheme.UseModernLayout;
-            if (classic)
-            {
-                _chatLog.X = 12;
-                _chatLog.Y = UiScaler.VirtualSize.Y - UiThemeManager.Current.Metrics.ChatInputSize.Y
-                    - Math.Max(1, _chatLog.ViewSize.Y) - 10;
-                _chatInput.X = 12;
-                _chatInput.Y = UiScaler.VirtualSize.Y - UiThemeManager.Current.Metrics.ChatInputSize.Y - 8;
-            }
-            else
-            {
-                _chatLog.X = 5;
-                _chatLog.Y = UiScaler.VirtualSize.Y - 160 - ChatInputBoxControl.CHATBOX_HEIGHT;
-                _chatInput.X = 5;
-                _chatInput.Y = UiScaler.VirtualSize.Y - 65 - ChatInputBoxControl.CHATBOX_HEIGHT;
-            }
+            int height = classic ? UiThemeManager.Current.Metrics.ChatInputSize.Y : ChatInputBoxControl.CHATBOX_HEIGHT;
+            int bottomGap = UiThemeManager.CurrentId == UiThemeId.Classic ? 238 : 170;
+            _chatInput.X = _chatLog.X = classic ? 12 : 5;
+            _chatInput.Y = Math.Max(0, UiScaler.VirtualSize.Y - bottomGap - height);
+            _chatLog.Y = Math.Max(0, _chatInput.Y - Math.Max(1, _chatLog.ViewSize.Y) - 4);
         }
 
         private void ApplyUiThemeVisibility()
@@ -1385,8 +1454,6 @@ namespace Client.Main.Scenes
             {
                 _modernSkillSelectionWasVisible = _skillSelectionPanel?.Visible == true;
                 _modernSkillSelectionWasInteractive = _skillSelectionPanel?.Interactive == true;
-                _modernMasteryWasVisible = _masteryTree?.Visible == true;
-                _modernMasteryWasInteractive = _masteryTree?.Interactive == true;
             }
 
             // Keep the Modern control alive as the shared quick-slot state owner, but never
@@ -1422,29 +1489,6 @@ namespace Client.Main.Scenes
                         : _skillSelectionPanel.Visible;
                 }
             }
-            if (_masteryTree != null)
-            {
-                if (classic)
-                {
-                    _masteryTree.Visible = false;
-                    _masteryTree.Interactive = false;
-                }
-                else
-                {
-                    bool restoreModernState = enteringTheme && _uiThemeVisibilityInitialized;
-                    _masteryTree.Visible = restoreModernState
-                        ? _modernMasteryWasVisible
-                        : _masteryTree.Visible;
-                    _masteryTree.Interactive = restoreModernState
-                        ? _modernMasteryWasInteractive
-                        : _masteryTree.Visible;
-                }
-            }
-            if (_classicMasteryTree != null && !classic)
-            {
-                _classicMasteryTree.Visible = false;
-                _classicMasteryTree.Interactive = false;
-            }
 
             if (_classicBottomBar != null)
             {
@@ -1466,8 +1510,6 @@ namespace Client.Main.Scenes
             {
                 _classicTouchMenu.Visible = classic;
                 _classicTouchMenu.Interactive = classic;
-                if (!classic)
-                    _classicTouchMenu.Close();
             }
             if (_classicSkillImprint != null)
             {
@@ -1494,6 +1536,11 @@ namespace Client.Main.Scenes
                 }
             }
 
+            // Keep the diagnostics clear of the labelled Classic touch shortcuts.
+            int statsRight = classic ? 162 : 5;
+            if (_fpsLabel != null) _fpsLabel.Margin = new Margin { Top = 5, Right = statsRight };
+            if (_pingLabel != null) _pingLabel.Margin = new Margin { Top = 22, Right = statsRight };
+
             if (classic)
             {
                 if (Status == GameControlStatus.Ready)
@@ -1503,7 +1550,6 @@ namespace Client.Main.Scenes
                 _classicJoystick?.BringToFront();
                 _classicSkillImprint?.BringToFront();
                 _classicPotionImprint?.BringToFront();
-                _classicMasteryTree?.BringToFront();
                 _classicTouchMenu?.BringToFront();
                 _equipmentDurabilityHud?.BringToFront();
                 _chatLog?.BringToFront();
@@ -1529,7 +1575,7 @@ namespace Client.Main.Scenes
                     _classicJoystick?.Load() ?? Task.CompletedTask,
                     _classicSkillImprint?.Load() ?? Task.CompletedTask,
                     _classicPotionImprint?.Load() ?? Task.CompletedTask,
-                    _classicMasteryTree?.Load() ?? Task.CompletedTask,
+                _masteryTree?.Load() ?? Task.CompletedTask,
                     _classicTouchMenu?.Load() ?? Task.CompletedTask);
             }
             catch (Exception ex)

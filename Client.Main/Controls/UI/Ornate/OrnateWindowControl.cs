@@ -90,6 +90,11 @@ namespace Client.Main.Controls.UI.Ornate
             if (UpdateDrag(pointer))
                 return;
 
+            if (OrnatePointer.DiagnosticPosition == null && IsCoveredByOtherUi())
+            {
+                Clicks.Reset();
+                return;
+            }
             int hover = ShowCloseButton && CloseButtonBounds.Contains(pointer.Position) ? HitClose : HitTest(pointer.Position);
             if (pointer.Pressed && TryBeginDrag(hover, pointer))
             {

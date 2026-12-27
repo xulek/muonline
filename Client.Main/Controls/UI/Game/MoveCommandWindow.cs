@@ -21,14 +21,14 @@ namespace Client.Main.Controls.UI.Game
 {
     public class MoveCommandWindow : UIControl
     {
-        private const int WINDOW_TARGET_WIDTH = 250;
+        private const int WINDOW_TARGET_WIDTH = 340;
         private const int WINDOW_TARGET_HEIGHT = 550;
         private const int WINDOW_X_OFFSET = 10;
         private const int WINDOW_Y_OFFSET_FROM_TOP = 20;
 
         private const int TITLE_AREA_HEIGHT = 30;
-        private const int CLOSE_BUTTON_AREA_HEIGHT = 30;
-        private const int ITEM_HEIGHT = 16;
+        private const int CLOSE_BUTTON_AREA_HEIGHT = 42;
+        private const int ITEM_HEIGHT = 32;
         private const int SCROLLBAR_WIDTH = 17;
 
         private const int PADDING_GENERAL = 5;
@@ -40,8 +40,8 @@ namespace Client.Main.Controls.UI.Game
         private const int SCROLLBAR_THUMB_WIDTH = 15;
 
         private const int COL_MAP_NAME_X = 0;
-        private const int COL_LEVEL_X = 105;
-        private const int COL_ZEN_X = 145;
+        private const int COL_LEVEL_X = 136;
+        private const int COL_ZEN_X = 192;
 
         // Modern theme: ornate window drawn immediate-mode (no child controls), layout relative to the window.
         private const int ORNATE_WIDTH = 360;
@@ -49,7 +49,7 @@ namespace Client.Main.Controls.UI.Game
         private const int ORNATE_PAD = 20;
         private const int ORNATE_HEADER_Y = 58;
         private const int ORNATE_LIST_Y = 82;
-        private const int ORNATE_ROW_HEIGHT = 24;
+        private const int ORNATE_ROW_HEIGHT = 36;
         private const int ORNATE_FOOTER_HEIGHT = 30;
         private const int ORNATE_SCROLL_WIDTH = 6;
         private const int ORNATE_LEVEL_COLUMN = 64;
@@ -59,6 +59,8 @@ namespace Client.Main.Controls.UI.Game
         private bool? _appliedModern;
         private bool _ornateCloseHovered;
         private int _ornateHoveredRow = -1;
+        private readonly RowDragScroll _swipe = new();
+        private readonly ClickTracker _mapClicks = new();
 
 
         private LabelControl _titleLabel;
@@ -144,11 +146,11 @@ namespace Client.Main.Controls.UI.Game
             _closeButton = new ButtonControl
             {
                 Text = "Close",
-                X = (ControlSize.X - 60) / 2,
-                Y = ControlSize.Y - PADDING_BOTTOM - (ITEM_HEIGHT + 2), // Na samym dole
-                ViewSize = new Point(60, ITEM_HEIGHT + 2),
-                ControlSize = new Point(60, ITEM_HEIGHT + 2),
-                FontSize = 9.5f,
+                X = (ControlSize.X - 100) / 2,
+                Y = ControlSize.Y - PADDING_BOTTOM - (ITEM_HEIGHT + 2),
+                ViewSize = new Point(100, ITEM_HEIGHT + 2),
+                ControlSize = new Point(100, ITEM_HEIGHT + 2),
+                FontSize = 13f,
                 TextColor = Color.WhiteSmoke,
                 BackgroundColor = new Color(0.1f, 0.1f, 0.2f, 0.8f), // Ciemne tło
                 HoverBackgroundColor = new Color(0.2f, 0.2f, 0.35f, 0.9f),
@@ -175,7 +177,14 @@ namespace Client.Main.Controls.UI.Game
             _appliedModern = modern;
             ControlSize = modern ? new Point(ORNATE_WIDTH, ORNATE_HEIGHT) : new Point(WINDOW_TARGET_WIDTH, WINDOW_TARGET_HEIGHT);
             ViewSize = ControlSize;
-            Y = modern ? 80 : WINDOW_Y_OFFSET_FROM_TOP; // below the location box, room for the title plaque
+            Y = modern ? Math.Clamp(UiScaler.VirtualSize.Y - ORNATE_HEIGHT - 120, 26, 80) : WINDOW_Y_OFFSET_FROM_TOP;
+            if (_scrollBar != null && !modern)
+            {
+                _scrollBar.X = WINDOW_TARGET_WIDTH - SCROLLBAR_THUMB_WIDTH - PADDING_SCROLLBAR_RIGHT;
+                _scrollBar.Height = WINDOW_TARGET_HEIGHT - TITLE_AREA_HEIGHT - PADDING_LIST_TOP_FROM_TITLE - CLOSE_BUTTON_AREA_HEIGHT - PADDING_BOTTOM;
+                _closeButton.X = (WINDOW_TARGET_WIDTH - _closeButton.ViewSize.X) / 2;
+                _closeButton.Y = WINDOW_TARGET_HEIGHT - PADDING_BOTTOM - _closeButton.ViewSize.Y;
+            }
             BackgroundColor = modern ? Color.Transparent : new Color(15, 15, 25, 220);
             if (_titleLabel != null) _titleLabel.Visible = !modern;
             if (_closeButton != null) _closeButton.Visible = !modern;
@@ -191,6 +200,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void LoadMapData()
         {
+            _mapClicks.Reset();
             _logger.LogDebug("Loading map data...");
             var data = MoveCommandDataManager.Instance;
             _availableMapsFullList = data.GetMoveCommandDataList();
@@ -273,9 +283,9 @@ namespace Client.Main.Controls.UI.Game
                 var nameLabel = new LabelControl
                 {
                     X = PADDING_LEFT + COL_MAP_NAME_X,
-                    Y = currentY,
+                    Y = currentY + 6,
                     Text = FormatMapName(mapInfo),
-                    FontSize = 9.5f,
+                    FontSize = 12f,
                     TextColor = nameColor,
                     ControlSize = new Point(COL_LEVEL_X - COL_MAP_NAME_X - 5, ITEM_HEIGHT - 1)
                 };
@@ -285,9 +295,9 @@ namespace Client.Main.Controls.UI.Game
                 var levelLabel = new LabelControl
                 {
                     X = PADDING_LEFT + COL_LEVEL_X,
-                    Y = currentY,
+                    Y = currentY + 6,
                     Text = FormatRequiredLevel(mapInfo, effectiveRequiredLevel),
-                    FontSize = 9.5f,
+                    FontSize = 12f,
                     TextColor = levelColor,
                     ControlSize = new Point(COL_ZEN_X - COL_LEVEL_X - 5, ITEM_HEIGHT - 1)
                 };
@@ -298,7 +308,7 @@ namespace Client.Main.Controls.UI.Game
                     X = PADDING_LEFT + COL_ZEN_X,
                     Y = currentY,
                     Text = OrnateItemUi.FormatZen(mapInfo.RequiredZen),
-                    FontSize = 9.5f,
+                    FontSize = 12f,
                     TextColor = zenColor,
                     ControlSize = new Point(mapContentWidth - COL_ZEN_X, ITEM_HEIGHT - 1)
                 };
@@ -395,6 +405,12 @@ namespace Client.Main.Controls.UI.Game
             if (_warpListRevision != MoveCommandDataManager.Instance.Revision)
                 LoadMapData();
             base.Update(gameTime);
+            if (!Visible || Scene is GameScene { PauseMenu.Visible: true }) return;
+            if (TryConsumeEscape())
+            {
+                ProcessKeyInput(Keys.Escape, false);
+                return;
+            }
 
             var mouse = MuGame.Instance.UiMouseState;
             if (IsMouseOver && (mouse.LeftButton == ButtonState.Pressed || mouse.RightButton == ButtonState.Pressed))
@@ -402,10 +418,22 @@ namespace Client.Main.Controls.UI.Game
                 Scene?.SetMouseInputConsumed();
             }
 
+            var pointer = OrnatePointer.Capture();
+            bool overList = IsModern ? OrnateListRect.Contains(pointer.Position) :
+                _mapClickAreas.Count > 0 && Rectangle.Union(_mapClickAreas[0], _mapClickAreas[^1]).Contains(pointer.Position);
+            if (_swipe.Update(pointer, overList && !IsCoveredByOtherUi(), IsModern ? ORNATE_ROW_HEIGHT : ITEM_HEIGHT, out int steps))
+            {
+                _mapClicks.Reset();
+                if (IsModern) ScrollOrnate(steps);
+                else if (_scrollBar.Visible) _scrollBar.Value = Math.Clamp(_scrollBar.Value + steps, 0, _scrollBar.Max);
+                Scene?.SetMouseInputConsumed();
+                return;
+            }
+
             var playerState = _networkManager.GetCharacterState();
             if (IsModern)
             {
-                UpdateOrnate(mouse, playerState);
+                UpdateOrnate(pointer, playerState);
                 return;
             }
 
@@ -425,19 +453,18 @@ namespace Client.Main.Controls.UI.Game
             int oldHoveredMapIndex = _hoveredMapIndex;
             _hoveredMapIndex = -1;
 
+            var hit = PointerForHitTest(mouse.Position);
             for (int i = 0; i < _mapClickAreas.Count; i++)
             {
-                if (_mapClickAreas[i].Contains(mouse.Position))
-                {
-                    _hoveredMapIndex = _currentScrollOffset + i;
-                    if (mouse.LeftButton == ButtonState.Pressed && MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Released)
-                    {
-                        OnMapClicked(i);
-                        if (Scene is BaseScene baseScene) baseScene.SetMouseInputConsumed(); // signal consumption
-                        return;
-                    }
-                    break;
-                }
+                if (!_mapClickAreas[i].Contains(hit)) continue;
+                _hoveredMapIndex = _currentScrollOffset + i;
+                break;
+            }
+            if (_mapClicks.Update(_hoveredMapIndex + 1, pointer) != ClickTracker.None)
+            {
+                OnMapClicked(_hoveredMapIndex - _currentScrollOffset);
+                Scene?.SetMouseInputConsumed();
+                return;
             }
 
             if (oldHoveredMapIndex != _hoveredMapIndex || listNeedsVisualRefresh)
@@ -553,7 +580,7 @@ namespace Client.Main.Controls.UI.Game
             _currentScrollOffset = Math.Clamp(_currentScrollOffset + delta, 0, max);
         }
 
-        private void UpdateOrnate(MouseState mouse, CharacterState playerState)
+        private void UpdateOrnate(in OrnatePointer ornatePointer, CharacterState playerState)
         {
             for (int i = 0; i < _currentlyDisplayableMaps.Count; i++)
             {
@@ -562,18 +589,8 @@ namespace Client.Main.Controls.UI.Game
                 _currentlyDisplayableMaps[i] = map;
             }
 
-            OrnatePointer ornatePointer = OrnatePointer.Capture();
             Point pointer = PointerForHitTest(ornatePointer.Position);
-            bool clicked = ornatePointer.Released;
-
             _ornateCloseHovered = OrnateCloseRect.Contains(pointer);
-            if (_ornateCloseHovered && clicked)
-            {
-                SoundController.Instance?.PlayBuffer("Sound/iButtonClick.wav");
-                ToggleVisibility();
-                Scene?.SetMouseInputConsumed();
-                return;
-            }
 
             _ornateHoveredRow = -1;
             int visible = Math.Min(_maxVisibleItems, _currentlyDisplayableMaps.Count - _currentScrollOffset);
@@ -583,13 +600,20 @@ namespace Client.Main.Controls.UI.Game
                     continue;
 
                 _ornateHoveredRow = i;
-                if (clicked)
-                {
-                    OnMapClicked(i);
-                    Scene?.SetMouseInputConsumed();
-                }
                 break;
             }
+
+            int hit = _ornateCloseHovered ? 1 : _ornateHoveredRow < 0 ? 0 : _currentScrollOffset + _ornateHoveredRow + 2;
+            int clicked = _mapClicks.Update(hit, ornatePointer);
+            if (clicked == ClickTracker.None) return;
+            Scene?.SetMouseInputConsumed();
+            if (clicked == 1)
+            {
+                SoundController.Instance?.PlayBuffer("Sound/iButtonClick.wav");
+                ToggleVisibility();
+            }
+            else
+                OnMapClicked(_ornateHoveredRow);
         }
 
         private int EffectiveRequiredLevel(MoveCommandInfo mapInfo, CharacterState state)
@@ -646,8 +670,9 @@ namespace Client.Main.Controls.UI.Game
 
                 var text = new Rectangle(row.X + 10, row.Y, row.Width - 20, row.Height);
                 var levelArea = new Rectangle(text.X, text.Y, levelRight - text.X, text.Height);
-                OrnateDraw.TextLeft(sb, FormatMapName(map), new Rectangle(text.X, text.Y, levelRight - text.X - ORNATE_LEVEL_COLUMN, text.Height),
-                    12f, name, alpha, bold: hover && map.CanMove);
+                var mapName = FormatMapName(map);
+                var nameArea = new Rectangle(text.X, text.Y, levelRight - text.X - ORNATE_LEVEL_COLUMN, text.Height);
+                OrnateDraw.TextLeft(sb, mapName, nameArea, OrnateDraw.FitSize(mapName, 14f, nameArea.Width), name, alpha, bold: hover && map.CanMove);
                 OrnateDraw.TextRight(sb, FormatRequiredLevel(map, level), levelArea, 12f, levelOk ? OrnateStyle.TextMuted : OrnateStyle.Danger, alpha);
                 string zen = map.RequiredZen == 0 ? "-" : OrnateItemUi.FormatZenShort(map.RequiredZen);
                 OrnateDraw.TextRight(sb, zen, text, 12f, zenOk ? OrnateStyle.Gold : OrnateStyle.Danger, alpha);

@@ -506,7 +506,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         {
             var inventory = _state.GetInventoryItems();
             if (!inventory.TryGetValue(fromSlot, out var itemData)) return;
-            int columns = InventoryControl.Columns, rows = InventoryControl.Rows;
+            int columns = InventoryControl.Columns, rows = InventoryControl.StorageRows(_state.InventoryExpansionState);
             var occupied = new bool[columns, rows];
             foreach (var entry in inventory)
             {
@@ -521,6 +521,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             for (int y = 0; y + item.Height <= rows; y++)
             for (int x = 0; x + item.Width <= columns; x++)
             {
+                if (!InventoryControl.FitsBag(y, item.Height, rows)) continue;
                 bool free = true;
                 for (int dy = 0; dy < item.Height; dy++)
                     for (int dx = 0; dx < item.Width; dx++) free &= !occupied[x + dx, y + dy];
@@ -546,6 +547,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         public override void Update(GameTime gameTime)
         {
+            if (Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
             // Re-assert before the fields update so their keyboard polling sees the focus this frame.
             if (Visible) EnsureFieldFocus();
             base.Update(gameTime);
@@ -558,9 +560,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
             if (shopOpen && _title.IsFocused) BlurField(_title);
             if (_pricing != null && (shopOpen || !_state.GetInventoryItems().ContainsKey(_pricing.FromSlot))) CancelPricing();
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
-                Scene?.ConsumeKeyboardEscape();
                 if (_pricing != null) CancelPricing();
                 else if (_focusedField != null) BlurField(_focusedField);
                 else Hide();

@@ -143,26 +143,35 @@ namespace Client.Main.Controls.UI.Game.Hud
         public void Toggle()
         {
             Visible = !Visible;
-            // Ao ABRIR a tela, as 2 janelas nascem sempre abertas (coladas).
-            if (Visible) _expandOpen = true;
+            if (Visible)
+            {
+                _expandOpen = true;
+                _dragSkill = false;
+                _dragSkillId = 0;
+                _dragging = DragTarget.None;
+                _wasVisible = false;
+            }
         }
 
-        // Escala responsiva: a altura EFETIVA do painel = min(altura da tela, PanelMaxH=600).
-        // Em telas baixas (ex.: 300px) o painel encolhe pra caber; em telas altas trava em 600.
-        // Tudo (largura + posições dos elementos) escala pelo mesmo fator, mantendo a proporção.
+        // Keep both panels inside the virtual viewport, including narrower aspect ratios.
         private float _scale = 1f;
         private int _panelOX, _panelOY, _panelW, _panelH;
 
         private void ComputeScale()
         {
-            // Panels use the full virtual UI height. UiScaler maps that virtual space to the
-            // physical display while preserving the same scale for widths and typography.
-            int targetH = UiScaler.VirtualSize.Y;
-            _scale = targetH / (float)ImprintLayout.PanelH;
-            _panelH = targetH;
+            var screen = UiScaler.VirtualSize;
+            float width = Math.Max(ImprintLayout.PanelW, ImprintLayout.ExpandPanelX + ImprintLayout.ExpandPanelW);
+            _scale = Math.Min(screen.Y / (float)ImprintLayout.PanelH, screen.X / width);
+            _panelH = (int)(ImprintLayout.PanelH * _scale);
             _panelW = (int)(ImprintLayout.PanelW * _scale);
-            _panelOX = (UiScaler.VirtualSize.X - _panelW) / 2 + (int)(ImprintLayout.PanelX * _scale);
-            _panelOY = (UiScaler.VirtualSize.Y - _panelH) / 2 + (int)(ImprintLayout.PanelY * _scale);
+            _panelOX = (screen.X - (int)(width * _scale)) / 2 + (int)(ImprintLayout.PanelX * _scale);
+            _panelOY = (screen.Y - _panelH) / 2 + (int)(ImprintLayout.PanelY * _scale);
+            _mainDX = Math.Clamp(_panelOX + _mainDX, 0, Math.Max(0, screen.X - _panelW)) - _panelOX;
+            _mainDY = Math.Clamp(_panelOY + _mainDY, 0, Math.Max(0, screen.Y - _panelH)) - _panelOY;
+            int infoX = _panelOX + (int)(ImprintLayout.ExpandPanelX * _scale);
+            int infoY = _panelOY + (int)(ImprintLayout.ExpandPanelY * _scale);
+            _infoDX = Math.Clamp(infoX + _infoDX, 0, Math.Max(0, screen.X - (int)(ImprintLayout.ExpandPanelW * _scale))) - infoX;
+            _infoDY = Math.Clamp(infoY + _infoDY, 0, Math.Max(0, screen.Y - (int)(ImprintLayout.ExpandPanelH * _scale))) - infoY;
         }
 
         // Rect de um elemento da JANELA 1 (Skill Imprint): coords do editor × escala + origem
@@ -375,12 +384,17 @@ namespace Client.Main.Controls.UI.Game.Hud
             if (Visible && !_wasVisible) LoadDraftFromHud();
             _wasVisible = Visible;
 
-            if (!Visible) return;
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
+            if (TryConsumeEscape())
+            {
+                Visible = false;
+                return;
+            }
             Layout();
 
             var mouse = MuGame.Instance.UiMouseState;
             var prev = MuGame.Instance.PrevUiMouseState;
-            var p = new Point(mouse.Position.X, mouse.Position.Y);
+            var p = _dragging == DragTarget.None && !_dragSkill ? PointerForHitTest(mouse.Position) : mouse.Position;
 
             bool down = mouse.LeftButton == ButtonState.Pressed;
             bool wasDown = prev.LeftButton == ButtonState.Pressed;

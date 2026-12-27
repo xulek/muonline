@@ -148,7 +148,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             int scrW = UiScaler.VirtualSize.X, scrH = UiScaler.VirtualSize.Y;
             // Project standard: the panel uses the full virtual height (720), and UiScaler
             // maps it to the physical screen so the window scales with the other UI.
-            _scale = scrH / MasteryLayout.ArtH;
+            _scale = Math.Min(scrH / MasteryLayout.ArtH, scrW / MasteryLayout.ArtW);
             int panelW = (int)(MasteryLayout.ArtW * _scale);
             int panelH = (int)(MasteryLayout.ArtH * _scale);
             // Centered plus drag offset, clamped inside the screen.
@@ -189,17 +189,27 @@ namespace Client.Main.Controls.UI.Game.Hud
         }
 
         // Input.
+        internal override bool ContainsUiPoint(Point point) =>
+            R(0, 0, MasteryLayout.ArtW, MasteryLayout.ArtH).Contains(point);
+
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
             if (!Visible) return;
 
+            if (Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
+            if (TryConsumeEscape())
+            {
+                Visible = false;
+                _dragging = false;
+                return;
+            }
             EnsureTree();
             ComputeScale();
 
             var mouse = MuGame.Instance.UiMouseState;
             var prev = MuGame.Instance.PrevUiMouseState;
-            var p = mouse.Position;
+            var p = _dragging ? mouse.Position : PointerForHitTest(mouse.Position);
             bool down = mouse.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Pressed;
             bool click = down
                          && prev.LeftButton == Microsoft.Xna.Framework.Input.ButtonState.Released;
@@ -279,17 +289,14 @@ namespace Client.Main.Controls.UI.Game.Hud
                 return;
             }
 
-            // The server performs authoritative validation; this local gate is UX only.
-            var svc = MuGame.Network?.GetCharacterService();
-            if (svc == null) return;
-            // Older protocol branches in this client do not expose the master-skill request
-            // yet. Use a late-bound call so the Classic window remains compatible with heads
-            // that add the request without inventing a normal-skill packet here.
-            var method = svc.GetType().GetMethod("SendAddMasterSkillPointRequestAsync");
-            if (method?.Invoke(svc, new object[] { skillId }) is Task request)
-                _ = request;
-            else
-                AddChat("Master skill allocation is not available on this protocol.");
+            if (MuGame.Network?.TargetVersion != TargetProtocolVersion.Season6)
+            {
+                RequestDialog.ShowInfo("Master skill allocation requires Season 6.");
+                return;
+            }
+
+            RequestDialog.Show($"Spend one master point on {node.Entry.Name} (level {level + 1})?",
+                onAccept: () => _ = MuGame.Network?.GetCharacterService()?.SendAddMasterSkillPointRequestAsync(skillId));
         }
 
         private static void AddChat(string msg)
@@ -471,6 +478,8 @@ namespace Client.Main.Controls.UI.Game.Hud
             var tex = _closeHover && _texCloseHover != null ? _texCloseHover : _texClose;
             if (tex != null && !tex.IsDisposed)
                 sb.Draw(tex, _closeRect, Color.White);
+            else
+                Ornate.OrnateWidgets.CloseButton(sb, _closeRect, _closeHover, Alpha);
         }
 
         private void DrawTooltip(SpriteBatch sb, SpriteFont font, Texture2D pixel)

@@ -156,6 +156,15 @@ namespace Client.Main.Controls.UI.Game.Hud
         private int VisibleCount =>
             System.Math.Min(SkillArc.Length, (Scene as GameScene)?.ModernHud?.VisibleSkillCount ?? SkillCount);
 
+        internal override bool ContainsUiPoint(Point point)
+        {
+            if (MasterAlpha < 0.95f) return false;
+            if (_attackRect.Contains(point) || _resetRect.Contains(point)) return true;
+            for (int i = 0; i < VisibleCount; i++)
+                if (_skillRects[i].Contains(point)) return true;
+            return false;
+        }
+
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
@@ -165,7 +174,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             LayoutButtons();
 
             // Em fade (menu/painel abertos) o cluster não captura toques.
-            if (MasterAlpha < 0.95f)
+            if (MasterAlpha < 0.95f || IsCoveredByOtherUi())
             {
                 _attackPressed = false;
                 _pressedSkill = -1;
@@ -203,7 +212,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             else if (justPressed && _resetRect.Contains(p))
             {
                 Scene.SetMouseInputConsumed();
-                gs.ModernHud?.ResetActiveSkillSet();
+                RequestDialog.Show("Clear all skills from the active set?", () => gs.ModernHud?.ResetActiveSkillSet());
             }
             else if (justPressed && _attackRect.Contains(p))
             {

@@ -13,6 +13,8 @@ using Client.Main.Configuration;
 using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Game;
 using Client.Main.Controls.UI.Game.Party;
+using BagLayout = Client.Main.Controls.UI.Game.Hud.InventoryLayout;
+using MerchantLayout = Client.Main.Controls.UI.Game.Hud.NpcShopLayout;
 using Client.Main.Controllers;
 using Client.Main.Core.Client;
 using Client.Main.Core.Client.CashShop;
@@ -73,6 +75,50 @@ byte[] C2(byte code, byte[] body)
     data[3] = code;
     body.CopyTo(data, 4);
     return data;
+}
+
+// Every server cell must be visible and clickable, including Classic's last row and the last half page.
+{
+    Check(BagLayout.GridCols == 8 && BagLayout.GridRows == 8 &&
+          BagLayout.GridX * 2 + BagLayout.GridCols * BagLayout.GridCellSize == BagLayout.PanelW &&
+          BagLayout.GridY + BagLayout.GridRows * BagLayout.GridCellSize <= BagLayout.FooterY,
+        "All 64 backpack cells fit between the equipment and footer in Classic");
+    Check(MerchantLayout.GridRows == 15 && MerchantLayout.GridY + MerchantLayout.GridRows * 32 <= MerchantLayout.RepairButtonY,
+        "The bottom two merchant rows remain accessible above Repair");
+
+    using var bag = new Client.Main.Controls.UI.Game.Inventory.InventoryControl(network, logs);
+    const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+    var grid = (Microsoft.Xna.Framework.Rectangle)bag.GetType().GetField("_gridRect", fields)!.GetValue(bag)!;
+    var refresh = bag.GetType().GetMethod("RefreshInventoryContent", fields)!;
+    var pageField = bag.GetType().GetField("_page", fields)!;
+    var fits = bag.GetType().GetMethod("FitsBag", BindingFlags.Static | BindingFlags.NonPublic)!;
+    bool Fits(int y, int height) => (bool)fits.Invoke(null, [y, height, 24])!;
+    Check(Fits(4, 4) && Fits(8, 4) && Fits(20, 4) && !Fits(7, 2) && !Fits(11, 2) && !Fits(23, 2),
+        "Tall items cannot straddle the backpack and extensions or two four-row extensions");
+
+    byte original = state.InventoryExpansionState;
+    for (byte extensions = 0; extensions <= 4; extensions++)
+    {
+        state.InventoryExpansionState = extensions;
+        refresh.Invoke(bag, null);
+        int rowCount = 8 + extensions * 4;
+        bool mapped = true;
+        for (int page = 0; page * 8 < rowCount; page++)
+        {
+            pageField.SetValue(bag, page);
+            for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++)
+            {
+                var pixel = bag.DisplayRectangle.Location + new Microsoft.Xna.Framework.Point(
+                    (int)((grid.X + x * 34 + 17) * bag.Scale), (int)((grid.Y + y * 34 + 17) * bag.Scale));
+                var cell = bag.GetSlotAtScreenPositionPublic(pixel);
+                int logicalRow = page * 8 + y;
+                mapped &= logicalRow >= rowCount ? cell.X < 0 : cell.X == x && cell.Y == logicalRow;
+            }
+        }
+        Check(mapped, $"Backpack pages map to distinct storage slots with {extensions} extensions");
+    }
+    state.InventoryExpansionState = original;
 }
 
 // Inventory controls are recreated on every character selection, while CharacterState survives.
@@ -1041,6 +1087,9 @@ Check(removeFruitPacket is [0xC3, 6, 0x26, 25, 0, 1], "Fruit consumption can req
     Convert.ToHexString(removeFruitPacket));
 
 var characterService = network.GetCharacterService();
+await characterService.SendAddMasterSkillPointRequestAsync(300);
+Check(DrainLoginOutput() is [0xC1, 8, 0xF3, 0x52, 0x2C, 0x01, 0, 0],
+    "A mastery click sends the skill number as a zero-extended little-endian value");
 // The final socket is missing. A 12-byte prefix does not make this a classic drop.
 {
     byte[] socketDrop = [0x10, 0x21, 0, 50, 0x89, 1, 2, 5, 1, 2, 3, 4, 5];

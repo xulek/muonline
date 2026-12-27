@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Client.Main.Controls.UI.Common;
+using Client.Main.Controls.UI.Ornate;
 using Client.Main.Controllers;
 using Client.Main.Controls.UI.Game.Common;
 using Client.Main.Controls.UI.Game.Inventory;
@@ -27,7 +29,7 @@ namespace Client.Main.Controls.UI.Game.Quest
         private const int HeaderHeight = 48;
         private const int WindowWidth = 340;
         private const int BodyWidth = WindowWidth - Pad * 2;
-        private const int RowHeight = 24;
+        private const int RowHeight = 32;
         private const int VisibleRows = 6;
         private const int ListY = HeaderHeight + 8;
         private const int ListHeight = VisibleRows * RowHeight + 8;
@@ -56,6 +58,9 @@ namespace Client.Main.Controls.UI.Game.Quest
         private readonly ItemTextureCache _textures = new();
         private readonly Dictionary<int, InventoryItem> _rewardItems = new();
         private int _hoveredRow = -1;
+        private readonly RowDragScroll _swipe = new();
+        private readonly ClickTracker _rowClicks = new();
+        private readonly RowDragScroll _detailSwipe = new();
         private bool _closeHovered;
         private bool _cancelHovered;
         private bool _isDragging;
@@ -136,30 +141,35 @@ namespace Client.Main.Controls.UI.Game.Quest
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
-            if (!Visible) return;
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
-                Scene?.ConsumeKeyboardEscape();
                 Hide();
                 return;
             }
 
             var mouse = MuGame.Instance.UiMouseState;
             var previous = MuGame.Instance.PrevUiMouseState;
-            Point position = mouse.Position;
+            Point position = _isDragging ? mouse.Position : PointerForHitTest(mouse.Position);
             bool leftDown = mouse.LeftButton == ButtonState.Pressed;
             bool leftPressed = leftDown && previous.LeftButton == ButtonState.Released;
 
             if (_isDragging)
             {
-                if (leftDown) { X = position.X - _dragOffset.X; Y = position.Y - _dragOffset.Y; }
+                if (leftDown)
+                {
+                    X = Math.Clamp(position.X - _dragOffset.X, 0, Math.Max(0, UiScaler.VirtualSize.X - ViewSize.X));
+                    Y = Math.Clamp(position.Y - _dragOffset.Y, 0, Math.Max(0, UiScaler.VirtualSize.Y - ViewSize.Y));
+                }
                 else _isDragging = false;
                 return;
             }
 
             var rows = BuildRows(_log);
-            _scroll = Math.Clamp(_scroll, 0, Math.Max(0, rows.Count - VisibleRows));
+            var pointer = OrnatePointer.Capture();
+            bool scrolling = _swipe.Update(pointer, Translate(ListLocal).Contains(position), RowHeight, out int steps);
+            _scroll = Math.Clamp(_scroll + steps, 0, Math.Max(0, rows.Count - VisibleRows));
             if (Translate(ListLocal).Contains(position) && mouse.ScrollWheelValue != previous.ScrollWheelValue)
                 _scroll = Math.Clamp(_scroll - Math.Sign(mouse.ScrollWheelValue - previous.ScrollWheelValue), 0, Math.Max(0, rows.Count - VisibleRows));
 
@@ -173,10 +183,10 @@ namespace Client.Main.Controls.UI.Game.Quest
             }
             if (selected != null)
             {
-                int delta = 0;
+                _detailSwipe.Update(pointer, Translate(DetailLocal).Contains(position), DetailRowHeight, out int delta);
                 if (Translate(DetailLocal).Contains(position))
                 {
-                    delta = Math.Sign(previous.ScrollWheelValue - mouse.ScrollWheelValue);
+                    delta += Math.Sign(previous.ScrollWheelValue - mouse.ScrollWheelValue);
                     if (leftPressed && Translate(UpLocal).Contains(position)) delta = -1;
                     if (leftPressed && Translate(DownLocal).Contains(position)) delta = 1;
                 }
@@ -188,17 +198,28 @@ namespace Client.Main.Controls.UI.Game.Quest
             for (int i = 0; i < VisibleRows && _scroll + i < rows.Count; i++)
                 if (RowRect(i).Contains(position)) _hoveredRow = _scroll + i;
 
+            if (scrolling) _rowClicks.Reset();
+            else if (_rowClicks.Update(_hoveredRow + 1, pointer) != ClickTracker.None)
+            {
+                _selectedGroup = rows[_hoveredRow].Id.Group;
+                _detailScroll = 0;
+                return;
+            }
+
             if (!DisplayRectangle.Contains(position) || !leftPressed) return;
             Scene?.SetMouseInputConsumed();
 
             if (_closeHovered) { Hide(); return; }
-            if (_hoveredRow >= 0) { _selectedGroup = rows[_hoveredRow].Id.Group; _detailScroll = 0; return; }
             if (_cancelHovered && selected != null) { ConfirmCancel(selected.Id); return; }
             if (Translate(new Rectangle(0, 0, WindowWidth, HeaderHeight)).Contains(position))
             {
                 _isDragging = true;
-                _dragOffset = new Point(position.X - X, position.Y - Y);
+                var origin = DisplayRectangle.Location;
+                _dragOffset = position - origin;
                 Align = ControlAlign.None;
+                Margin = Margin.Empty;
+                X = origin.X;
+                Y = origin.Y;
             }
         }
 

@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using Client.Main.Controllers;
+using Client.Main.Controls.UI.Common;
+using Client.Main.Controls.UI.Ornate;
 using Client.Main.Controls.UI.Game.Common;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Core.Client;
@@ -23,7 +25,7 @@ namespace Client.Main.Controls.UI.Game.Friends
         private const int TabY = HeaderHeight + 8;
         private const int TabHeight = 24;
         private const int ListY = TabY + TabHeight + 8;
-        private const int RowHeight = 20;
+        private const int RowHeight = 28;
         private const int VisibleRows = 12;
         private const int ListHeight = RowHeight * VisibleRows + 20;
         private const int InputY = ListY + ListHeight + 8;
@@ -39,6 +41,8 @@ namespace Client.Main.Controls.UI.Game.Friends
         private readonly TextFieldControl _nameField;
         private Tab _tab = Tab.Friends;
         private int _scroll;
+        private readonly RowDragScroll _swipe = new();
+        private readonly ClickTracker _rowClicks = new();
         private string? _selectedFriend;
         private int? _selectedLetter;
         private int _hoveredTab = -1, _hoveredRow = -1, _hoveredButton = -1;
@@ -63,6 +67,13 @@ namespace Client.Main.Controls.UI.Game.Friends
             int online = 0;
             foreach (var friend in _friends.GetFriends()) if (friend.IsOnline) online++;
             return online;
+        }
+
+        public void ShowFriends()
+        {
+            _tab = Tab.Friends;
+            _scroll = 0;
+            Show();
         }
 
         public void ShowLetters()
@@ -190,6 +201,9 @@ namespace Client.Main.Controls.UI.Game.Friends
         {
             _nameField.Visible = _tab == Tab.Friends;
             int total = RowCount;
+            var pointer = OrnatePointer.Capture();
+            bool scrolling = _swipe.Update(pointer, mouseInside && Translate(ListLocal).Contains(MousePosition), RowHeight, out int steps);
+            _scroll += steps;
             if (wheel != 0 && Translate(ListLocal).Contains(MousePosition)) _scroll -= Math.Sign(wheel) * 3;
             _scroll = Math.Clamp(_scroll, 0, Math.Max(0, total - VisibleRows));
 
@@ -199,6 +213,19 @@ namespace Client.Main.Controls.UI.Game.Friends
             _hoveredRow = -1;
             for (int i = 0; i < VisibleRows && _scroll + i < total; i++)
                 if (Translate(RowLocal(i)).Contains(MousePosition)) _hoveredRow = _scroll + i;
+            if (scrolling) _rowClicks.Reset();
+            else if (_rowClicks.Update(_hoveredRow + 1, pointer) != ClickTracker.None)
+            {
+                if (_tab == Tab.Friends)
+                    _selectedFriend = _friends.GetFriends()[_hoveredRow].Name;
+                else
+                {
+                    var letter = _friends.GetLetters()[_hoveredRow];
+                    if (_selectedLetter == letter.Index) OpenLetter(letter);
+                    _selectedLetter = letter.Index;
+                }
+            }
+
             var buttons = GetButtons();
             _hoveredButton = -1;
             for (int i = 0; i < buttons.Count; i++)
@@ -217,22 +244,7 @@ namespace Client.Main.Controls.UI.Game.Friends
                 return true;
             }
             if (_addHovered) { AddFriend(); return true; }
-            if (_hoveredRow >= 0)
-            {
-                if (_tab == Tab.Friends)
-                {
-                    var friend = _friends.GetFriends()[_hoveredRow];
-                    _selectedFriend = friend.Name;
-                }
-                else
-                {
-                    var letter = _friends.GetLetters()[_hoveredRow];
-                    // Double-click like behaviour: clicking the selected letter opens it.
-                    if (_selectedLetter == letter.Index) OpenLetter(letter);
-                    _selectedLetter = letter.Index;
-                }
-                return true;
-            }
+            if (_hoveredRow >= 0) return true;
             var buttons = GetButtons();
             if (_hoveredButton >= 0 && buttons[_hoveredButton].Enabled)
             {

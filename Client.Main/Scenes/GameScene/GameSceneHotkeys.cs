@@ -15,7 +15,7 @@ namespace Client.Main.Scenes
 {
     internal sealed class GameSceneHotkeys
     {
-        private static readonly Keys[] MoveCommandKeys = { Keys.Up, Keys.Down, Keys.Left, Keys.Right, Keys.Enter, Keys.Escape };
+        private static readonly Keys[] MoveCommandKeys = { Keys.Up, Keys.Down, Keys.PageUp, Keys.PageDown };
         private static readonly MessageType[] ChatLogViewCycle =
         {
             MessageType.All,
@@ -84,6 +84,8 @@ namespace Client.Main.Scenes
 
         public void HandleGlobal(KeyboardState keyboard, KeyboardState prevKeyboard)
         {
+            if (_pauseMenu?.Visible == true)
+                return;
             var context = CreateContext(keyboard, prevKeyboard);
             _global.Execute(context);
         }
@@ -142,13 +144,14 @@ namespace Client.Main.Scenes
 
         private static bool WhenMoveCommandFocused(HotkeyContext context)
         {
-            return context.Scene.FocusControl == context.MoveCommandWindow && context.MoveCommandWindow.Visible;
+            return context.Scene.PauseMenu?.Visible != true &&
+                context.Scene.FocusControl == context.MoveCommandWindow && context.MoveCommandWindow.Visible;
         }
 
         private static bool WhenNotUiInput(HotkeyContext context) => !context.IsUiInputActive;
 
         private bool WhenMiniMapToggle(HotkeyContext context)
-            => _miniMap?.Visible == true || !context.IsUiInputActive;
+            => _pauseMenu?.Visible != true && (_miniMap?.Visible == true || !context.IsUiInputActive);
 
         // The warp window takes focus itself when opened, so it must not block its own toggle key.
         private bool WhenMoveCommandToggle(HotkeyContext context)
@@ -164,7 +167,8 @@ namespace Client.Main.Scenes
 
         private static bool WhenMouseNotConsumed(HotkeyContext context) => !context.Scene.IsMouseInputConsumedThisFrame;
 
-        private static bool WhenChatLogFrameVisible(HotkeyContext context) => context.ChatLog.IsFrameVisible;
+        private static bool WhenChatLogFrameVisible(HotkeyContext context) =>
+            context.ChatLog.IsFrameVisible && !WhenMoveCommandFocused(context);
 
         private void RegisterGlobalHotkeys(HotkeySet hotkeys)
         {
@@ -225,7 +229,7 @@ namespace Client.Main.Scenes
             hotkeys.OnKeyPressed(Keys.PageDown, ScrollChatLogPageDown, when: WhenChatLogFrameVisible);
 
             // Space bar to pick up nearest item in range
-            hotkeys.OnKeyPressed(Keys.Space, PickupNearestItem, when: WhenNotUiInput);
+            hotkeys.OnKeyPressed(Keys.Space, _ => PickupNearestItem(), when: WhenNotUiInput);
         }
 
         private bool CanToggleGuide(HotkeyContext context) => _pauseMenu != null &&
@@ -260,8 +264,7 @@ namespace Client.Main.Scenes
                 return;
             }
 
-            _pauseMenu.Visible = true;
-            _pauseMenu.BringToFront();
+            _pauseMenu.OpenMenu();
         }
 
         private void ToggleInventory(HotkeyContext context)
@@ -427,7 +430,7 @@ namespace Client.Main.Scenes
             _chatLog?.ScrollLines(-_chatLog.NumberOfShowingLines);
         }
 
-        private void PickupNearestItem(HotkeyContext context)
+        internal void PickupNearestItem()
         {
             var network = MuGame.Network;
             var scopeManager = network?.GetScopeManager();

@@ -93,10 +93,40 @@ namespace Client.Main.Controls.UI.Game.Hud
             Y = UiScaler.VirtualSize.Y - 110;
         }
 
-        public override bool OnClick()
+        private static Rectangle SlotBounds(int index)
         {
-            base.OnClick();
-            return true;
+            int width = SlotCount * SlotSize + (SlotCount - 1) * SlotGap;
+            return new Rectangle((UiScaler.VirtualSize.X - width) / 2 + index * (SlotSize + SlotGap),
+                UiScaler.VirtualSize.Y - (int)BottomBarLayout.SlotsBottom - SlotSize, SlotSize, SlotSize);
+        }
+
+        internal override bool ContainsUiPoint(Point point)
+        {
+            var first = SlotBounds(0);
+            int edge = first.X - CrystalW - (int)BottomBarLayout.CrystalGap;
+            return base.ContainsUiPoint(point) && point.X >= edge && point.X < UiScaler.VirtualSize.X - edge;
+        }
+
+        private readonly Ornate.ClickTracker _clicks = new();
+
+        public override void Update(GameTime gameTime)
+        {
+            base.Update(gameTime);
+            if (!Visible || _hud == null) return;
+
+            var pointer = Ornate.OrnatePointer.Capture();
+            int hit = Ornate.ClickTracker.None;
+            if (Interactive && !IsCoveredByOtherUi())
+                for (int i = 0; i < SlotCount; i++)
+                    if (SlotBounds(i).Contains(pointer.Position)) hit = i + 1;
+
+            int slot = _clicks.Update(hit, pointer) - 1;
+            if (slot < 0) return;
+            Scene?.SetMouseInputConsumed();
+            if (_hud.GetItemAssignmentAt(slot) is { } item && _hud.CountItemInInventory(item.Group, item.Id) > 0)
+                _hud.ConsumePotionInSlot(slot);
+            else
+                (Scene as Scenes.GameScene)?.OpenPotionAssignment();
         }
 
         public override async Task Load()
@@ -188,7 +218,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             int expW = BottomBarLayout.ExpW > 0 ? (int)BottomBarLayout.ExpW : slotsW;
             var expRect = new Rectangle(sx + (slotsW - expW) / 2,
                                         scrH - (int)BottomBarLayout.ExpBottom - ExpH, expW, ExpH);
-            int sy = scrH - (int)BottomBarLayout.SlotsBottom - SlotSize;       // topo dos slots
+            int sy = SlotBounds(0).Y;
             int crystalY = scrH - (int)BottomBarLayout.CrystalBottom - CrystalH;
             int cgap = (int)BottomBarLayout.CrystalGap;
             var hpRect = new Rectangle(sx - CrystalW - cgap, crystalY, CrystalW, CrystalH);
@@ -284,7 +314,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             sb.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.LinearClamp, null, null, null, UiScaler.SpriteTransform);
             for (int i = 0; i < SlotCount; i++)
             {
-                var slotRect = new Rectangle(sx + i * (SlotSize + SlotGap), sy, SlotSize, SlotSize);
+                var slotRect = SlotBounds(i);
                 if (_texSlot != null && !_texSlot.IsDisposed)
                     sb.Draw(_texSlot, slotRect, Color.White);
                 else

@@ -1,6 +1,8 @@
 using Client.Main.Controllers;
 using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Game.Common;
+using Client.Main.Controls.UI.Game.Inventory;
+using Client.Main.Controls.UI.Ornate;
 using Client.Main.Core.Client;
 using Client.Main.Models;
 using Microsoft.Extensions.Logging;
@@ -317,9 +319,9 @@ namespace Client.Main.Controls.UI
                 return;
             }
 
-            _chatInput.X = 10;
+            _chatInput.X = _isWhisperSendMode ? 122 : 10;
             _chatInput.Y = 34;
-            _chatInput.ViewSize = new Point(size.X - 20, 18);
+            _chatInput.ViewSize = new Point(size.X - _chatInput.X - 10, 18);
             _chatInput.FontSize = 11f;
             _chatInput.BackgroundColor = Color.Transparent;
             _chatInput.TextColor = ModernHudTheme.TextWhite;
@@ -377,10 +379,11 @@ namespace Client.Main.Controls.UI
         public void Show()
         {
             Visible = true;
+            BringToFront();
             _chatInput.Visible = true;
             _whisperIdInput.Visible = _isWhisperSendMode;
 
-            _suppressNextEnter = true;
+            _suppressNextEnter = MuGame.Instance.Keyboard.IsKeyDown(Keys.Enter);
             foreach (var btn in GetAllButtons()) btn.Visible = true;
 
             _chatInput.Value = string.Empty; // Clear text on show.
@@ -422,6 +425,7 @@ namespace Client.Main.Controls.UI
             }
 
             _isWhisperSendMode = true;
+            if (IsSeason6) ApplyThemeLayout();
             _whisperIdInput.Visible = true;
             _whisperIdInput.Value = targetName;
             UpdateVisualStates();
@@ -451,11 +455,28 @@ namespace Client.Main.Controls.UI
             SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
         }
 
+        private readonly ClickTracker _actions = new();
+        private Rectangle SendBounds => new(DisplayRectangle.Right + 6, DisplayRectangle.Center.Y - 21, 76, 42);
+        private Rectangle CloseBounds => new(DisplayRectangle.Right + 88, DisplayRectangle.Center.Y - 21, 42, 42);
+
+        internal override bool ContainsUiPoint(Point point) =>
+            base.ContainsUiPoint(point) || SendBounds.Contains(point) || CloseBounds.Contains(point);
+
         public override void Update(GameTime gameTime)
         {
-            if (!Visible) return;
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
 
             base.Update(gameTime); // Update children (buttons, text fields).
+            if (!Visible) return;
+            var pointer = OrnatePointer.Capture();
+            Point p = PointerForHitTest(pointer.Position);
+            int clicked = _actions.Update(SendBounds.Contains(p) ? 1 : CloseBounds.Contains(p) ? 2 : 0, pointer);
+            if (clicked != 0)
+            {
+                if (clicked == 1) ProcessEnterKey();
+                else Hide();
+                return;
+            }
             HandleKeyboardInput();
             UpdateVisualStates(); // Keep visual state consistent.
         }
@@ -486,7 +507,7 @@ namespace Client.Main.Controls.UI
             }
 
             // --- Handle Escape key to hide the chat box ---
-            if (keyboard.IsKeyDown(Keys.Escape) && prevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
                 Hide();
                 return;
@@ -708,6 +729,7 @@ namespace Client.Main.Controls.UI
         private void ToggleWhisperSendMode()
         {
             _isWhisperSendMode = !_isWhisperSendMode;
+            if (IsSeason6) ApplyThemeLayout();
             _whisperIdInput.Visible = _isWhisperSendMode;
 
             if (_isWhisperSendMode && Visible)
@@ -783,6 +805,10 @@ namespace Client.Main.Controls.UI
         {
             if (!Visible)
                 return;
+
+            var batch = GraphicsManager.Instance.Sprite;
+            PlayerShopUi.DrawButton(batch, SendBounds, "Send", _actions.IsHover(1), true, ModernHudTheme.Success, Alpha, 15f);
+            PlayerShopUi.DrawButton(batch, CloseBounds, "X", _actions.IsHover(2), true, ModernHudTheme.Danger, Alpha, 16f);
 
             if (IsSeason6)
             {
@@ -881,7 +907,9 @@ namespace Client.Main.Controls.UI
         {
             // If the main chat input box area is clicked (not a button within it),
             // and it's visible, set focus to the chat input field.
-            if (Visible && _chatInput != null && _chatInput.Visible)
+            if (Visible && _chatInput != null && _chatInput.Visible &&
+                DisplayRectangle.Contains(MuGame.Instance.UiMouseState.Position) &&
+                !(_whisperIdInput.Visible && _whisperIdInput.DisplayRectangle.Contains(MuGame.Instance.UiMouseState.Position)))
             {
                 _chatInput.Focus(); // this will also set Scene.FocusControl
             }

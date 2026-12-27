@@ -83,7 +83,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             _center = Center;
 
             // Começa a arrastar se o toque iniciou dentro da base.
-            if (!_active && down && !prevDown)
+            if (!_active && down && !prevDown && !IsCoveredByOtherUi())
             {
                 float startR = BaseRadius * 1.35f; // área de captura um pouco maior
                 if (Vector2.Distance(p, _center) <= startR)

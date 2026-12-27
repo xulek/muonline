@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Controls.UI.Game.PauseMenu.Settings;
 using Client.Main.Controls.UI.Ornate;
@@ -44,6 +45,7 @@ namespace Client.Main.Controls.UI.Game.MuHelper
         private List<SettingOption> _rows = new();
         private int _tab;
         private int _scroll;
+        private readonly RowDragScroll _swipe = new();
         private bool _dirty;
         private bool _nameFocused;
 
@@ -304,8 +306,20 @@ namespace Client.Main.Controls.UI.Game.MuHelper
 
         // ─────────────────────────────── Input ───────────────────────────────
 
+        protected override bool UpdateDrag(in OrnatePointer pointer)
+        {
+            var list = At(Pad, RowsTop, WindowWidth - 2 * Pad, VisibleRows * RowHeight);
+            if (!_swipe.Update(pointer, !IsCoveredByOtherUi() && list.Contains(pointer.Position), RowHeight, out int steps))
+                return false;
+            Clicks.Reset();
+            _scroll = Math.Clamp(_scroll + steps, 0, MaxScroll);
+            Scene?.SetMouseInputConsumed();
+            return true;
+        }
+
         public override void Update(GameTime gameTime)
         {
+            if (Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
             if (Visible && _nameFocused)
             {
                 if (!_nameField.IsFocused) _nameField.Focus();
@@ -315,9 +329,8 @@ namespace Client.Main.Controls.UI.Game.MuHelper
             base.Update(gameTime);
             if (!Visible) return;
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
-                Scene?.ConsumeKeyboardEscape();
                 Hide();
                 return;
             }

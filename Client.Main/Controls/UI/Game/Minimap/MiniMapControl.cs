@@ -125,6 +125,8 @@ namespace Client.Main.Controls.UI.Game
         private Vector2 _tooltipPosition;
         private string _worldName;
         private readonly ClickTracker _commandClicks = new();
+        private readonly ClickTracker _mapClicks = new();
+        private bool _canCommand;
         private static readonly string[] Orders = { "Attack", "Defend", "Wait" };
         private Rectangle _renderedSource;
         private int _group = -1;
@@ -140,7 +142,7 @@ namespace Client.Main.Controls.UI.Game
             AutoViewSize = false;
             ControlSize = new Point(WindowWidth, WindowHeight);
             ViewSize = ControlSize;
-            Interactive = false;
+            Interactive = true;
             Visible = false;
         }
 
@@ -174,6 +176,7 @@ namespace Client.Main.Controls.UI.Game
 
             if (generation != _loadGeneration)
             {
+                BringToFront();
                 return;
             }
 
@@ -598,6 +601,7 @@ namespace Client.Main.Controls.UI.Game
         public void Hide()
         {
             ResetCommands();
+            _mapClicks.Reset();
             Visible = false;
             _tooltipText = null;
             if (Scene?.FocusControl == this)
@@ -613,26 +617,38 @@ namespace Client.Main.Controls.UI.Game
                 return;
             }
 
-            Interactive = CanCommand();
+            _canCommand = CanCommand();
             base.Update(gameTime);
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) &&
-                MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (_gameScene.PauseMenu?.Visible == true) return;
+            if (TryConsumeEscape())
             {
                 Hide();
                 return;
             }
 
-            Point mousePosition = MuGame.Instance.UiMouseState.Position;
+            var pointer = OrnatePointer.Capture();
+            Point mousePosition = PointerForHitTest(pointer.Position);
             Rectangle mapRectangle = GetMapScreenRectangle();
-            if (Interactive) UpdateCommands(mapRectangle);
-            else ResetCommands();
-
-            int scrollDelta = MuGame.Instance.UiMouseState.ScrollWheelValue -
-                              MuGame.Instance.PrevUiMouseState.ScrollWheelValue;
-            if (scrollDelta != 0 && mapRectangle.Contains(mousePosition))
+            int hit = 0;
+            for (int i = 1; i <= 3; i++)
+                if (MapButton(mapRectangle, i).Contains(mousePosition)) hit = i;
+            int clicked = _mapClicks.Update(hit, pointer);
+            if (clicked == 1)
             {
-                _zoom = MathHelper.Clamp(_zoom + Math.Sign(scrollDelta) * ZoomStep, MinZoom, MaxZoom);
+                Hide();
+                return;
+            }
+            if (_canCommand && hit == 0) UpdateCommands(mapRectangle);
+            else if (!_canCommand) ResetCommands();
+            else _commandClicks.Reset();
+
+            int zoomDirection = clicked == 2 ? 1 : clicked == 3 ? -1 : 0;
+            if (mapRectangle.Contains(mousePosition))
+                zoomDirection += Math.Sign(MuGame.Instance.UiMouseState.ScrollWheelValue - MuGame.Instance.PrevUiMouseState.ScrollWheelValue);
+            if (zoomDirection != 0)
+            {
+                _zoom = MathHelper.Clamp(_zoom + zoomDirection * ZoomStep, MinZoom, MaxZoom);
                 _nextMapRefresh = 0;
             }
 
@@ -652,11 +668,23 @@ namespace Client.Main.Controls.UI.Game
             UpdateTooltip(mousePosition, mapRectangle);
         }
 
+        // Leave the central map click-through outside sieges. The toolbar sits between command rows.
+        internal override bool ContainsUiPoint(Point point)
+        {
+            var map = GetMapScreenRectangle();
+            bool wheel = MuGame.Instance.UiMouseState.ScrollWheelValue != MuGame.Instance.PrevUiMouseState.ScrollWheelValue;
+            return ((_canCommand || wheel) && map.Contains(point)) || MapButton(map, 1).Contains(point)
+                || MapButton(map, 2).Contains(point) || MapButton(map, 3).Contains(point);
+        }
+
+        private static Rectangle MapButton(Rectangle map, int id) =>
+            new(map.Right - 46, map.Y + 44 + (id - 1) * 48, 42, 42);
+
         private void ResetCommands()
         {
             _commandClicks.Reset();
             _group = _order = -1;
-            Interactive = false;
+            _canCommand = false;
         }
 
         private static bool CanCommand()
@@ -784,9 +812,13 @@ namespace Client.Main.Controls.UI.Game
             try
             {
                 DrawMapSurface(spriteBatch);
-                if (Interactive) DrawCommands(spriteBatch);
+                if (_canCommand) DrawCommands(spriteBatch);
                 else DrawOverlayCaption(spriteBatch);
-                DrawTooltip(spriteBatch);
+                var map = GetMapScreenRectangle();
+                PlayerShopUi.DrawButton(spriteBatch, MapButton(map, 1), "X", _mapClicks.IsHover(1), true, ModernHudTheme.Danger, Alpha, 17f);
+                PlayerShopUi.DrawButton(spriteBatch, MapButton(map, 2), "+", _mapClicks.IsHover(2), _zoom < MaxZoom, ModernHudTheme.Accent, Alpha, 21f);
+                PlayerShopUi.DrawButton(spriteBatch, MapButton(map, 3), "-", _mapClicks.IsHover(3), _zoom > MinZoom, ModernHudTheme.Accent, Alpha, 21f);
+                if (_mapClicks.Hover == ClickTracker.None) DrawTooltip(spriteBatch);
             }
             finally
             {

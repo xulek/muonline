@@ -9,14 +9,14 @@ using Microsoft.Xna.Framework;
 namespace Client.Main.Controls.UI.Game.PauseMenu
 {
     /// <summary>
-    /// ESC overlay: dims the world and hosts the game menu (<see cref="OrnateMenuWindow"/>) and the
+    /// ESC overlay: dims the world and hosts the <see cref="GameMenuWindow"/> and the
     /// <see cref="SettingsWindow"/>. Session flows (logout, exit) live in PauseMenuControl.Session.cs.
     /// </summary>
     public partial class PauseMenuControl : UIControl
     {
         private const float FadeSeconds = 0.18f;
 
-        private readonly OrnateMenuWindow _menu;
+        private readonly GameMenuWindow _menu;
         private readonly SettingsWindow _settings;
         internal GuideWindow Guide { get; } = new() { Visible = false };
         private bool _wasVisible;
@@ -37,11 +37,12 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
             ControlSize = ViewSize;
             BackgroundColor = Color.Transparent;
 
-            _menu = new OrnateMenuWindow("GAME MENU", new[]
+            _menu = new GameMenuWindow(this, CharacterInfoLine, new[]
             {
-                new OrnateMenuEntry("Resume Game", "resume", ResumeGame),
                 new OrnateMenuEntry("Settings", "settings", OpenSettings),
-                new OrnateMenuEntry("Help & Commands", "interface", () => OpenGuide(false)),
+                new OrnateMenuEntry("Help   F1", "interface", () => OpenGuide(false)),
+                new OrnateMenuEntry("Commands   J", "advanced", () => OpenGuide(true)),
+                new OrnateMenuEntry("Resume Game", "resume", ResumeGame),
                 new OrnateMenuEntry("Character Select", "character", () => _ = ReturnToCharacterSelectAsync()),
                 new OrnateMenuEntry("Server Select", "server", () =>
                 {
@@ -49,11 +50,8 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
                     _ = HandleReturnToServerSelectAsync();
                 }),
                 new OrnateMenuEntry("Exit Game", "exit", () => _ = ExitAsync(), Danger: true),
-            })
-            {
-                InfoLine = CharacterInfoLine,
-                Footer = "ESC  -  Resume Game"
-            };
+            });
+            _menu.CloseRequested += (_, _) => ResumeGame();
             Controls.Add(_menu);
 
             _settings = new SettingsWindow { Visible = false };
@@ -75,6 +73,8 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
         /// <summary>ESC inside the menu: leave the settings window first, then close the menu.</summary>
         public void HandleEscape()
         {
+            if (IsBusy)
+                return;
             if (_settings.Visible || Guide.Visible)
                 CloseSettings();
             else
@@ -88,8 +88,18 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
             Visible = false;
         }
 
+        public void OpenMenu()
+        {
+            if (IsBusy) return;
+            CloseSettings();
+            Visible = true;
+            BringToFront();
+        }
+
         public void OpenSettings()
         {
+            Visible = true;
+            BringToFront();
             Guide.ReleaseInput();
             Guide.Visible = false;
             OptionsClicked?.Invoke(this, EventArgs.Empty);
@@ -134,9 +144,8 @@ namespace Client.Main.Controls.UI.Game.PauseMenu
         {
             if (Visible && !_wasVisible)
             {
-                // F1 and J open the guide directly.
                 _openSeconds = 0f;
-                if (!Guide.Visible)
+                if (!Guide.Visible && !_settings.Visible)
                     CloseSettings();
             }
             _wasVisible = Visible;

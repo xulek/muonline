@@ -69,6 +69,21 @@ namespace Client.Main.Controls.UI.Game.Inventory
         public static int Columns => IsSeason6 ? Hud.InventoryLayout.GridCols : 8;
         public static int Rows => IsSeason6 ? Hud.InventoryLayout.GridRows : 8;
         internal const int InventorySlotOffsetConstant = 12;
+        private const int ExtensionRows = 4;
+        private const int MaxExtensions = 4;
+
+        // A page displays two extensions, but items cannot straddle their storage boundaries.
+        internal static int StorageRows(byte extensions) => Rows + Math.Min((int)extensions, MaxExtensions) * ExtensionRows;
+
+        internal static bool FitsBag(int row, int height, int totalRows) =>
+            row >= 0 && height > 0 && row + height <= totalRows &&
+            (row < Rows ? row + height <= Rows : (row - Rows) % ExtensionRows + height <= ExtensionRows);
+
+        private int _page;
+        private int TotalRows => _itemGrid.GetLength(1);
+        private int FirstRow => _page * Rows;
+        private int PageCount => (TotalRows + Rows - 1) / Rows;
+        private int PageRows => Math.Min(Rows, TotalRows - FirstRow);
 
         // ═══════════════════════════════════════════════════════════════
         // MODERN DARK THEME
@@ -247,6 +262,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         private Point _pickedItemOriginalGrid = new(-1, -1);
         private Point _pickedAtMousePos;
         private bool _itemDragMoved;
+        private double _touchPickupStarted = -1;
 
         private bool _isDragging;
         private Point _dragOffset;
@@ -654,11 +670,10 @@ namespace Client.Main.Controls.UI.Game.Inventory
             _currentGameTime = gameTime;
             CheckInventoryRefresh();
 
+            if (Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
             bool isTyping = Scene?.IsTextInputActive == true;
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) &&
-                MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape) &&
-                Scene?.IsKeyboardEscapeConsumedThisFrame != true)
+            if (Visible && TryConsumeEscape())
             {
                 Hide();
                 return;
@@ -691,12 +706,27 @@ namespace Client.Main.Controls.UI.Game.Inventory
             Point mousePos = ToLayout(screenMousePos);
             _hoveredItem = null;
             _hoveredSlot = new Point(-1, -1);
-            _hoveredEquipSlot = GetEquipSlotAtScreenPosition(mousePos);
+            _hoveredEquipSlot = GetEquipSlotAtScreenPosition(PointerForHitTest(mousePos));
             UpdateChromeHover(mousePos);
 
             bool leftPressed = MuGame.Instance.UiMouseState.LeftButton == ButtonState.Pressed;
             bool leftJustPressed = leftPressed && MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Released;
             bool leftJustReleased = !leftPressed && MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Pressed;
+
+            if (leftJustPressed && !_isDragging && PageCount > 1)
+            {
+                for (int page = 0; page < PageCount; page++)
+                {
+                    if (!PageButton(page).Contains(PointerForHitTest(mousePos))) continue;
+                    _page = page;
+                    // A carried item can change pages without being dropped on the ground.
+                    _itemDragMoved = false;
+                    _touchPickupStarted = -1;
+                    _pickedAtMousePos = mousePos;
+                    Scene?.SetMouseInputConsumed();
+                    return;
+                }
+            }
 
             if (leftJustPressed && !_isDragging && _pickedItemRenderer.Item == null &&
                 HandlePetClick(PointerForHitTest(mousePos)))
@@ -729,8 +759,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
             }
             else if (_isDragging && leftPressed)
             {
-                X = screenMousePos.X - _dragOffset.X;
-                Y = screenMousePos.Y - _dragOffset.Y;
+                X = Math.Clamp(screenMousePos.X - _dragOffset.X, 0, Math.Max(0, UiScaler.VirtualSize.X - DisplaySize.X));
+                Y = Math.Clamp(screenMousePos.Y - _dragOffset.Y, 0, Math.Max(0, UiScaler.VirtualSize.Y - DisplaySize.Y));
             }
 
             // Releasing outside the inventory can also send a move, sale or ground drop.
@@ -751,7 +781,13 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
             if (IsMouseOver && !_isDragging)
             {
-                HandleInventoryInteraction(mousePos, leftJustPressed, leftJustReleased);
+                bool useHeldItem = leftJustReleased && _touchPickupStarted >= 0 && !_itemDragMoved &&
+                    gameTime.TotalGameTime.TotalSeconds - _touchPickupStarted >= 0.5 &&
+                    Vector2.DistanceSquared(mousePos.ToVector2(), _pickedAtMousePos.ToVector2()) <= 100f &&
+                    GetSlotAtScreenPosition(mousePos) == GetSlotAtScreenPosition(_pickedAtMousePos);
+                if (useHeldItem)
+                    RestorePickedItemToOriginalLocation();
+                HandleInventoryInteraction(mousePos, leftJustPressed, useHeldItem);
             }
 
             if (_hoveredItem == null && _hoveredEquipSlot >= 0 && _equippedItems.TryGetValue((byte)_hoveredEquipSlot, out var hoveredEquip))
@@ -759,6 +795,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 _hoveredItem = hoveredEquip;
             }
 
+            if (leftJustReleased) _touchPickupStarted = -1;
             if (leftJustReleased && _pickedItemRenderer.Item != null && !_isDragging)
             {
                 // Simple click without moving should keep the item picked up; only place after a drag.
@@ -778,6 +815,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     return;
                 }
 
+                if (PageCount > 1 && Enumerable.Range(0, PageCount).Any(page => PageButton(page).Contains(mousePos)))
+                    return;
                 if (!IsMouseOverGrid() && _itemDragMoved)
                 {
                     HandleDropOutsideInventory();
@@ -789,7 +828,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 // _pickedAtMousePos is in layout units (hit-test space): compare in the same space, otherwise a
                 // scaled window counts a plain click as a drag and drops an equipped item straight back.
                 var current = ToLayout(MuGame.Instance.UiMouseState.Position);
-                if (Vector2.Distance(current.ToVector2(), _pickedAtMousePos.ToVector2()) > 2f)
+                if (Vector2.Distance(current.ToVector2(), _pickedAtMousePos.ToVector2()) > (_touchPickupStarted >= 0 ? 10f : 2f))
                 {
                     _itemDragMoved = true;
                 }
@@ -845,6 +884,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 {
                     spriteBatch.Draw(_staticSurface, LayoutRectangle, Color.White * Alpha);
                 }
+
+                if (PageCount > 1)
+                    DrawBagPages(spriteBatch);
 
                 // Draw overlays beneath items (consistent with vault/NPC shop)
                 DrawGridOverlays(spriteBatch);
@@ -1521,6 +1563,29 @@ namespace Client.Main.Controls.UI.Game.Inventory
         }
 
 
+        private Rectangle PageButton(int index) =>
+            Translate(new Rectangle(_gridRect.X - 46, _gridRect.Y + 4 + index * 52, 40, 46));
+
+        private void DrawBagPages(SpriteBatch sb)
+        {
+            var pointer = PointerForHitTest(ToLayout(MuGame.Instance.UiMouseState.Position));
+            for (int i = 0; i < PageCount; i++)
+            {
+                var rect = PageButton(i);
+                PlayerShopUi.DrawButton(sb, rect, (i + 1).ToString(), rect.Contains(pointer), true,
+                    _page == i ? ModernHudTheme.Success : ModernHudTheme.Accent, Alpha, 16f);
+                if (_page == i)
+                    sb.Draw(GraphicsManager.Instance.Pixel, new Rectangle(rect.Right - 3, rect.Y, 3, rect.Height), OrnateStyle.Gold * Alpha);
+            }
+
+            if (_page == 0) return;
+            var grid = Translate(_gridRect);
+            int split = grid.Y + ExtensionRows * INVENTORY_SQUARE_HEIGHT;
+            if (PageRows < Rows)
+                sb.Draw(GraphicsManager.Instance.Pixel, new Rectangle(grid.X, split, grid.Width, grid.Bottom - split), Theme.BgDarkest * Alpha);
+            sb.Draw(GraphicsManager.Instance.Pixel, new Rectangle(grid.X, split - 1, grid.Width, 2), OrnateStyle.GoldDim * Alpha);
+        }
+
         private void RefreshInventoryContent()
         {
             if (_networkManager == null)
@@ -1529,7 +1594,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
             }
 
             _items.Clear();
-            _itemGrid = new InventoryItem[Columns, Rows];
+            _itemGrid = new InventoryItem[Columns, StorageRows(_networkManager.GetCharacterState().InventoryExpansionState)];
+            _page = Math.Min(_page, PageCount - 1);
             _equippedItems.Clear();
 
             var characterItems = _networkManager.GetCharacterState().GetInventoryItems();
@@ -1557,7 +1623,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 _equippedItems[slotIndex] = invItem;
             }
 
-            foreach (var entry in characterItems.Where(e => e.Key >= InventorySlotOffsetConstant && e.Key != pickedSlot))
+            foreach (var entry in characterItems.Where(e => e.Key >= InventorySlotOffsetConstant && e.Key != pickedSlot && !PlayerShopUi.IsShopSlot(e.Key)))
             {
                 byte slotIndex = entry.Key;
                 byte[] itemData = entry.Value;
@@ -1572,7 +1638,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 int gridX = adjustedIndex % Columns;
                 int gridY = adjustedIndex / Columns;
 
-                if (gridX >= Columns || gridY >= Rows)
+                if (gridX >= Columns || gridY >= TotalRows)
                 {
                     string itemName = ItemDatabase.GetItemName(itemData) ?? "Unknown Item";
                     _logger?.LogWarning("Item at slot {SlotIndex} ({ItemName}) has invalid grid position ({GridX},{GridY}). Skipping.", slotIndex, itemName, gridX, gridY);
@@ -1653,7 +1719,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             return false;
         }
 
-        private void HandleInventoryInteraction(Point mousePos, bool leftJustPressed, bool leftJustReleased)
+        private void HandleInventoryInteraction(Point mousePos, bool leftJustPressed, bool useHeldItem)
         {
             if (leftJustPressed && _pickedItemRenderer.Item == null &&
                 (VaultControl.Instance.GetDraggedItem() != null || ChaosMixControl.IsDraggingItem ||
@@ -1747,6 +1813,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                         _pickedItemRenderer.PickUpItem(_hoveredItem);
                         _pickedItemOriginalGrid = _hoveredItem.GridPosition;
                         _pickedAtMousePos = mousePos;
+                        _touchPickupStarted = MuGame.Instance.Touch.Count == 1 ? _currentGameTime.TotalGameTime.TotalSeconds : -1;
                         _itemDragMoved = false;
                         RemoveItemFromGrid(_hoveredItem);
                         _items.Remove(_hoveredItem);
@@ -1758,7 +1825,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 bool rightJustPressed = MuGame.Instance.UiMouseState.RightButton == ButtonState.Pressed &&
                                         MuGame.Instance.PrevUiMouseState.RightButton == ButtonState.Released;
 
-                if (rightJustPressed && _hoveredItem != null && _pickedItemRenderer.Item == null)
+                if ((rightJustPressed || useHeldItem) && _hoveredItem != null && _pickedItemRenderer.Item == null)
                 {
                     // Right-click adds the item to the personal shop while its editor is open.
                     if (OwnPlayerShopEditor is { } ownShop)
@@ -2164,9 +2231,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
             return item?.Definition?.IsUpgradeJewel() == true;
         }
 
-        private static bool IsWithinGrid(Point slot)
+        private bool IsWithinGrid(Point slot)
         {
-            return slot.X >= 0 && slot.X < Columns && slot.Y >= 0 && slot.Y < Rows;
+            return slot.X >= 0 && slot.X < Columns && slot.Y >= 0 && slot.Y < TotalRows;
         }
 
         private void PlaceItemOnGrid(InventoryItem item)
@@ -2183,7 +2250,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     int gridX = item.GridPosition.X + x;
                     int gridY = item.GridPosition.Y + y;
 
-                    if (gridX < Columns && gridY < Rows)
+                    if (gridX < Columns && gridY < TotalRows)
                     {
                         _itemGrid[gridX, gridY] = item;
                     }
@@ -2205,7 +2272,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     int gridX = item.GridPosition.X + x;
                     int gridY = item.GridPosition.Y + y;
 
-                    if (gridX < Columns && gridY < Rows)
+                    if (gridX < Columns && gridY < TotalRows)
                     {
                         _itemGrid[gridX, gridY] = null;
                     }
@@ -2222,7 +2289,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
             if (targetSlot.X < 0 || targetSlot.Y < 0 ||
                 targetSlot.X + itemToPlace.Definition.Width > Columns ||
-                targetSlot.Y + itemToPlace.Definition.Height > Rows)
+                !FitsBag(targetSlot.Y, itemToPlace.Definition.Height, TotalRows))
             {
                 return false;
             }
@@ -2234,7 +2301,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     int checkX = targetSlot.X + x;
                     int checkY = targetSlot.Y + y;
 
-                    if (checkX >= Columns || checkY >= Rows)
+                    if (checkX >= Columns || checkY >= TotalRows)
                     {
                         return false;
                     }
@@ -2257,7 +2324,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 return false;
             }
 
-            for (int y = 0; y <= Rows - item.Definition.Height; y++)
+            for (int y = 0; y <= TotalRows - item.Definition.Height; y++)
             {
                 for (int x = 0; x <= Columns - item.Definition.Width; x++)
                 {
@@ -2435,7 +2502,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
             for (int i = 0; i < itemCount; i++)
             {
                 var item = _items[i];
-                if (item == _pickedItem_renderer_item())
+                if (item.GridPosition.Y < FirstRow || item.GridPosition.Y >= FirstRow + PageRows ||
+                    item == _pickedItem_renderer_item())
                     continue;
 
                 // Skip items that are in pending move (being transferred to vault/trade)
@@ -2446,7 +2514,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
                 Rectangle itemRect = new(
                     gridTopLeft.X + item.GridPosition.X * INVENTORY_SQUARE_WIDTH,
-                    gridTopLeft.Y + item.GridPosition.Y * INVENTORY_SQUARE_HEIGHT,
+                    gridTopLeft.Y + (item.GridPosition.Y - FirstRow) * INVENTORY_SQUARE_HEIGHT,
                     item.Definition.Width * INVENTORY_SQUARE_WIDTH,
                     item.Definition.Height * INVENTORY_SQUARE_HEIGHT);
 
@@ -2628,6 +2696,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             }
 
             Rectangle gridRect = Translate(_gridRect);
+            gridRect.Y -= FirstRow * INVENTORY_SQUARE_HEIGHT;
             var dragged = _pickedItem_renderer_item() ?? VaultControl.Instance?.GetDraggedItem();
 
             if (dragged != null)
@@ -2643,7 +2712,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                         dragged.Definition.Width * INVENTORY_SQUARE_WIDTH,
                         dragged.Definition.Height * INVENTORY_SQUARE_HEIGHT);
 
-                    spriteBatch.Draw(pixel, dropRect, overlay);
+                    spriteBatch.Draw(pixel, Rectangle.Intersect(dropRect, Translate(_gridRect)), overlay);
                 }
             }
             else
@@ -2653,8 +2722,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     spriteBatch,
                     pixel,
                     LayoutRectangle,
-                    _gridRect,
-                    _hoveredItem,
+                    new Rectangle(_gridRect.X, _gridRect.Y - FirstRow * INVENTORY_SQUARE_HEIGHT, _gridRect.Width, _gridRect.Height),
+                    _hoveredSlot.X >= 0 ? _hoveredItem : null,
                     _hoveredSlot,
                     INVENTORY_SQUARE_WIDTH,
                     INVENTORY_SQUARE_HEIGHT,
@@ -3160,7 +3229,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 Point gridTopLeft = Translate(_gridRect).Location;
                 hoveredItemRect = new Rectangle(
                     gridTopLeft.X + _hoveredItem.GridPosition.X * INVENTORY_SQUARE_WIDTH,
-                    gridTopLeft.Y + _hoveredItem.GridPosition.Y * INVENTORY_SQUARE_HEIGHT,
+                    gridTopLeft.Y + (_hoveredItem.GridPosition.Y - FirstRow) * INVENTORY_SQUARE_HEIGHT,
                     _hoveredItem.Definition.Width * INVENTORY_SQUARE_WIDTH,
                     _hoveredItem.Definition.Height * INVENTORY_SQUARE_HEIGHT);
             }
@@ -3289,6 +3358,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             _pickedItemOriginalGrid = new Point(-1, -1);
             _pickedFromEquipSlot = -1;
             _itemDragMoved = false;
+            _touchPickupStarted = -1;
         }
 
         private bool IsMouseOverGrid()
@@ -3307,7 +3377,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private Point GetSlotAtScreenPosition(Point screenPos)
         {
-            return ItemGridRenderHelper.GetSlotAtScreenPosition(LayoutRectangle, _gridRect, Columns, Rows, INVENTORY_SQUARE_WIDTH, INVENTORY_SQUARE_HEIGHT, screenPos);
+            Point slot = ItemGridRenderHelper.GetSlotAtScreenPosition(LayoutRectangle, _gridRect, Columns, PageRows,
+                INVENTORY_SQUARE_WIDTH, INVENTORY_SQUARE_HEIGHT, screenPos);
+            return slot.X < 0 ? slot : new Point(slot.X, slot.Y + FirstRow);
         }
 
         /// <summary>

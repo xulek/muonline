@@ -502,7 +502,7 @@ namespace Client.Main.Scenes
                     return;
             }
 
-            if (control is not UIControl || !IsPointInsideControl(control, mousePosition))
+            if (control is not UIControl || !control.ContainsUiPoint(mousePosition))
                 return;
 
             if (topmostControl == null && ShouldUiControlCapturePointer(control, interactiveOnly: false))
@@ -510,20 +510,6 @@ namespace Client.Main.Scenes
 
             if (topmostInteractiveControl == null && control.Interactive)
                 topmostInteractiveControl = control;
-        }
-
-        private static bool IsPointInsideControl(GameControl control, Point point)
-        {
-            var rect = control.DisplayRectangle;
-            if (rect.Width <= 0 || rect.Height <= 0)
-            {
-                return false;
-            }
-
-            return point.X >= rect.X
-                && point.X < rect.Right
-                && point.Y >= rect.Y
-                && point.Y < rect.Bottom;
         }
 
         private static bool ShouldUiControlCapturePointer(GameControl control, bool interactiveOnly)

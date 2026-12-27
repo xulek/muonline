@@ -29,10 +29,12 @@ namespace Client.Main.Controls.UI.Game
         public event Action<string> WhisperRequested;
         public event Action<ushort, string> DuelRequested;
 
+        private const int ButtonHeight = 42;
+
         public PlayerContextMenu()
         {
             AutoViewSize = false;
-            ControlSize = new Point(170, 206);
+            ControlSize = new Point(190, 10 + 7 * ButtonHeight);
             ViewSize = ControlSize;
             BackgroundColor = new Color(30, 30, 50, 240);
             BorderColor = new Color(100, 100, 150, 255);
@@ -95,8 +97,8 @@ namespace Client.Main.Controls.UI.Game
             // Clamp to screen bounds
             int maxX = UiScaler.VirtualSize.X - ViewSize.X;
             int maxY = UiScaler.VirtualSize.Y - ViewSize.Y;
-            X = Math.Clamp(X, 0, maxX);
-            Y = Math.Clamp(Y, 0, maxY);
+            X = Math.Clamp(X, 0, Math.Max(0, maxX));
+            Y = Math.Clamp(Y, 0, Math.Max(0, maxY));
 
             Visible = true;
         }
@@ -209,8 +211,8 @@ namespace Client.Main.Controls.UI.Game
         {
             int x = 5;
             int y = 5;
-            int width = 160;
-            int height = 28;
+            int width = ControlSize.X - 10;
+            int height = ButtonHeight;
 
             ButtonControl Make(string text, int offsetY)
             {
@@ -225,7 +227,7 @@ namespace Client.Main.Controls.UI.Game
                     BackgroundColor = new Color(50, 50, 80, 200),
                     HoverBackgroundColor = new Color(80, 80, 120, 220),
                     PressedBackgroundColor = new Color(40, 40, 70, 220),
-                    FontSize = 12f,
+                    FontSize = 14f,
                     TextColor = Color.White
                 };
             }

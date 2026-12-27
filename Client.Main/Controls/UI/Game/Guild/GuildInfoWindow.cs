@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using Client.Main.Controllers;
+using Client.Main.Controls.UI.Ornate;
 using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Game.Common;
 using Client.Main.Controls.UI.Game.Inventory;
@@ -30,7 +31,7 @@ namespace Client.Main.Controls.UI.Game.Guild
         private const int TabY = HeaderHeight + 8;
         private const int TabHeight = 24;
         private const int BodyY = TabY + TabHeight + 8;
-        private const int RowHeight = 20;
+        private const int RowHeight = 28;
         private const int VisibleRows = 13;
         private const int ListHeaderHeight = 20;
         private const int ListHeight = ListHeaderHeight + RowHeight * VisibleRows;
@@ -53,6 +54,8 @@ namespace Client.Main.Controls.UI.Game.Guild
         private readonly List<GuildInfo> _allianceMarks = new();
         private int _hoveredTab = -1;
         private int _hoveredRow = -1;
+        private readonly RowDragScroll _swipe = new();
+        private readonly ClickTracker _rowClicks = new();
         private int _hoveredButton = -1;
         private bool _closeHovered;
         private bool _isDragging;
@@ -299,30 +302,37 @@ namespace Client.Main.Controls.UI.Game.Guild
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
-            if (!Visible) return;
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
-                Scene?.ConsumeKeyboardEscape();
                 Hide();
                 return;
             }
 
             var mouse = MuGame.Instance.UiMouseState;
             var previous = MuGame.Instance.PrevUiMouseState;
-            Point position = mouse.Position;
+            Point position = _isDragging ? mouse.Position : PointerForHitTest(mouse.Position);
             bool leftDown = mouse.LeftButton == ButtonState.Pressed;
             bool leftPressed = leftDown && previous.LeftButton == ButtonState.Released;
 
             if (_isDragging)
             {
-                if (leftDown) { X = position.X - _dragOffset.X; Y = position.Y - _dragOffset.Y; }
+                if (leftDown)
+                {
+                    X = Math.Clamp(position.X - _dragOffset.X, 0, Math.Max(0, UiScaler.VirtualSize.X - ViewSize.X));
+                    Y = Math.Clamp(position.Y - _dragOffset.Y, 0, Math.Max(0, UiScaler.VirtualSize.Y - ViewSize.Y));
+                }
                 else _isDragging = false;
                 return;
             }
 
             var members = _guilds.GetMembers();
             int maxScroll = Math.Max(0, members.Count - VisibleRows);
+            var pointer = OrnatePointer.Capture();
+            bool scrolling = _swipe.Update(pointer, _tab == Tab.Members && Translate(BodyLocal).Contains(position),
+                RowHeight, out int steps);
+            _scroll += steps;
             if (_tab == Tab.Members && Translate(BodyLocal).Contains(position) && mouse.ScrollWheelValue != previous.ScrollWheelValue)
                 _scroll -= Math.Sign(mouse.ScrollWheelValue - previous.ScrollWheelValue) * 3;
             _scroll = Math.Clamp(_scroll, 0, maxScroll);
@@ -353,6 +363,13 @@ namespace Client.Main.Controls.UI.Game.Guild
             for (int i = 0; i < buttons.Count; i++)
                 if (Translate(ButtonLocal(i, buttons.Count)).Contains(position)) _hoveredButton = i;
 
+            if (scrolling) _rowClicks.Reset();
+            else if (_rowClicks.Update(_tab == Tab.Members ? _hoveredRow + 1 : 0, pointer) != ClickTracker.None)
+            {
+                _selectedMember = members[_hoveredRow].Name;
+                return;
+            }
+
             if (!DisplayRectangle.Contains(position) || !leftPressed) return;
             Scene?.SetMouseInputConsumed();
 
@@ -375,11 +392,6 @@ namespace Client.Main.Controls.UI.Game.Guild
                 else _selectedTarget = GetUnionTargets()[_hoveredRow - TargetHeaderRow - 1].PlayerId;
                 return;
             }
-            if (_hoveredRow >= 0)
-            {
-                _selectedMember = members[_hoveredRow].Name;
-                return;
-            }
             if (_hoveredButton >= 0 && buttons[_hoveredButton].Enabled)
             {
                 buttons[_hoveredButton].OnClick();
@@ -388,8 +400,12 @@ namespace Client.Main.Controls.UI.Game.Guild
             if (Translate(new Rectangle(0, 0, WindowWidth, HeaderHeight)).Contains(position))
             {
                 _isDragging = true;
-                _dragOffset = new Point(position.X - X, position.Y - Y);
+                var origin = DisplayRectangle.Location;
+                _dragOffset = position - origin;
                 Align = ControlAlign.None;
+                Margin = Margin.Empty;
+                X = origin.X;
+                Y = origin.Y;
             }
         }
 

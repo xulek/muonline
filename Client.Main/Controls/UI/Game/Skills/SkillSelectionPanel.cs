@@ -46,6 +46,10 @@ namespace Client.Main.Controls.UI.Game.Skills
         private CharacterState? _state;
         private ushort? _selectedSkillId;
         private int _hovered = -1;
+        private int _firstRow, _visibleRows;
+        private readonly RowDragScroll _swipe = new();
+        private readonly ClickTracker _clicks = new();
+        private int RowCount => Math.Max(1, (_skills.Count + Columns - 1) / Columns);
         private bool _closeHovered;
         private int _slotSize = MaxSlotSize;
         private Rectangle _gridLocal, _detailLocal, _footerLocal;
@@ -84,14 +88,17 @@ namespace Client.Main.Controls.UI.Game.Skills
                 .OrderBy(s => SkillDatabase.GetSkillName(s.SkillId))
                 .ThenBy(s => s.SkillId));
 
-            int rows = Math.Max(1, (int)Math.Ceiling(_skills.Count / (float)Columns));
-            int maxGridHeight = Math.Max(200, UiScaler.VirtualSize.Y - 200 - HeaderHeight - FooterHeight);
+            int rows = RowCount;
+            _firstRow = 0;
+            _clicks.Reset();
+            int maxGridHeight = Math.Max(MinContentHeight, UiScaler.VirtualSize.Y - 200 - HeaderHeight - FooterHeight);
             _slotSize = MaxSlotSize;
             while (_slotSize > MinSlotSize && rows * (_slotSize + SlotGap) - SlotGap + GridInset * 2 > maxGridHeight)
                 _slotSize -= 2;
 
             int gridWidth = Columns * (_slotSize + SlotGap) - SlotGap + GridInset * 2;
-            int gridHeight = rows * (_slotSize + SlotGap) - SlotGap + GridInset * 2;
+            _visibleRows = Math.Min(rows, (maxGridHeight - GridInset * 2 + SlotGap) / (_slotSize + SlotGap));
+            int gridHeight = _visibleRows * (_slotSize + SlotGap) - SlotGap + GridInset * 2;
             int contentHeight = Math.Max(MinContentHeight, gridHeight);
             int width = PanelPadding * 2 + gridWidth + ContentGap + DetailWidth;
             int height = HeaderHeight + contentHeight + FooterHeight + PanelPadding / 2;
@@ -102,7 +109,7 @@ namespace Client.Main.Controls.UI.Game.Skills
             _footerLocal = new Rectangle(PanelPadding, HeaderHeight + contentHeight + 4, width - PanelPadding * 2, FooterHeight - 4);
 
             _slotRects.Clear();
-            for (int i = 0; i < _skills.Count; i++)
+            for (int i = 0; i < _visibleRows * Columns; i++)
             {
                 _slotRects.Add(new Rectangle(
                     _gridLocal.X + GridInset + i % Columns * (_slotSize + SlotGap),
@@ -138,10 +145,17 @@ namespace Client.Main.Controls.UI.Game.Skills
 
         private Rectangle CloseRect => At(new Rectangle(ViewSize.X - 52, 14, 32, 32));
 
+        public override bool ProcessMouseScroll(int scrollDelta)
+        {
+            if (!Visible || !IsMouseOver) return false;
+            _firstRow = Math.Clamp(_firstRow - Math.Sign(scrollDelta), 0, RowCount - _visibleRows);
+            return true;
+        }
+
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
-            if (!Visible)
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true })
                 return;
 
             if (_opening)
@@ -154,39 +168,41 @@ namespace Client.Main.Controls.UI.Game.Skills
                 _opening = t < 1f;
             }
 
-            Point mouse = MuGame.Instance.UiMouseState.Position;
-            Point hit = PointerForHitTest(mouse);
+            var pointer = OrnatePointer.Capture();
+            Point hit = PointerForHitTest(pointer.Position);
+            if (_swipe.Update(pointer, At(_gridLocal).Contains(hit), _slotSize + SlotGap, out int steps))
+            {
+                _clicks.Reset();
+                _hovered = -1;
+                _firstRow = Math.Clamp(_firstRow + steps, 0, RowCount - _visibleRows);
+                return;
+            }
             _closeHovered = CloseRect.Contains(hit);
             _hovered = -1;
-            for (int i = 0; i < _slotRects.Count; i++)
+            for (int i = 0; i < _slotRects.Count && _firstRow * Columns + i < _skills.Count; i++)
             {
                 if (At(_slotRects[i]).Contains(hit))
                 {
-                    _hovered = i;
+                    _hovered = _firstRow * Columns + i;
                     break;
                 }
             }
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
                 Close();
-                Scene?.ConsumeKeyboardEscape();
                 return;
             }
 
-            bool clicked = MuGame.Instance.UiMouseState.LeftButton == ButtonState.Pressed &&
-                           MuGame.Instance.PrevUiMouseState.LeftButton == ButtonState.Released;
-            if (!clicked)
-                return;
-
-            if (_closeHovered || !DisplayRectangle.Contains(mouse))
+            int clicked = _clicks.Update(_closeHovered ? 1 : _hovered < 0 ? 0 : _hovered + 2, pointer);
+            if (clicked == 1 || (pointer.Pressed && !DisplayRectangle.Contains(pointer.Position)))
             {
                 Close();
                 Scene?.SetMouseInputConsumed();
                 return;
             }
 
-            if (_hovered >= 0)
+            if (clicked >= 2)
             {
                 SkillEntryState skill = _skills[_hovered];
                 _selectedSkillId = skill.SkillId;
@@ -214,8 +230,13 @@ namespace Client.Main.Controls.UI.Game.Skills
             Rectangle grid = At(_gridLocal);
             OrnateDraw.Inset(sb, grid, alpha, 0.5f);
             UiDrawHelper.DrawBorder(sb, new Rectangle(grid.X - 1, grid.Y - 1, grid.Width + 2, grid.Height + 2), OrnateItemUi.Rim * (0.9f * alpha));
-            for (int i = 0; i < _skills.Count; i++)
-                DrawSlot(sb, At(_slotRects[i]), _skills[i], i == _hovered, alpha);
+            for (int i = 0; i < _slotRects.Count && _firstRow * Columns + i < _skills.Count; i++)
+            {
+                int index = _firstRow * Columns + i;
+                DrawSlot(sb, At(_slotRects[i]), _skills[index], index == _hovered, alpha);
+            }
+            OrnateWidgets.Scrollbar(sb, new Rectangle(grid.Right - 8, grid.Y + 6, 5, grid.Height - 12),
+                _firstRow, _visibleRows, RowCount, alpha);
             if (_skills.Count == 0)
                 OrnateDraw.TextCentered(sb, "No skills learned yet", grid, 14f, OrnateStyle.TextMuted, alpha);
 

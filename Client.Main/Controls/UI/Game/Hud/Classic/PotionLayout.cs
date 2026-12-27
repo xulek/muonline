@@ -106,7 +106,7 @@ namespace Client.Main.Controls.UI.Game.Hud
         public static float InfoTextW = 171f;
         public static float InfoTextH = 58f;
         public static float InfoTextFont = 11f;
-        public static string InfoTextMessage = "For consumables to be available, they must be in your char inventory.";
+        public static string InfoTextMessage = "Select an item, then tap a slot. Tap an assigned slot to clear it. Save to apply.";
 
         public static bool SaveEnabled = true;
         public static float SaveX = 47f;

@@ -132,13 +132,13 @@ namespace Client.Main.Controls.UI.Game.Friends
         public override void Update(GameTime gameTime)
         {
             // Re-assert before the fields update so their keyboard polling sees the focus this frame.
+            if (Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
             if (Visible) EnsureFieldFocus();
             base.Update(gameTime);
             if (!Visible) return;
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
-                Scene?.ConsumeKeyboardEscape();
                 if (_focusedField != null) BlurField();
                 else Hide();
                 return;
@@ -146,7 +146,7 @@ namespace Client.Main.Controls.UI.Game.Friends
 
             var mouse = MuGame.Instance.UiMouseState;
             var previous = MuGame.Instance.PrevUiMouseState;
-            MousePosition = mouse.Position;
+            MousePosition = _isDragging ? mouse.Position : PointerForHitTest(mouse.Position);
             bool leftDown = mouse.LeftButton == ButtonState.Pressed;
             LeftPressed = leftDown && previous.LeftButton == ButtonState.Released;
             RightPressed = mouse.RightButton == ButtonState.Pressed && previous.RightButton == ButtonState.Released;
@@ -156,7 +156,11 @@ namespace Client.Main.Controls.UI.Game.Friends
 
             if (_isDragging)
             {
-                if (leftDown) { X = MousePosition.X - _dragOffset.X; Y = MousePosition.Y - _dragOffset.Y; }
+                if (leftDown)
+                {
+                    X = Math.Clamp(MousePosition.X - _dragOffset.X, 0, Math.Max(0, UiScaler.VirtualSize.X - ViewSize.X));
+                    Y = Math.Clamp(MousePosition.Y - _dragOffset.Y, 0, Math.Max(0, UiScaler.VirtualSize.Y - ViewSize.Y));
+                }
                 else _isDragging = false;
                 return;
             }
@@ -187,8 +191,12 @@ namespace Client.Main.Controls.UI.Game.Friends
             if (Translate(new Rectangle(0, 0, WindowWidth, HeaderHeight)).Contains(MousePosition))
             {
                 _isDragging = true;
-                _dragOffset = new Point(MousePosition.X - X, MousePosition.Y - Y);
+                var origin = DisplayRectangle.Location;
+                _dragOffset = MousePosition - origin;
                 Align = ControlAlign.None;
+                Margin = Margin.Empty;
+                X = origin.X;
+                Y = origin.Y;
             }
         }
 

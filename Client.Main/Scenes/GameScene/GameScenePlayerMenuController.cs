@@ -24,6 +24,9 @@ namespace Client.Main.Scenes
         private ushort? _playerMenuHoverId;
         private double _playerMenuHintCooldown;
         private float _playerMenuHintAlpha;
+        private ushort? _heldPlayerId;
+        private Point _holdOrigin;
+        private double _holdSeconds;
 
         public GameScenePlayerMenuController(GameScene scene, Action<string> whisperRequested, Action<ushort, string> duelRequested)
         {
@@ -39,7 +42,7 @@ namespace Client.Main.Scenes
 
             _playerMenuHint = new LabelControl
             {
-                Text = "ALT + RMB: player menu",
+                Text = OperatingSystem.IsAndroid() || OperatingSystem.IsIOS() ? "Hold for player menu" : "ALT + RMB: player menu",
                 FontSize = 11f,
                 Padding = new Margin { Left = 6, Right = 6, Top = 4, Bottom = 4 },
                 BackgroundColor = new Color(0, 0, 0, 180),
@@ -73,6 +76,7 @@ namespace Client.Main.Scenes
             {
                 _playerMenuHint.Visible = false;
             }
+            _heldPlayerId = null;
             _playerMenuHoverTime = 0;
             _playerMenuHoverId = null;
             _playerMenuHintCooldown = 0;
@@ -83,6 +87,10 @@ namespace Client.Main.Scenes
         {
             bool contextMenuOpened = false;
 
+            if (_scene.IsMouseInputConsumedThisFrame || uiMouse.LeftButton == ButtonState.Released ||
+                MuGame.Instance.Touch.Count != 1)
+                _heldPlayerId = null;
+
             if (!_scene.IsMouseInputConsumedThisFrame &&
                 _scene.MouseHoverObject is PlayerObject hoveredPlayer &&
                 hoveredPlayer != _scene.Hero)
@@ -91,12 +99,34 @@ namespace Client.Main.Scenes
                 bool rightClickReleased = prevUiMouse.RightButton == ButtonState.Pressed &&
                                           uiMouse.RightButton == ButtonState.Released;
 
-                if (altPressed && rightClickReleased)
+                bool held = false;
+                if (MuGame.Instance.Touch.Count == 1 && uiMouse.LeftButton == ButtonState.Pressed)
                 {
+                    if (prevUiMouse.LeftButton == ButtonState.Released)
+                    {
+                        _heldPlayerId = hoveredPlayer.NetworkId;
+                        _holdOrigin = uiMouse.Position;
+                        _holdSeconds = 0;
+                    }
+                    if (_heldPlayerId != hoveredPlayer.NetworkId ||
+                        Vector2.DistanceSquared(_holdOrigin.ToVector2(), uiMouse.Position.ToVector2()) > 16 * 16)
+                        _heldPlayerId = null;
+
+                    _holdSeconds += gameTime.ElapsedGameTime.TotalSeconds;
+                    held = _heldPlayerId.HasValue && _holdSeconds >= 0.5;
+                }
+
+                if (held || (altPressed && rightClickReleased))
+                {
+                    _heldPlayerId = null;
                     ShowPlayerContextMenu(hoveredPlayer, uiMouse.Position);
                     _scene.SetMouseInputConsumed();
                     contextMenuOpened = true;
                 }
+            }
+            else
+            {
+                _heldPlayerId = null;
             }
 
             if (_playerContextMenu?.Visible == true && !contextMenuOpened)

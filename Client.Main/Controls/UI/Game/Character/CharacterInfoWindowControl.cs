@@ -669,13 +669,12 @@ namespace Client.Main.Controls.UI.Game.Character
 
         public override void Update(GameTime gameTime)
         {
-            if (!Visible)
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true })
             {
                 return;
             }
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) &&
-                MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
                 HideWindow();
                 SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
@@ -698,7 +697,7 @@ namespace Client.Main.Controls.UI.Game.Character
 
             var mouseState = MuGame.Instance.UiMouseState;
             var prevMouseState = MuGame.Instance.PrevUiMouseState;
-            var mousePosition = mouseState.Position;
+            var mousePosition = PointerForHitTest(mouseState.Position);
 
             bool leftPressed = mouseState.LeftButton == ButtonState.Pressed;
             bool leftJustPressed = leftPressed && prevMouseState.LeftButton == ButtonState.Released;

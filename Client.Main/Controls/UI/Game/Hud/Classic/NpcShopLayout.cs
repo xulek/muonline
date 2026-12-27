@@ -7,13 +7,13 @@ namespace Client.Main.Controls.UI.Game.Hud
         public static int PanelH = 716;
         public static int DragBarH = 78;
         public static int CardX = 16;
-        public static int CardY = 139;
+        public static int CardY = 87;
         public static int CardW = 283;
-        public static int CardH = 439;
+        public static int CardH = 499;
         public static int GridX = 30;
-        public static int GridY = 150;
+        public static int GridY = 98;
         public static int GridCols = 8;
-        public static int GridRows = 13;
+        public static int GridRows = 15;
         public static int CloseX = 260;
         public static int CloseY = 52;
         public static int CloseW = 26;

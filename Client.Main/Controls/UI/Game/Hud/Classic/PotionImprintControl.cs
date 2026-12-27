@@ -52,7 +52,12 @@ namespace Client.Main.Controls.UI.Game.Hud
         // Fonte: ModernBottomHud (candidatos do inventário + slots de poção do hotbar).
         private readonly CharacterState _state;
         private readonly ModernBottomHud _hud;   // dono dos slots de poção (hotbar real)
-        private (byte Group, int Id)? _selected;  // consumível selecionado (painel Info mostra ele)
+        private (byte Group, int Id)? _selected;
+        private readonly (byte Group, int Id)?[] _draft = new (byte, int)?[ModernBottomHud.ItemHotbarSlotCount];
+        private int _page;
+        private int PageSize => PotionLayout.GridRows * PotionLayout.GridCols;
+        private Rectangle PreviousPage => R(175, 101, 30, 32);
+        private Rectangle NextPage => R(242, 101, 30, 32);
         // Hit-test dos slots da grade: (rect, group, id) do que está desenhado.
         private readonly List<(Rectangle Rect, byte Group, int Id)> _gridHits = new();
 
@@ -119,10 +124,14 @@ namespace Client.Main.Controls.UI.Game.Hud
         public void Toggle()
         {
             Visible = !Visible;
-            // Ao ABRIR a tela, as 2 janelas nascem sempre abertas (coladas); recarrega dados.
             if (Visible)
             {
+                _page = 0;
                 _selected = null;
+                _dragItem = _dragActive = false;
+                _dragging = DragTarget.None;
+                for (int i = 0; i < _draft.Length; i++)
+                    _draft[i] = _hud?.GetItemAssignmentAt(i);
             }
         }
 
@@ -132,12 +141,14 @@ namespace Client.Main.Controls.UI.Game.Hud
 
         private void ComputeScale()
         {
-            int targetH = UiScaler.VirtualSize.Y;                   // 100% of the virtual UI height
-            _scale = targetH / (float)PotionLayout.PanelH;
-            _panelH = targetH;
+            var screen = UiScaler.VirtualSize;
+            _scale = Math.Min(screen.Y / (float)PotionLayout.PanelH, screen.X / (float)PotionLayout.PanelW);
+            _panelH = (int)(PotionLayout.PanelH * _scale);
             _panelW = (int)(PotionLayout.PanelW * _scale);
-            _panelOX = (UiScaler.VirtualSize.X - _panelW) / 2 + (int)(PotionLayout.PanelX * _scale);
-            _panelOY = (UiScaler.VirtualSize.Y - _panelH) / 2 + (int)(PotionLayout.PanelY * _scale);
+            _panelOX = (screen.X - _panelW) / 2 + (int)(PotionLayout.PanelX * _scale);
+            _panelOY = (screen.Y - _panelH) / 2 + (int)(PotionLayout.PanelY * _scale);
+            _mainDX = Math.Clamp(_panelOX + _mainDX, 0, Math.Max(0, screen.X - _panelW)) - _panelOX;
+            _mainDY = Math.Clamp(_panelOY + _mainDY, 0, Math.Max(0, screen.Y - _panelH)) - _panelOY;
         }
 
         // Rect de um elemento da JANELA 1 (Potion Imprint).
@@ -212,7 +223,12 @@ namespace Client.Main.Controls.UI.Game.Hud
         {
             base.Update(gameTime);
 
-            if (!Visible) return;
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
+            if (TryConsumeEscape())
+            {
+                Visible = false;
+                return;
+            }
             Layout();
 
             // Ícones BMD dos candidatos: pré-gera os previews AQUI (fora do SpriteBatch).
@@ -221,7 +237,7 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             var mouse = MuGame.Instance.UiMouseState;
             var prev = MuGame.Instance.PrevUiMouseState;
-            var p = new Point(mouse.Position.X, mouse.Position.Y);
+            var p = _dragging == DragTarget.None && !_dragItem ? PointerForHitTest(mouse.Position) : mouse.Position;
 
             bool down = mouse.LeftButton == ButtonState.Pressed;
             bool wasDown = prev.LeftButton == ButtonState.Pressed;
@@ -233,7 +249,6 @@ namespace Client.Main.Controls.UI.Game.Hud
                 {
                     int dx = p.X - _dragGrab.X;
                     int dy = p.Y - _dragGrab.Y;
-                    if (_dragging == DragTarget.Main) { _mainDX = _dragBaseX + dx; _mainDY = _dragBaseY + dy; }
                     _mainDX = _dragBaseX + dx; _mainDY = _dragBaseY + dy;
                     Layout();   // recomputa rects com o novo offset já neste frame
                     Scene?.SetMouseInputConsumed();
@@ -264,7 +279,7 @@ namespace Client.Main.Controls.UI.Game.Hud
                 {
                     int n = PotionSlotCount;
                     for (int i = 0; i < n; i++)
-                        if (_bottomRects[i].Contains(p)) { _hud.SetItemAssignmentAt(i, (_dragKey.Group, _dragKey.Id)); break; }
+                            if (_bottomRects[i].Contains(p)) { _draft[i] = _dragKey; _selected = null; break; }
                 }
                 _dragItem = false;
                 _dragActive = false;
@@ -300,29 +315,42 @@ namespace Client.Main.Controls.UI.Game.Hud
             bool click = mouse.LeftButton == ButtonState.Pressed && prev.LeftButton == ButtonState.Released;
             if (!click) return;
 
-            // SAVE / Close / Cancel: nada de rascunho — as poções já persistem. Só fecha.
-            if (PotionLayout.SaveEnabled && _saveRect.Contains(p)) { Scene?.SetMouseInputConsumed(); Visible = false; return; }
-            if (PotionLayout.CloseEnabled && _closeRect.Contains(p)) { Scene?.SetMouseInputConsumed(); Visible = false; return; }
-            if (PotionLayout.CancelEnabled && _cancelRect.Contains(p)) { Scene?.SetMouseInputConsumed(); Visible = false; return; }
-
-            // RESET: limpa os 5 slots de poção (aplica direto no hud).
-            if (PotionLayout.ResetEnabled && _resetRect.Contains(p) && _hud != null)
+            int lastPage = Math.Max(0, (Candidates().Count - 1) / PageSize);
+            if (lastPage > 0 && (PreviousPage.Contains(p) || NextPage.Contains(p)))
             {
-                for (int i = 0; i < PotionSlotCount; i++) _hud.SetItemAssignmentAt(i, null);
+                _page = Math.Clamp(_page + (NextPage.Contains(p) ? 1 : -1), 0, lastPage);
+                _selected = null;
                 Scene?.SetMouseInputConsumed();
                 return;
             }
 
-            // Clique num slot de poção com atribuição: remove (aplica direto no hud).
-            if (_hud != null)
+            bool save = PotionLayout.SaveEnabled && _saveRect.Contains(p);
+            if (save || (PotionLayout.CloseEnabled && _closeRect.Contains(p)) ||
+                (PotionLayout.CancelEnabled && _cancelRect.Contains(p)))
             {
-                int n = PotionSlotCount;
-                for (int i = 0; i < n; i++)
-                    if (_bottomRects[i].Contains(p) && _hud.GetItemAssignmentAt(i).HasValue)
-                    { _hud.SetItemAssignmentAt(i, null); Scene?.SetMouseInputConsumed(); return; }
+                if (save) _hud?.ApplyItemAssignments(_draft);
+                Scene?.SetMouseInputConsumed();
+                Visible = false;
+                return;
             }
 
-            // Clique num slot da grade: seleciona o consumível (Potion Info mostra ele).
+            if (PotionLayout.ResetEnabled && _resetRect.Contains(p))
+            {
+                Array.Clear(_draft);
+                _selected = null;
+                Scene?.SetMouseInputConsumed();
+                return;
+            }
+
+            for (int i = 0; i < PotionSlotCount; i++)
+            {
+                if (!_bottomRects[i].Contains(p)) continue;
+                _draft[i] = _selected;
+                _selected = null;
+                Scene?.SetMouseInputConsumed();
+                return;
+            }
+
             foreach (var hit in _gridHits)
                 if (hit.Rect.Contains(p)) { _selected = (hit.Group, hit.Id); Scene?.SetMouseInputConsumed(); return; }
 
@@ -365,7 +393,7 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             // (Aro ornamentado OCULTADO no editor — Potion Imprint não usa.)
 
-            // Linha inferior: 5 slots de poção. Desenham a atribuição atual lida do hud.
+            // The five assignments stay local until Save.
             int slots = PotionSlotCount;
             for (int i = 0; i < slots; i++)
             {
@@ -373,7 +401,7 @@ namespace Client.Main.Controls.UI.Game.Hud
                 // Slot de poção usa a arte própria (mi_slot.OZP), não o soquete genérico.
                 if (Tex(_texPotionSlot)) sb.Draw(_texPotionSlot, r, Color.White);
                 else DrawSlot(sb, pixel, r);
-                var assign = _hud?.GetItemAssignmentAt(i);
+                var assign = _draft[i];
                 if (assign.HasValue)
                 {
                     var ic = ShrinkToSquare(r, 0.98f);
@@ -426,7 +454,7 @@ namespace Client.Main.Controls.UI.Game.Hud
                 }
             }
 
-            // Botões Save/Cancel (arte padrão ok_cancel). Ambos apenas fecham a tela.
+            // Save commits the entire draft in one update.
             if (PotionLayout.SaveEnabled) DrawOkButton(sb, font, _saveRect, "Save", PotionLayout.SaveFont, false);
             if (PotionLayout.CancelEnabled) DrawOkButton(sb, font, _cancelRect, "Cancel", PotionLayout.CancelFont, true);
 
@@ -488,7 +516,17 @@ namespace Client.Main.Controls.UI.Game.Hud
             _gridHits.Clear();
 
             var candidates = Candidates();
-            int count = Math.Min(candidates.Count, _gridRects.Count);
+            int totalPages = Math.Max(1, (candidates.Count + PageSize - 1) / PageSize);
+            _page = Math.Min(_page, totalPages - 1);
+            int offset = _page * PageSize;
+            int count = Math.Min(candidates.Count - offset, _gridRects.Count);
+            if (totalPages > 1)
+            {
+                Point p = PointerForHitTest(MuGame.Instance.UiMouseState.Position);
+                Ornate.OrnateWidgets.Arrow(sb, PreviousPage, false, _page > 0, PreviousPage.Contains(p), Alpha);
+                Ornate.OrnateWidgets.Arrow(sb, NextPage, true, _page + 1 < totalPages, NextPage.Contains(p), Alpha);
+                Ornate.OrnateDraw.TextCentered(sb, $"{_page + 1}/{totalPages}", R(205, 101, 37, 32), 13f, Color.White, Alpha);
+            }
 
             // Fundo da grade: a arte slot-potion-inv (fileira de 5 quadradinhos) desenhada
             // UMA vez por LINHA, cobrindo as 5 células daquela linha (não célula a célula).
@@ -513,7 +551,7 @@ namespace Client.Main.Controls.UI.Game.Hud
 
                 if (cell >= count) continue;
 
-                var cand = candidates[cell];
+                var cand = candidates[offset + cell];
                 var iconRect = ShrinkToSquare(r, 0.98f);
                 var icon = _hud?.GetItemIconByKey(cand.Group, cand.Id);
                 if (Tex(icon)) sb.Draw(icon, iconRect, Color.White);

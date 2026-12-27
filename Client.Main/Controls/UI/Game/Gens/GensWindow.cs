@@ -129,16 +129,15 @@ namespace Client.Main.Controls.UI.Game.Gens
         public override void Update(GameTime gameTime)
         {
             base.Update(gameTime);
-            if (!Visible) return;
+            if (!Visible || Scene is Scenes.GameScene { PauseMenu.Visible: true }) return;
 
             // The conversation ended (e.g. the hero walked away): the server then ignores join / leave / reward,
             // so the window drops to info-only mode.
             if (_npcGens != GensType.Undefined && MuGame.Network?.GetCharacterService()?.IsNpcDialogOpen == false)
                 _npcGens = GensType.Undefined;
 
-            if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) && MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
+            if (TryConsumeEscape())
             {
-                Scene?.ConsumeKeyboardEscape();
                 Hide();
                 return;
             }
@@ -162,7 +161,7 @@ namespace Client.Main.Controls.UI.Game.Gens
             for (int i = 0; i < buttons.Count; i++)
                 if (Translate(ButtonLocal(i, buttons.Count)).Contains(position)) _hoveredButton = i;
 
-            if (!DisplayRectangle.Contains(position) || !leftPressed) return;
+            if (IsCoveredByOtherUi() || !DisplayRectangle.Contains(position) || !leftPressed) return;
             Scene?.SetMouseInputConsumed();
 
             if (_closeHovered) { Hide(); return; }

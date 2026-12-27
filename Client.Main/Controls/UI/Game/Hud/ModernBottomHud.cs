@@ -7,6 +7,7 @@ using Client.Data.BMD;
 using Client.Main.Content;
 using Client.Main.Controllers;
 using Client.Main.Controls.UI.Common;
+using Client.Main.Controls.UI.Ornate;
 using Client.Main.Controls.UI.Game.Common;
 using Client.Main.Controls.UI.Game.Inventory;
 using Client.Main.Controls.UI.Game.Skills;
@@ -62,6 +63,9 @@ namespace Client.Main.Controls.UI.Game.Hud
         private int _activeSkillSlot = 3;
         private int _pendingAssignSlot = -1;
         private bool _quickSlotsRestored;
+        // A new character can have potions before learning any skill. Preserve saved skill ids until
+        // the skill list arrives, even if the player changes an item shortcut in the meantime.
+        private ushort?[]? _pendingSkillSlots;
         private bool _lastDarkRavenEquipped;
 
         // Potion slot assignments (Q=0, W=1, E=2) — stores item type
@@ -91,6 +95,12 @@ namespace Client.Main.Controls.UI.Game.Hud
         private int _hoveredPotionCandidate = -1;
         private Rectangle _potionPickerRect;
         private Rectangle[] _potionPickerItemRects = Array.Empty<Rectangle>();
+        private const int PickerRowHeight = 38;
+        private int _pickerOffset;
+        private readonly RowDragScroll _pickerScroll = new();
+        private readonly ClickTracker _pickerClicks = new();
+        private readonly ClickTracker _barClicks = new();
+        private double _touchStart;
 
         // Interface buttons
         private static readonly string[] ButtonLabels = { "MENU", "CHAR", "INV", "PARTY", "GUILD", "FRIENDS" };
@@ -185,12 +195,19 @@ namespace Client.Main.Controls.UI.Game.Hud
             UpdateOrbTrails(dt);
 
             RefreshCompanionLifeInfos();
-            if (IsModernRenderer)
+            if (!IsModernRenderer || Scene is Scenes.GameScene { PauseMenu.Visible: true })
+            {
+                _potionPickerOpen = false;
+                _barClicks.Reset();
+                _pickerClicks.Reset();
+                return;
+            }
+            if (Interactive)
             {
                 EnsureConsumableCandidates();
                 HandleKeyboard();
                 HandleMouseHover();
-                HandlePotionPickerClick();
+                HandlePointer();
                 EnsurePotionIconsCached();
             }
         }
@@ -237,47 +254,50 @@ namespace Client.Main.Controls.UI.Game.Hud
             }
         }
 
-        public override bool OnClick()
+        private void HandlePointer()
         {
-            base.OnClick();
-
-            var mousePos = MuGame.Instance.UiMouseState;
-
-            // If picker is open, clicks are handled in HandlePotionPickerClick (Update)
+            var pointer = OrnatePointer.Capture();
             if (_potionPickerOpen)
-                return true;
-
-            for (int i = 0; i < _slotRects.Length; i++)
             {
-                if (_slotRects[i].Contains(mousePos.X, mousePos.Y))
+                if (pointer.Pressed && !_potionPickerRect.Contains(pointer.Position))
+                    _potionPickerOpen = false;
+                else
                 {
-                    if (i < PotionSlotCount)
-                    {
-                        // Potion slot → open picker
-                        OpenPotionPicker(i);
-                    }
-                    else
-                    {
-                        // Skill slot → open skill selection panel
-                        BeginSkillAssignment(i - PotionSlotCount);
-                    }
-                    return true;
+                    HandlePotionPickerClick(pointer);
+                    return;
                 }
             }
 
-            for (int i = 0; i < _btnRects.Length; i++)
+            int hit = _hoveredSlot >= 0 ? 1 + _hoveredSlot :
+                _hoveredButton >= 0 ? 1 + SlotCount + _hoveredButton : ClickTracker.None;
+            if (pointer.Pressed)
+                _touchStart = MuGame.Instance.Touch.Count > 0 ? _totalTime : -1;
+            int index = _barClicks.Update(hit, pointer) - 1;
+            if (index < 0) return;
+
+            Scene?.SetMouseInputConsumed();
+            if (index >= SlotCount)
             {
-                if (_btnRects[i].Contains(mousePos.X, mousePos.Y))
-                {
-                    OnButtonClicked(i);
-                    return true;
-                }
+                OnButtonClicked(index - SlotCount);
+                return;
             }
 
-            if (IsOverFrame(new Point(mousePos.X, mousePos.Y)))
-                return true;
-
-            return false;
+            // Tap to use/select, hold to reassign. Desktop clicks still open the picker.
+            bool tap = _touchStart >= 0 && _totalTime - _touchStart < 0.45;
+            if (index < PotionSlotCount)
+            {
+                if (tap && _potionAssignments[index] is { } item && CountItemInInventory(item.Group, item.Id) > 0)
+                    ConsumePotionInSlot(index);
+                else
+                    OpenPotionPicker(index);
+            }
+            else if (tap && _slotSkills[index] != null)
+            {
+                _activeSkillSlot = index;
+                PersistQuickSlots();
+            }
+            else
+                BeginSkillAssignment(index - PotionSlotCount);
         }
 
         /// <summary>Orb captions, rebuilt only when the values change.</summary>
@@ -330,7 +350,7 @@ namespace Client.Main.Controls.UI.Game.Hud
             }
 
             // Escape → close potion picker
-            if (_potionPickerOpen && kb.IsKeyDown(Keys.Escape) && !prev.IsKeyDown(Keys.Escape))
+            if (_potionPickerOpen && TryConsumeEscape())
             {
                 _potionPickerOpen = false;
             }
@@ -351,7 +371,7 @@ namespace Client.Main.Controls.UI.Game.Hud
                 {
                     if (_potionPickerItemRects[i].Contains(mousePos.X, mousePos.Y))
                     {
-                        _hoveredPotionCandidate = i;
+                        _hoveredPotionCandidate = _pickerOffset + i;
                         return;
                     }
                 }
@@ -368,7 +388,7 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             for (int i = 0; i < _btnRects.Length; i++)
             {
-                if (_btnRects[i].Contains(mousePos.X, mousePos.Y))
+                if (MenuButtonBounds(i).Contains(mousePos))
                 {
                     _hoveredButton = i;
                     break;
@@ -376,42 +396,54 @@ namespace Client.Main.Controls.UI.Game.Hud
             }
         }
 
-        private void HandlePotionPickerClick()
+        private Rectangle PickerTab(int i) =>
+            new(_potionPickerRect.X + 6 + i * 70, _potionPickerRect.Y + 4, 66, 36);
+
+        private Rectangle PickerClose => new(_potionPickerRect.Right - 42, _potionPickerRect.Y + 4, 36, 36);
+
+        private void HandlePotionPickerClick(in OrnatePointer pointer)
         {
-            if (!_potionPickerOpen)
-                return;
-
-            var mouse = MuGame.Instance.UiMouseState;
-            var prevMouse = MuGame.Instance.PrevUiMouseState;
-
-            bool leftJustPressed = mouse.LeftButton == ButtonState.Pressed
-                && prevMouse.LeftButton == ButtonState.Released;
-
-            if (!leftJustPressed)
-                return;
-
-            // Check if clicked on a picker item
-            for (int i = 0; i < _potionPickerItemRects.Length; i++)
+            var p = PointerForHitTest(pointer.Position);
+            if (_pickerScroll.Update(pointer, _potionPickerRect.Contains(p) && p.Y >= _potionPickerRect.Top + 44,
+                PickerRowHeight, out int steps))
             {
-                if (_potionPickerItemRects[i].Contains(mouse.X, mouse.Y))
-                {
-                    if (i < _potionCandidates.Count && _potionPickerSlot >= 0 && _potionPickerSlot < PotionSlotCount)
-                    {
-                        var candidate = _potionCandidates[i];
-                        _potionAssignments[_potionPickerSlot] = (candidate.Group, candidate.Id);
-                        PersistQuickSlots();
-                        SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
-                    }
-                    _potionPickerOpen = false;
-                    return;
-                }
+                _pickerClicks.Reset();
+                ScrollPicker(steps);
+                return;
             }
 
-            // Click outside picker → close
-            if (!_potionPickerRect.Contains(mouse.X, mouse.Y))
+            int hit = _hoveredPotionCandidate + 1;
+            for (int i = 0; i < PotionSlotCount; i++)
+                if (PickerTab(i).Contains(p)) hit = 1001 + i;
+            if (PickerClose.Contains(p)) hit = 1000;
+
+            int click = _pickerClicks.Update(hit, pointer);
+            if (click == ClickTracker.None) return;
+            if (click > 1000)
             {
-                _potionPickerOpen = false;
+                _potionPickerSlot = click - 1001;
+                return;
             }
+            if (click <= _potionCandidates.Count)
+            {
+                var candidate = _potionCandidates[click - 1];
+                SetItemAssignmentAt(_potionPickerSlot, (candidate.Group, candidate.Id));
+                SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
+            }
+            _potionPickerOpen = false;
+        }
+
+        private void ScrollPicker(int steps)
+        {
+            _pickerOffset = Math.Clamp(_pickerOffset + steps, 0,
+                Math.Max(0, _potionCandidates.Count - _potionPickerItemRects.Length));
+        }
+
+        public override bool ProcessMouseScroll(int scrollDelta)
+        {
+            if (!_potionPickerOpen || !_potionPickerRect.Contains(MuGame.Instance.UiMouseState.Position)) return false;
+            ScrollPicker(-Math.Sign(scrollDelta));
+            return true;
         }
 
         private void EnsurePotionIconsCached()
@@ -431,8 +463,9 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             if (_potionPickerOpen)
             {
-                foreach (var candidate in _potionCandidates)
+                for (int i = 0; i < _potionPickerItemRects.Length; i++)
                 {
+                    var candidate = _potionCandidates[_pickerOffset + i];
                     var def = ItemDatabase.GetItemDefinition(candidate.Group, (short)candidate.Id);
                     if (def?.TexturePath != null && def.TexturePath.EndsWith(".bmd", StringComparison.OrdinalIgnoreCase))
                     {
@@ -464,6 +497,10 @@ namespace Client.Main.Controls.UI.Game.Hud
                     return SlotKeyLabels[i];
             return null;
         }
+
+        internal void BeginActiveSkillAssignment() => BeginSkillAssignment(_activeSkillSlot - PotionSlotCount);
+
+        internal void BeginPotionAssignment() => OpenPotionPicker(0);
 
         /// <summary>
         /// Opens the shared skill picker for a zero-based combat hotbar slot.
@@ -604,6 +641,12 @@ namespace Client.Main.Controls.UI.Game.Hud
             PersistQuickSlots();
         }
 
+        internal void ApplyItemAssignments((byte Group, int Id)?[] assignments)
+        {
+            Array.Copy(assignments, _potionAssignments, _potionAssignments.Length);
+            PersistQuickSlots();
+        }
+
         public IReadOnlyList<(byte Group, int Id, string Name, string? TexturePath, int Count)> GetConsumableCandidates()
         {
             EnsureConsumableCandidates();
@@ -644,14 +687,15 @@ namespace Client.Main.Controls.UI.Game.Hud
             if (_potionPickerOpen)
             {
                 _potionPickerOpen = _potionCandidates.Count > 0;
-                if (_potionPickerOpen && _potionPickerItemRects.Length != _potionCandidates.Count)
+                _pickerClicks.Reset();
+                if (_potionPickerOpen)
                     LayoutPotionPicker();
             }
         }
 
         private void RestoreQuickSlotsIfNeeded()
         {
-            if (_quickSlotsRestored)
+            if (_quickSlotsRestored && (_pendingSkillSlots == null || !_state.GetSkills().Any()))
                 return;
 
             string? characterName = GetPersistentCharacterName();
@@ -659,10 +703,8 @@ namespace Client.Main.Controls.UI.Game.Hud
                 return;
 
             var learnedSkills = _state.GetSkills().ToDictionary(skill => skill.SkillId);
-            if (learnedSkills.Count == 0)
-                return;
-
             _restoredFromLocal = MuGame.TryLoadQuickSlotAssignments(characterName, out int activeSkillSlot, out ushort?[] savedSkillSlots, out (byte Group, int Id)?[] savedPotionSlots);
+            _pendingSkillSlots = learnedSkills.Count == 0 ? savedSkillSlots : null;
             if (_restoredFromLocal)
             {
                 for (int i = PotionSlotCount; i < Math.Min(SlotCount, savedSkillSlots.Length); i++)
@@ -690,12 +732,15 @@ namespace Client.Main.Controls.UI.Game.Hud
                 ApplyServerKeyConfiguration(serverConfig, learnedSkills);
             }
 
+            _quickSlotsRestored = true;
+            if (_pendingSkillSlots != null)
+                return;
+
             for (int i = 0; i < _imprintSets[1].Length && i < _hotbarSkills.Length; i++)
                 _imprintSets[1][i] = _slotSkills[PotionSlotCount + i]?.SkillId;
             SyncHotbarSkills();
 
             EnsureActiveSkillSelection(learnedSkills.Values.FirstOrDefault());
-            _quickSlotsRestored = true;
         }
 
         private bool _restoredFromLocal;
@@ -709,6 +754,8 @@ namespace Client.Main.Controls.UI.Game.Hud
             for (int i = 0; i < KeyConfiguration.SkillHotkeyCount && PotionSlotCount + i < SlotCount; i++)
             {
                 ushort skillId = config.SkillHotkeys[i];
+                if (_pendingSkillSlots != null)
+                    _pendingSkillSlots[PotionSlotCount + i] = skillId == KeyConfiguration.EmptySkill ? null : skillId;
                 if (skillId != KeyConfiguration.EmptySkill && learnedSkills.TryGetValue(skillId, out var skill))
                     _slotSkills[PotionSlotCount + i] = skill;
             }
@@ -729,6 +776,8 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             var learnedSkills = _state.GetSkills().ToDictionary(skill => skill.SkillId);
             ApplyServerKeyConfiguration(config, learnedSkills);
+            if (_pendingSkillSlots != null)
+                return;
             for (int i = 0; i < _imprintSets[1].Length && i < _hotbarSkills.Length; i++)
                 _imprintSets[1][i] = _slotSkills[PotionSlotCount + i]?.SkillId;
             SyncHotbarSkills();
@@ -736,7 +785,7 @@ namespace Client.Main.Controls.UI.Game.Hud
         }
 
         /// <summary>Saves the hotkeys on the server too, like SaveOptions in the original client.</summary>
-        private void SaveKeyConfigurationOnServer()
+        private void SaveKeyConfigurationOnServer(ushort?[] skillIds)
         {
             var config = new KeyConfiguration();
             if (_state.ServerKeyConfiguration is { } previous)
@@ -746,9 +795,13 @@ namespace Client.Main.Controls.UI.Game.Hud
             }
 
             for (int i = 0; i < KeyConfiguration.SkillHotkeyCount && PotionSlotCount + i < SlotCount; i++)
-                config.SkillHotkeys[i] = _slotSkills[PotionSlotCount + i]?.SkillId ?? KeyConfiguration.EmptySkill;
+                config.SkillHotkeys[i] = skillIds[PotionSlotCount + i] ?? KeyConfiguration.EmptySkill;
             for (int i = 0; i < 4 && i < ItemHotbarSlotCount; i++)
+            {
                 config.PotionHotkeys[i] = _potionAssignments[i] is { Group: 14 } potion && potion.Id is >= 0 and < 0xFF ? (byte)potion.Id : (byte)0xFF;
+                if (_state.ServerKeyConfiguration is { } saved && saved.PotionHotkeys[i] == config.PotionHotkeys[i])
+                    config.PotionLevels[i] = saved.PotionLevels[i];
+            }
 
             var bytes = config.ToBytes();
             if (_state.ServerKeyConfiguration != null && bytes.AsSpan().SequenceEqual(_state.ServerKeyConfiguration.ToBytes()))
@@ -792,15 +845,16 @@ namespace Client.Main.Controls.UI.Game.Hud
             if (string.IsNullOrWhiteSpace(characterName))
                 return;
 
-            ushort?[] skillIds = new ushort?[SlotCount];
-            for (int i = PotionSlotCount; i < SlotCount; i++)
+            ushort?[] skillIds = _pendingSkillSlots ?? new ushort?[SlotCount];
+            if (_pendingSkillSlots == null)
             {
-                skillIds[i] = _slotSkills[i]?.SkillId;
+                for (int i = PotionSlotCount; i < SlotCount; i++)
+                    skillIds[i] = _slotSkills[i]?.SkillId;
             }
 
             MuGame.PersistQuickSlotAssignments(characterName, _activeSkillSlot, skillIds, _potionAssignments);
             _restoredFromLocal = true;
-            SaveKeyConfigurationOnServer();
+            SaveKeyConfigurationOnServer(skillIds);
         }
 
         private string? GetPersistentCharacterName()
@@ -821,8 +875,11 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             switch (index)
             {
-                case 0: gs.PauseMenu.Visible = !gs.PauseMenu.Visible; break;
-                case 1: ToggleWindow<Character.CharacterInfoWindowControl>(gs); break;
+                case 0: gs.PauseMenu.OpenMenu(); break;
+                case 1:
+                    if (gs.CharacterWindow.Visible) gs.CharacterWindow.HideWindow();
+                    else gs.CharacterWindow.ShowWindow();
+                    break;
                 case 2:
                     if (gs.InventoryControl != null)
                     {
@@ -836,22 +893,9 @@ namespace Client.Main.Controls.UI.Game.Hud
                         }
                     }
                     break;
-                case 3: ToggleWindow<Party.PartyPanelControl>(gs); break;
+                case 3: gs.TogglePartyPanel(); break;
                 case 4: gs.GuildInfo?.Toggle(); break;
                 case 5: gs.FriendList?.Toggle(); break;
-            }
-        }
-
-        private static void ToggleWindow<T>(Scenes.GameScene gs) where T : GameControl
-        {
-            var controls = gs.Controls.GetSnapshotArray();
-            for (int i = 0; i < controls.Length; i++)
-            {
-                if (controls[i] is T ctrl)
-                {
-                    ctrl.Visible = !ctrl.Visible;
-                    return;
-                }
             }
         }
 
@@ -1135,10 +1179,14 @@ namespace Client.Main.Controls.UI.Game.Hud
             if (_potionCandidates.Count == 0)
             {
                 _potionPickerOpen = false;
+                RequestDialog.ShowInfo("No usable potions or consumables in your inventory.");
                 return;
             }
 
+            _pickerClicks.Reset();
+            _pickerOffset = 0;
             _potionPickerOpen = true;
+            BringToFront();
             LayoutPotionPicker();
         }
 
@@ -1153,7 +1201,8 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             foreach (var kvp in items)
             {
-                if (kvp.Key < 12) continue; // skip equipment slots
+                if (kvp.Key < InventoryControl.InventorySlotOffsetConstant || kvp.Key >= PlayerShopUi.FirstShopSlot)
+                    continue;
 
                 var def = ItemDatabase.GetItemDefinition(kvp.Value);
                 if (def == null)
@@ -1194,28 +1243,21 @@ namespace Client.Main.Controls.UI.Game.Hud
             if (_potionPickerSlot < 0 || _potionPickerSlot >= _slotRects.Length || _potionCandidates.Count == 0)
                 return;
 
-            int itemH = 28;
-            int padX = 6;
-            int padY = 4;
-            int pickerW = 180;
-            int pickerH = padY * 2 + _potionCandidates.Count * itemH;
-
+            const int pickerW = 268;
             var slotRect = _slotRects[_potionPickerSlot];
-            int pickerX = slotRect.X + (slotRect.Width - pickerW) / 2;
-            int pickerY = slotRect.Y - pickerH - 4;
-
-            // Clamp to screen
-            pickerX = Math.Clamp(pickerX, 2, _lastVirtualSize.X - pickerW - 2);
-            pickerY = Math.Max(2, pickerY);
-
+            int maxRows = Math.Max(1, (slotRect.Top - 60) / PickerRowHeight);
+            int visible = Math.Min(maxRows, _potionCandidates.Count);
+            int pickerH = 48 + visible * PickerRowHeight;
+            int pickerX = Math.Clamp(slotRect.Center.X - pickerW / 2, 2, Math.Max(2, _lastVirtualSize.X - pickerW - 2));
+            int pickerY = Math.Max(2, slotRect.Y - pickerH - 6);
             _potionPickerRect = new Rectangle(pickerX, pickerY, pickerW, pickerH);
-
-            _potionPickerItemRects = new Rectangle[_potionCandidates.Count];
-            for (int i = 0; i < _potionCandidates.Count; i++)
+            if (_potionPickerItemRects.Length != visible)
+                _potionPickerItemRects = new Rectangle[visible];
+            ScrollPicker(0);
+            for (int i = 0; i < visible; i++)
             {
                 _potionPickerItemRects[i] = new Rectangle(
-                    pickerX + padX, pickerY + padY + i * itemH,
-                    pickerW - padX * 2, itemH);
+                    pickerX + 6, pickerY + 44 + i * PickerRowHeight, pickerW - 20, PickerRowHeight);
             }
         }
 
@@ -1235,11 +1277,18 @@ namespace Client.Main.Controls.UI.Game.Hud
             sb.Draw(pixel, new Rectangle(inner.X + 2, inner.Y, Math.Max(1, inner.Width - 4), 1),
                 ModernHudTheme.Accent * 0.5f);
 
-            for (int i = 0; i < _potionCandidates.Count; i++)
+            for (int i = 0; i < PotionSlotCount; i++)
+                PlayerShopUi.DrawButton(sb, PickerTab(i), SlotKeyLabels[i], _pickerClicks.IsHover(1001 + i), true,
+                    i == _potionPickerSlot ? ModernHudTheme.Success : ModernHudTheme.Accent, Alpha);
+            OrnateWidgets.CloseButton(sb, PickerClose, _pickerClicks.IsHover(1000), Alpha);
+            OrnateWidgets.Scrollbar(sb, new Rectangle(inner.Right - 9, inner.Y + 44, 5, inner.Height - 48),
+                _pickerOffset, _potionPickerItemRects.Length, _potionCandidates.Count, Alpha);
+
+            for (int i = 0; i < _potionPickerItemRects.Length; i++)
             {
-                var candidate = _potionCandidates[i];
+                var candidate = _potionCandidates[_pickerOffset + i];
                 var rect = _potionPickerItemRects[i];
-                bool hovered = i == _hoveredPotionCandidate;
+                bool hovered = _pickerOffset + i == _hoveredPotionCandidate;
 
                 if (hovered)
                 {
@@ -1264,26 +1313,13 @@ namespace Client.Main.Controls.UI.Game.Hud
                 }
 
                 // Name text
-                if (_font != null)
-                {
-                    float nameScale = 0.36f;
-                    string displayName = candidate.Name;
-                    float nameX = iconRect.Right + 5;
-                    float nameY = rect.Y + (rect.Height - _font.MeasureString(displayName).Y * nameScale) / 2f;
-
-                    Color nameColor = hovered ? ModernHudTheme.TextGold : ModernHudTheme.TextWhite;
-                    DrawTextWithShadow(sb, displayName, new Vector2(nameX, nameY), nameColor, nameScale);
-
-                    // Count (right-aligned)
-                    string countText = $"x{candidate.Count}";
-                    var countSize = _font.MeasureString(countText) * nameScale;
-                    float countX = rect.Right - countSize.X - 2;
-                    float countY = nameY;
-                    DrawTextWithShadow(sb, countText, new Vector2(countX, countY), ModernHudTheme.TextGray, nameScale);
-                }
+                var label = new Rectangle(iconRect.Right + 6, rect.Y, rect.Right - iconRect.Right - 56, rect.Height);
+                OrnateDraw.TextLeft(sb, candidate.Name, label, OrnateDraw.FitSize(candidate.Name, 14f, label.Width),
+                    hovered ? ModernHudTheme.TextGold : ModernHudTheme.TextWhite, Alpha);
+                OrnateDraw.TextRight(sb, $"x{candidate.Count}", rect, 13f, ModernHudTheme.TextGray, Alpha);
 
                 // Separator line
-                if (i < _potionCandidates.Count - 1)
+                if (i < _potionPickerItemRects.Length - 1)
                 {
                     sb.Draw(pixel, new Rectangle(rect.X, rect.Bottom, rect.Width, 1),
                         ModernHudTheme.BorderInner * 0.15f);
@@ -1351,9 +1387,9 @@ namespace Client.Main.Controls.UI.Game.Hud
             }
         }
 
-        private void ConsumePotionInSlot(int slotIndex)
+        internal void ConsumePotionInSlot(int slotIndex)
         {
-            if (slotIndex < 0 || slotIndex >= PotionSlotCount)
+            if (slotIndex < 0 || slotIndex >= _potionAssignments.Length)
                 return;
 
             var assignment = _potionAssignments[slotIndex];
@@ -1367,7 +1403,8 @@ namespace Client.Main.Controls.UI.Game.Hud
 
             foreach (var kvp in items)
             {
-                if (kvp.Key < 12) continue;
+                if (kvp.Key < InventoryControl.InventorySlotOffsetConstant || kvp.Key >= PlayerShopUi.FirstShopSlot)
+                    continue;
 
                 var def = ItemDatabase.GetItemDefinition(kvp.Value);
                 if (def != null && def.Group == group && def.Id == id)

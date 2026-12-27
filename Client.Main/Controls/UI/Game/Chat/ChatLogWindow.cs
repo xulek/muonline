@@ -335,6 +335,11 @@ namespace Client.Main.Controls.UI
 
         // --- Update and Draw ---
 
+        private readonly RowDragScroll _swipe = new();
+
+        internal override bool ContainsUiPoint(Point point) =>
+            base.ContainsUiPoint(point) || (_showFrame && _resizeHandleArea.Contains(point));
+
         public override void Update(GameTime gameTime)
         {
             if (Status != GameControlStatus.Ready || !Visible || _font == null) return;
@@ -346,27 +351,21 @@ namespace Client.Main.Controls.UI
 
             _hoveredMessageGlobalIndex = -1; // Reset hover state
 
-            bool mouseInInteractableArea =
-                (!IsSeason6 && DisplayRectangle.Contains(mouse.Position)) ||
-                (_showFrame && (DisplayRectangle.Contains(mouse.Position) || _resizeHandleArea.Contains(mouse.Position)));
+            bool mouseInInteractableArea = Interactive && IsMouseOver;
+            var pointer = Ornate.OrnatePointer.Capture();
+            if (_swipe.Update(pointer, mouseInInteractableArea && !_resizeHandleArea.Contains(mouse.Position)
+                && !_scrollBarArea.Contains(mouse.Position), Math.Max(1, (int)_lineHeight), out int steps))
+            {
+                _scrollOffset -= steps;
+                ClampScrollOffset();
+                UpdateScrollbar();
+                Scene?.SetMouseInputConsumed();
+                return;
+            }
 
             // --- Mouse Input Handling ---
             if (mouseInInteractableArea || _isDraggingScrollbar || _isDraggingResize)
             {
-                // Mouse wheel (only in main window)
-                if (DisplayRectangle.Contains(mouse.Position) && mouse.ScrollWheelValue != prevMouse.ScrollWheelValue)
-                {
-                    int wheelDelta = mouse.ScrollWheelValue - prevMouse.ScrollWheelValue; // positive when wheel up
-                    int lines = wheelDelta / SCROLL_WHEEL_STEP;
-                    if (lines == 0)
-                        lines = Math.Sign(wheelDelta); // at least one line
-
-                    _scrollOffset += lines; // positive -> scroll up (older messages)
-                    ClampScrollOffset();
-                    UpdateScrollbar();
-                    Scene?.SetMouseInputConsumed(); // prevent world zoom while scrolling chat
-                }
-
                 // Frame interactions (only when visible)
                 if (_showFrame)
                 {
@@ -959,35 +958,12 @@ namespace Client.Main.Controls.UI
         {
             if (!Visible || !IsMouseOver) return false; // not handled if not visible or mouse not over
 
-            // Check if mouse is over the scrollbar area (not a separate _scrollBar control, but the area/logic is internal)
-            if (_showFrame && !_scrollBarArea.IsEmpty && _scrollBarArea.Contains(MuGame.Instance.UiMouseState.Position))
-            {
-                int lines = scrollDelta / SCROLL_WHEEL_STEP;
-                if (lines == 0)
-                    lines = Math.Sign(scrollDelta);
-                // If the thumb is hovered, treat as handled (simulate scrollbar logic)
-                if (!_scrollThumbArea.IsEmpty && _scrollThumbArea.Contains(MuGame.Instance.UiMouseState.Position))
-                {
-                    // Simulate thumb scroll: scroll by one line per wheel event
-                    _scrollOffset += lines; // one line per wheel step
-                    ClampScrollOffset();
-                    UpdateScrollbar();
-                    return true;
-                }
-                // If over the scrollbar but not the thumb, still treat as handled
-                _scrollOffset += lines; // one line per wheel step
-                ClampScrollOffset();
-                UpdateScrollbar();
-                return true;
-            }
-            // Not over scrollbar, process for main content
-            int linesOutside = scrollDelta / SCROLL_WHEEL_STEP;
-            if (linesOutside == 0)
-                linesOutside = Math.Sign(scrollDelta);
-            _scrollOffset += linesOutside; // Wheel delta positive = scroll up (older messages)
+            // BaseScene dispatches the wheel once to the topmost control.
+            int lines = scrollDelta / SCROLL_WHEEL_STEP;
+            _scrollOffset += lines == 0 ? Math.Sign(scrollDelta) : lines;
             ClampScrollOffset();
             UpdateScrollbar();
-            return true; // scroll handled
+            return true;
         }
     }
 }

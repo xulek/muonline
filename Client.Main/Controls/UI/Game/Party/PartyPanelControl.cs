@@ -18,6 +18,14 @@ namespace Client.Main.Controls.UI.Game.Party
         private CharacterState _characterState;
 
         private double _timeSinceLastUpdate = 0; // Timer
+        private bool _hiddenByPlayer;
+
+        internal void TogglePanel()
+        {
+            _hiddenByPlayer = Visible;
+            Visible = !_hiddenByPlayer;
+            if (Visible) BringToFront();
+        }
 
         private bool IsSeason6 => UiThemeManager.CurrentId == UiThemeId.Season6;
 
@@ -25,7 +33,6 @@ namespace Client.Main.Controls.UI.Game.Party
         {
             _logger = MuGame.AppLoggerFactory.CreateLogger<PartyPanelControl>();
             Align = ControlAlign.Top | ControlAlign.Left;
-            Margin = new Margin { Top = 10, Left = 10 };
             Visible = false;
             ApplyThemeLayout();
         }
@@ -43,7 +50,7 @@ namespace Client.Main.Controls.UI.Game.Party
         {
             Margin = IsSeason6
                 ? new Margin { Top = 62, Left = 16 }
-                : new Margin { Top = 10, Left = 10 };
+                : new Margin { Top = 58, Left = 12 };
         }
 
         public override async Task Load()
@@ -77,13 +84,13 @@ namespace Client.Main.Controls.UI.Game.Party
 
             if (members.Count <= 1)
             {
+                _hiddenByPlayer = false;
                 Visible = false;
                 _logger.LogDebug("Party empty, hiding panel.");
                 return;
             }
 
-            Visible = true;
-            _logger.LogDebug("Party not empty, showing panel.");
+            Visible = !_hiddenByPlayer;
             int currentY = 0;
             int row = 0;
             // OpenMU places the party master in slot zero, including after a transfer.

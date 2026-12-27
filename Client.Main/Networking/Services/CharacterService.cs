@@ -1684,6 +1684,15 @@ namespace Client.Main.Networking.Services
                 return QuestCompletionRequest.Length;
             });
 
+        // MasterSkillLevelUpdate supplies the authoritative level and remaining points.
+        public Task<bool> SendAddMasterSkillPointRequestAsync(ushort skillId)
+            => SendSimplePacketAsync($"AddMasterSkillPoint {skillId}", () =>
+            {
+                var packet = new AddMasterSkillPoint(GetClearedPacketMemory(AddMasterSkillPoint.Length));
+                packet.SkillId = skillId;
+                return AddMasterSkillPoint.Length;
+            });
+
         /// <summary>ActiveQuestListRequest (F6 1A): OpenMU answers with QuestStateList (F6 1A).</summary>
         public Task<bool> SendActiveQuestListRequestAsync()
             => SendSimplePacketAsync("ActiveQuestListRequest (F6 1A)", () =>

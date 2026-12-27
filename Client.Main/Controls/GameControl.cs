@@ -285,6 +285,9 @@ namespace Client.Main.Controls
         protected virtual MouseState PreviousMouseState => MuGame.Instance.PrevMouseState;
 
         // Public Methods
+        // Transparent HUD gaps and popup lists need the same hit area in the scene and in the control.
+        internal virtual bool ContainsUiPoint(Point point) => DisplayRectangle.Contains(point);
+
         public virtual bool OnClick()
         {
             // Focus this control when clicked, if it's interactive.
@@ -388,10 +391,7 @@ namespace Client.Main.Controls
             else
             {
                 var mouse = CurrentMouseState;
-                Rectangle rectangle = DisplayRectangle;
-                Point mousePosition = mouse.Position;
-                IsMouseOver = mousePosition.X >= rectangle.Left && mousePosition.X <= rectangle.Right &&
-                              mousePosition.Y >= rectangle.Top && mousePosition.Y <= rectangle.Bottom;
+                IsMouseOver = ContainsUiPoint(mouse.Position);
 
                 // A window lying on top owns the pointer: controls underneath it are not "under the mouse", so they
                 // neither hover nor take clicks meant for the window above.
