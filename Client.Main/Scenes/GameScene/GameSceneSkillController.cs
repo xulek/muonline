@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using Client.Data.ATT;
 using Client.Main.Controls;
 using Client.Main.Controls.UI.Game;
@@ -42,11 +41,11 @@ namespace Client.Main.Scenes
         private Core.Client.SkillEntryState _pendingSkill;
         private ushort _pendingSkillTargetId;
         private Vector2 _pendingSkillTargetLocation;
+        private uint _pendingMoveVersion;
         private bool _pendingSkillHasLocation;
         private uint _pendingSkillRange;
         private bool _pendingSkillIsArea;
-        private bool _pendingSkillTargetIsPlayer;
-        private readonly Dictionary<ushort, double> _nextSkillAllowedMs = new();
+        private WalkerObject _pendingSkillTarget;
         private byte _nextAreaSkillAnimationCounter;
         private bool _novaCharging;
 
@@ -151,6 +150,14 @@ namespace Client.Main.Scenes
             if (terrainFlags.HasFlag(TWFlags.SafeZone))
             {
                 _logger?.LogDebug("Cannot use skill in SafeZone");
+                _scene.SetMouseInputConsumed();
+                return;
+            }
+
+            // A held button can retry a failed path, but must not restart an active approach.
+            if (!rightJustPressed && _pendingSkill?.SkillId == skill.SkillId && hero.MovementIntent &&
+                CanContinueApproach(hero, _pendingMoveVersion) && IsSameApproachTarget(skill.SkillId, walkableForSkills))
+            {
                 _scene.SetMouseInputConsumed();
                 return;
             }
@@ -383,10 +390,10 @@ namespace Client.Main.Scenes
             if (hero.IsAttackOrSkillAnimationPlaying())
                 return;
 
-            if (!TryConsumeSkillDelay(NovaSkillId))
+            if (!HasResourcesForNovaStart())
                 return;
 
-            if (!HasResourcesForNovaStart())
+            if (!TryConsumeSkillDelay(NovaSkillId))
                 return;
 
             _novaCharging = true;
@@ -570,6 +577,19 @@ namespace Client.Main.Scenes
             return allowedRange == 0 || Vector2.Distance(hero.Location, targetLocation) <= allowedRange;
         }
 
+        private bool IsSameApproachTarget(ushort skillId, WalkableWorldControl world)
+        {
+            var target = IsElfSupportSkill(skillId) || skillId == SoulBarrierSkillId
+                ? _scene.MouseHoverObject as PlayerObject
+                : GetHoveredSkillTarget();
+
+            if (_pendingSkillHasLocation)
+                return target == null && _pendingSkillTargetLocation == new Vector2(world.MouseTileX, world.MouseTileY);
+
+            return target != null && ReferenceEquals(target, _pendingSkillTarget) && target.NetworkId == _pendingSkillTargetId &&
+                   target.Location == _pendingSkillTargetLocation;
+        }
+
         private void QueueSkillCast(Core.Client.SkillEntryState skill, WalkerObject target, uint allowedRange, bool isAreaSkill)
         {
             var hero = _scene.Hero;
@@ -580,15 +600,19 @@ namespace Client.Main.Scenes
             _pendingSkillTargetId = target.NetworkId;
             _pendingSkillRange = allowedRange;
             _pendingSkillIsArea = isAreaSkill;
-            _pendingSkillTargetIsPlayer = target is PlayerObject;
+            _pendingSkillTarget = target;
 
             MoveHeroTowardsTarget(target.Location, force: true);
         }
 
+        // Arrival clears MovementIntent but preserves the request. A stop, respawn or new order invalidates it.
+        private static bool CanContinueApproach(PlayerObject hero, uint requestVersion) =>
+            hero != null && !hero.IsDead && hero.MoveRequestVersion == requestVersion;
+
         private void UpdatePendingSkill()
         {
             var hero = _scene.Hero;
-            if (_pendingSkill == null || hero == null || hero.IsDead)
+            if (_pendingSkill == null || !CanContinueApproach(hero, _pendingMoveVersion))
             {
                 ClearPendingSkill();
                 return;
@@ -647,15 +671,16 @@ namespace Client.Main.Scenes
                 return;
             }
 
-            if (!walkableWorld.WalkerObjectsById.TryGetValue(_pendingSkillTargetId, out var walker))
+            if (!walkableWorld.TryGetWalkerById(_pendingSkillTargetId, out var walker) ||
+                !ReferenceEquals(walker, _pendingSkillTarget))
             {
                 ClearPendingSkill();
                 return;
             }
 
-            if (_pendingSkillTargetIsPlayer)
+            if (walker is PlayerObject targetPlayer)
             {
-                if (walker is not PlayerObject targetPlayer || targetPlayer.IsDead || !CanUseSkillOnPlayer(_pendingSkill.SkillId, targetPlayer))
+                if (targetPlayer.IsDead || !CanUseSkillOnPlayer(_pendingSkill.SkillId, targetPlayer))
                 {
                     ClearPendingSkill();
                     return;
@@ -698,13 +723,17 @@ namespace Client.Main.Scenes
 
         private void ClearPendingSkill()
         {
+            if (_pendingSkill != null)
+                _scene.Hero?.CancelApproach(_pendingMoveVersion);
+
             _pendingSkill = null;
+            _pendingMoveVersion = 0;
             _pendingSkillTargetId = 0;
             _pendingSkillTargetLocation = Vector2.Zero;
             _pendingSkillHasLocation = false;
             _pendingSkillRange = 0;
             _pendingSkillIsArea = false;
-            _pendingSkillTargetIsPlayer = false;
+            _pendingSkillTarget = null;
         }
 
         private void MoveHeroTowardsTarget(Vector2 targetLocation, bool force)
@@ -717,7 +746,17 @@ namespace Client.Main.Scenes
                 return;
 
             bool usePathfinding = !hero.IsAttackOrSkillAnimationPlaying();
+            uint previousVersion = hero.MoveRequestVersion;
             hero.MoveTo(targetLocation, sendToServer: true, usePathfinding: usePathfinding);
+            if (hero.MoveRequestVersion == previousVersion || !hero.MovementIntent)
+            {
+                // A rejected move (e.g. during teleport) cannot own a pending cast.
+                ClearPendingSkill();
+                return;
+            }
+
+            _pendingSkillTargetLocation = targetLocation;
+            _pendingMoveVersion = hero.MoveRequestVersion;
         }
 
         private bool UseSkillOnTarget(Core.Client.SkillEntryState skill, MonsterObject target)
@@ -1037,7 +1076,7 @@ namespace Client.Main.Scenes
                 TargetPosition = targetPosition,
                 World = world
             };
-            if (!Objects.Effects.Skills.SkillVisualEffectRegistry.SpawnInWorld(skillId, context, world, out WorldObject? effect) ||
+            if (!Objects.Effects.Skills.SkillVisualEffectRegistry.SpawnInWorld(skillId, context, world, out var effect) ||
                 effect == null)
                 return;
 
@@ -1079,7 +1118,7 @@ namespace Client.Main.Scenes
             _pendingSkillHasLocation = true;
             _pendingSkillRange = allowedRange;
             _pendingSkillIsArea = true;
-            _pendingSkillTargetIsPlayer = false;
+            _pendingSkillTarget = null;
 
             MoveHeroTowardsTarget(targetLocation, force: true);
         }
@@ -1087,9 +1126,6 @@ namespace Client.Main.Scenes
         private bool TryBeginSkillCast(Core.Client.SkillEntryState skill, PlayerObject hero)
         {
             if (hero.IsAttackOrSkillAnimationPlaying())
-                return false;
-
-            if (!TryConsumeSkillDelay(skill.SkillId))
                 return false;
 
             // Check player resources and stat requirements (mirrors SourceMain CSkillManager checks)
@@ -1129,26 +1165,18 @@ namespace Client.Main.Scenes
                 isInSafeZone = flags.HasFlag(TWFlags.SafeZone);
             }
 
+            // Only a locally accepted cast starts the cooldown shown by the HUD.
+            if (!TryConsumeSkillDelay(skill.SkillId))
+                return false;
+
             var action = hero.GetSkillAction(skill.SkillId, isInSafeZone);
             hero.PlayAction((ushort)action);
             hero.TriggerVehicleSkillAnimation();
             return true;
         }
 
-        private bool TryConsumeSkillDelay(ushort skillId)
-        {
-            double now = GetNowMs();
-            if (!Core.Client.SkillCooldownTracker.TryConsume(skillId, now))
-                return false;
-
-            // Mirror to local tracking for backward compat
-            int delayMs = SkillDatabase.GetSkillCooldown(skillId);
-            if (delayMs <= 0)
-                return true;
-
-            _nextSkillAllowedMs[skillId] = now + delayMs;
-            return true;
-        }
+        private static bool TryConsumeSkillDelay(ushort skillId) =>
+            Core.Client.SkillCooldownTracker.TryConsume(skillId, GetNowMs());
 
         private static double GetNowMs()
         {

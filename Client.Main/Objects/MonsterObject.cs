@@ -126,6 +126,39 @@ namespace Client.Main.Objects
         /// </summary>
         public bool IsDead => _isFading;
 
+        private bool AdvanceDeathTimer(GameTime gameTime)
+        {
+            _fadeTimer += (float)gameTime.ElapsedGameTime.TotalSeconds;
+            if (_fadeTimer < _fadeDuration)
+                return false;
+
+            _isFading = false;
+            World?.RemoveObject(this);
+            Dispose();
+            return true;
+        }
+
+        private void StopWalkAnimation()
+        {
+            if (CurrentAction == (int)MonsterActionType.Walk ||
+                CurrentAction == (int)MonsterActionType.Run)
+                PlayAction((byte)MonsterActionType.Stop1);
+        }
+
+        internal override void UpdateOutsideView(GameTime gameTime)
+        {
+            if (_isFading)
+            {
+                AdvanceDeathTimer(gameTime);
+                return;
+            }
+
+            bool wasMoving = IsMoving;
+            base.UpdateOutsideView(gameTime);
+            if (wasMoving && !IsMoving && !IsOneShotPlaying)
+                StopWalkAnimation();
+        }
+
         // --- Public Methods ---
         public override void Update(GameTime gameTime)
         {
@@ -134,7 +167,9 @@ namespace Client.Main.Objects
             // Apply fading BEFORE base.Update so buffers/shaders see updated alpha/color this frame
             if (_isFading)
             {
-                _fadeTimer += (float)gameTime.ElapsedGameTime.TotalSeconds;
+                if (AdvanceDeathTimer(gameTime))
+                    return;
+
                 float p = MathHelper.Clamp(_fadeTimer / _fadeDuration, 0f, 1f);
 
                 // Smooth fade (ease-out)
@@ -155,14 +190,6 @@ namespace Client.Main.Objects
                 float sinkEase = sinkP * sinkP;
                 float newZ = MathHelper.Lerp(_startZ, targetZ, sinkEase);
                 Position = new Vector3(Position.X, Position.Y, newZ);
-
-                if (p >= 1f)
-                {
-                    _isFading = false;
-                    World?.RemoveObject(this);
-                    Dispose();
-                    return;
-                }
             }
 
             bool attackWasPlaying = _attackSource != AttackSource.None && CurrentAction == (int)_attackAction;
@@ -173,12 +200,7 @@ namespace Client.Main.Objects
             // If the monster just stopped moving
             if (wasMoving && !IsMoving && !IsOneShotPlaying)
             {
-                // Transition to idle animation if appropriate
-                if (CurrentAction == (int)MonsterActionType.Walk ||
-                    CurrentAction == (int)MonsterActionType.Run)
-                {
-                    PlayAction((byte)MonsterActionType.Stop1);
-                }
+                StopWalkAnimation();
 
                 // Play idle sound once
                 if (CurrentAction == (int)MonsterActionType.Stop1 &&

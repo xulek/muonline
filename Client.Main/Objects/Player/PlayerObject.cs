@@ -104,7 +104,7 @@ namespace Client.Main.Objects.Player
 
         // Timer for footstep sound playback
         private float _footstepTimer;
-        private Objects.Effects.PlayerFootstepDustEffect? _footstepDust;
+        private Objects.Effects.PlayerFootstepDustEffect _footstepDust;
         private bool _footstepDustLoading;
 
         // Movement speed/run state (mirrors SourceMain 5.2 behavior)
@@ -123,7 +123,7 @@ namespace Client.Main.Objects.Player
 
         private const int NpcApproachSearchRadius = 6;
         private static readonly Vector2[] NpcAdjacentTiles = { Vector2.UnitX, -Vector2.UnitX, Vector2.UnitY, -Vector2.UnitY };
-        private ushort _pendingNpcNetworkId;
+        private NPCObject _pendingNpc;
         private CancellationTokenSource _npcApproachCancellation;
 
         private const byte BuffCursedTempleQuickness = 32;
@@ -3444,9 +3444,7 @@ namespace Client.Main.Objects.Player
             if (IsAttackOrSkillAnimationPlaying())
                 return;
 
-            _currentPath?.Clear();
-            _currentPath = null;
-            _movementIntent = false;
+            CancelMovement();
 
             // Rotate to face the target
             int dx = (int)(target.Location.X - Location.X);
@@ -3493,9 +3491,7 @@ namespace Client.Main.Objects.Player
             if (IsAttackOrSkillAnimationPlaying())
                 return;
 
-            _currentPath?.Clear();
-            _currentPath = null;
-            _movementIntent = false;
+            CancelMovement();
 
             int dx = (int)(target.Location.X - Location.X);
             int dy = (int)(target.Location.Y - Location.Y);
@@ -3542,15 +3538,6 @@ namespace Client.Main.Objects.Player
 
         public float GetAttackRangeTiles() => GetAttackRangeForAction(GetAttackAnimation(false));
 
-        public override void MoveTo(Vector2 targetLocation, bool sendToServer = true, bool usePathfinding = true)
-        {
-            // A direct movement request supersedes a pending NPC approach calculation.
-            if (_pendingNpcNetworkId != 0)
-                ClearPendingNpcInteraction();
-
-            base.MoveTo(targetLocation, sendToServer, usePathfinding);
-        }
-
         public bool TryQueueNpcInteraction(NPCObject npc)
         {
             if (!IsMainWalker || npc == null)
@@ -3562,13 +3549,17 @@ namespace Client.Main.Objects.Player
             if (!ReferenceEquals(npc.World, world))
                 return false;
 
-            ClearPendingNpcInteraction();
+            // Returning false makes NPCObject execute the click immediately.
+            if (!CanMove)
+                return true;
 
             float distance = Vector2.Distance(Location, npc.Location);
             if (distance <= npc.InteractionRangeTiles)
+            {
+                CancelMovement();
                 return false;
+            }
 
-            _pendingNpcNetworkId = npc.NetworkId;
             QueueMoveNearNpc(npc, world);
             return true;
         }
@@ -3578,31 +3569,31 @@ namespace Client.Main.Objects.Player
             if (npc == null)
                 return;
 
-            _movementIntent = true;
+            uint requestVersion = BeginMovement();
+            _pendingNpc = npc;
             OnPlayerMoved();
 
             Vector2 start = new((int)Location.X, (int)Location.Y);
             Vector2 npcTile = new((int)npc.Location.X, (int)npc.Location.Y);
-            ushort npcNetworkId = npc.NetworkId;
-
-            CancelPendingNpcApproach();
             var cancellation = new CancellationTokenSource();
             _npcApproachCancellation = cancellation;
             _ = ComputeNpcApproachPathAsync(
                 start,
                 npcTile,
-                npcNetworkId,
+                npc,
                 npc.InteractionRangeTiles,
                 world,
+                requestVersion,
                 cancellation);
         }
 
         private async Task ComputeNpcApproachPathAsync(
             Vector2 start,
             Vector2 npcTile,
-            ushort npcNetworkId,
+            NPCObject npc,
             float interactionRange,
             WalkableWorldControl world,
+            uint requestVersion,
             CancellationTokenSource cancellation)
         {
             CancellationToken token = cancellation.Token;
@@ -3617,12 +3608,17 @@ namespace Client.Main.Objects.Player
 
                 MuGame.ScheduleOnMainThread(() =>
                 {
-                    if (!token.IsCancellationRequested &&
-                        _pendingNpcNetworkId == npcNetworkId &&
-                        ReferenceEquals(World, world))
+                    if (token.IsCancellationRequested || requestVersion != MoveRequestVersion ||
+                        !ReferenceEquals(_pendingNpc, npc) || !ReferenceEquals(World, world))
+                        return;
+
+                    if (!world.TryGetWalkerById(npc.NetworkId, out var current) || !ReferenceEquals(current, npc))
                     {
-                        ApplyPathOnMainThread(path, sendToServer: true, world, start, 0);
+                        CancelMovement();
+                        return;
                     }
+
+                    ApplyPathOnMainThread(path, sendToServer: true, world, start, requestVersion);
                 });
             }
             catch (OperationCanceledException)
@@ -3634,6 +3630,8 @@ namespace Client.Main.Objects.Player
                 AppLoggerFactory?.CreateLogger<PlayerObject>()?.LogDebug(
                     ex,
                     "Failed to build an NPC approach path");
+                MuGame.ScheduleOnMainThread(() =>
+                    ApplyPathOnMainThread(null, sendToServer: true, world, start, requestVersion));
             }
             finally
             {
@@ -3650,18 +3648,19 @@ namespace Client.Main.Objects.Player
 
         private void UpdatePendingNpcInteraction(WalkableWorldControl world)
         {
-            if (_pendingNpcNetworkId == 0)
+            var npc = _pendingNpc;
+            if (npc == null)
                 return;
 
             if (IsDead)
             {
-                ClearPendingNpcInteraction();
+                CancelMovement();
                 return;
             }
 
-            if (!world.TryGetWalkerById(_pendingNpcNetworkId, out var walker) || walker is not NPCObject npc)
+            if (!world.TryGetWalkerById(npc.NetworkId, out var walker) || !ReferenceEquals(walker, npc))
             {
-                ClearPendingNpcInteraction();
+                CancelMovement();
                 return;
             }
 
@@ -3670,25 +3669,21 @@ namespace Client.Main.Objects.Player
 
             if (distance <= npc.InteractionRangeTiles && !isMoving)
             {
-                ClearPendingNpcInteraction();
+                CancelMovement();
                 npc.ExecuteInteraction();
                 return;
             }
 
             if (!isMoving && distance > npc.InteractionRangeTiles)
             {
-                ClearPendingNpcInteraction();
+                CancelMovement();
             }
         }
 
-        private void ClearPendingNpcInteraction()
+        protected override void CancelMovement()
         {
-            _pendingNpcNetworkId = 0;
-            CancelPendingNpcApproach();
-        }
-
-        private void CancelPendingNpcApproach()
-        {
+            base.CancelMovement();
+            _pendingNpc = null;
             var previous = Interlocked.Exchange(ref _npcApproachCancellation, null);
             if (previous == null)
                 return;
@@ -3713,7 +3708,9 @@ namespace Client.Main.Objects.Player
             if (cancellationToken.IsCancellationRequested)
                 return null;
 
-            var directPath = Pathfinding.FindPath(start, npcTile, world, cancellationToken);
+            var directPath = IsWithinMapBounds(npcTile) && world.IsWalkable(npcTile)
+                ? Pathfinding.FindPath(start, npcTile, world, cancellationToken)
+                : null;
             if (interactionRange == 0f)
                 return directPath;
 
@@ -3724,12 +3721,7 @@ namespace Client.Main.Objects.Player
                     return directPath;
             }
 
-            var nearbyPath = FindPathToNearbyNpcTile(start, npcTile, interactionRange, world, cancellationToken);
-            if (interactionRange == 1f || (nearbyPath != null && nearbyPath.Count > 0))
-                return nearbyPath;
-
-            var fallback = BuildDirectPathUntilBlocked(start, npcTile, world);
-            return fallback?.Count > 0 ? fallback : null;
+            return FindPathToNearbyNpcTile(start, npcTile, interactionRange, world, cancellationToken);
         }
 
         private static void TrimPathBeforeNpc(List<Vector2> path, Vector2 npcTile)
@@ -3758,13 +3750,17 @@ namespace Client.Main.Objects.Player
                 return null;
             }
 
-            for (int radius = 1; radius <= NpcApproachSearchRadius; radius++)
+            // Interaction uses Euclidean distance. Square ring corners may lie outside its radius.
+            float rangeSquared = interactionRange * interactionRange;
+            for (int radius = 1; radius <= NpcApproachSearchRadius && radius <= interactionRange; radius++)
             {
                 if (cancellationToken.IsCancellationRequested)
                     return null;
                 // Top/bottom edges of the square ring
                 for (int dx = -radius; dx <= radius; dx++)
                 {
+                    if (dx * dx + radius * radius > rangeSquared)
+                        continue;
                     if (TryFindPathToCandidate(start, new Vector2(npcTile.X + dx, npcTile.Y + radius), world, cancellationToken, out var path))
                         return path;
                     if (TryFindPathToCandidate(start, new Vector2(npcTile.X + dx, npcTile.Y - radius), world, cancellationToken, out path))
@@ -3774,6 +3770,8 @@ namespace Client.Main.Objects.Player
                 // Left/right edges (excluding corners already checked)
                 for (int dy = -radius + 1; dy <= radius - 1; dy++)
                 {
+                    if (dy * dy + radius * radius > rangeSquared)
+                        continue;
                     if (TryFindPathToCandidate(start, new Vector2(npcTile.X + radius, npcTile.Y + dy), world, cancellationToken, out var path))
                         return path;
                     if (TryFindPathToCandidate(start, new Vector2(npcTile.X - radius, npcTile.Y + dy), world, cancellationToken, out path))
@@ -3808,7 +3806,7 @@ namespace Client.Main.Objects.Player
 
         public override void Dispose()
         {
-            CancelPendingNpcApproach();
+            UnhookInventoryEvents();
             _weaponBlur.Dispose();
             base.Dispose();
         }
@@ -3817,30 +3815,6 @@ namespace Client.Main.Objects.Player
         {
             return position.X >= 0 && position.X < Constants.TERRAIN_SIZE &&
                    position.Y >= 0 && position.Y < Constants.TERRAIN_SIZE;
-        }
-
-        private static List<Vector2> BuildDirectPathUntilBlocked(Vector2 start, Vector2 goal, WalkableWorldControl world)
-        {
-            List<Vector2> path = new();
-            Vector2 current = start;
-
-            while (current != goal)
-            {
-                float nextX = current.X + Math.Sign(goal.X - current.X);
-                float nextY = current.Y + Math.Sign(goal.Y - current.Y);
-                Vector2 next = new(nextX, nextY);
-
-                if (next == goal)
-                    break;
-
-                if (!IsWithinMapBounds(next) || !world.IsWalkable(next))
-                    break;
-
-                path.Add(next);
-                current = next;
-            }
-
-            return path;
         }
 
         /// <summary>

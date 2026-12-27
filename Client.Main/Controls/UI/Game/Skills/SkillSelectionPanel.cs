@@ -25,7 +25,7 @@ namespace Client.Main.Controls.UI.Game.Skills
     public class SkillSelectionPanel : UIControl, IUiTexturePreloadable
     {
         private const int Columns = 6;
-        private const int Padding = 22;
+        private const int PanelPadding = 22;
         private const int HeaderHeight = 58;
         private const int FooterHeight = 30;
         private const int SlotGap = 8;
@@ -93,13 +93,13 @@ namespace Client.Main.Controls.UI.Game.Skills
             int gridWidth = Columns * (_slotSize + SlotGap) - SlotGap + GridInset * 2;
             int gridHeight = rows * (_slotSize + SlotGap) - SlotGap + GridInset * 2;
             int contentHeight = Math.Max(MinContentHeight, gridHeight);
-            int width = Padding * 2 + gridWidth + ContentGap + DetailWidth;
-            int height = HeaderHeight + contentHeight + FooterHeight + Padding / 2;
+            int width = PanelPadding * 2 + gridWidth + ContentGap + DetailWidth;
+            int height = HeaderHeight + contentHeight + FooterHeight + PanelPadding / 2;
 
             ControlSize = ViewSize = new Point(width, height);
-            _gridLocal = new Rectangle(Padding, HeaderHeight, gridWidth, contentHeight);
+            _gridLocal = new Rectangle(PanelPadding, HeaderHeight, gridWidth, contentHeight);
             _detailLocal = new Rectangle(_gridLocal.Right + ContentGap, HeaderHeight, DetailWidth, contentHeight);
-            _footerLocal = new Rectangle(Padding, HeaderHeight + contentHeight + 4, width - Padding * 2, FooterHeight - 4);
+            _footerLocal = new Rectangle(PanelPadding, HeaderHeight + contentHeight + 4, width - PanelPadding * 2, FooterHeight - 4);
 
             _slotRects.Clear();
             for (int i = 0; i < _skills.Count; i++)

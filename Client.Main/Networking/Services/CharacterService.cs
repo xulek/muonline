@@ -4,6 +4,7 @@ using Client.Main.Networking.PacketHandling;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using MUnique.OpenMU.Network.Packets.ClientToServer;
 using MUnique.OpenMU.Network.Packets;
@@ -19,6 +20,7 @@ namespace Client.Main.Networking.Services
     {
         private readonly ConnectionManager _connectionManager;
         private readonly ILogger<CharacterService> _logger;
+        private readonly CharacterState _characterState;
 
         /// <summary>
         /// Tracks the last character name that was requested for deletion.
@@ -26,13 +28,16 @@ namespace Client.Main.Networking.Services
         /// </summary>
         public string LastDeletedCharacterName { get; internal set; }
         internal bool UseLegacyChatRoomInvitationFormat { get; init; }
+        public bool UseExtendedItemFormat { get; internal init; }
 
         public CharacterService(
             ConnectionManager connectionManager,
-            ILogger<CharacterService> logger)
+            ILogger<CharacterService> logger,
+            CharacterState characterState)
         {
             _connectionManager = connectionManager;
             _logger = logger;
+            _characterState = characterState;
         }
 
         /// <summary>
@@ -76,8 +81,9 @@ namespace Client.Main.Networking.Services
             _logger.LogInformation("Sending character list request...");
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildRequestCharacterListPacket(_connectionManager.Connection.Output));
+                var connection = _connectionManager.Connection;
+                await connection.SendAsync(() =>
+                    PacketBuilder.BuildRequestCharacterListPacket(connection.Output));
                 _logger.LogInformation("Character list request sent.");
             }
             catch (Exception ex)
@@ -1070,8 +1076,9 @@ namespace Client.Main.Networking.Services
             _logger.LogInformation("Sending logout request with type {Type}...", type);
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildLogoutRequestPacket(_connectionManager.Connection.Output, type));
+                var connection = _connectionManager.Connection;
+                await connection.SendAsync(() =>
+                    PacketBuilder.BuildLogoutRequestPacket(connection.Output, type));
                 _logger.LogInformation("Logout request ({Type}) sent.", type);
             }
             catch (Exception ex)
@@ -1080,48 +1087,78 @@ namespace Client.Main.Networking.Services
             }
         }
 
-        public async Task SendClientReadyAfterMapChangeAsync()
+        public async Task SendClientReadyAfterMapChangeAsync(CancellationToken sessionToken = default)
         {
-            if (!_connectionManager.IsConnected)
-            {
-                _logger.LogError("Not connected — cannot send ClientReadyAfterMapChange.");
-                return;
-            }
+            var connection = _connectionManager.Connection;
+            if (!connection.Connected)
+                throw new InvalidOperationException("Not connected while confirming the map change.");
 
-            _logger.LogInformation("Sending ClientReadyAfterMapChange packet...");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(15));
+            var token = deadline.Token;
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildClientReadyAfterMapChangePacket(_connectionManager.Connection.Output));
+                // Release the scene transition even if a transport is slow to honor cancellation.
+                await WriteReadyAsync().WaitAsync(token).ConfigureAwait(false);
                 _logger.LogInformation("ClientReadyAfterMapChange packet sent.");
             }
-            catch (Exception ex)
+            catch (OperationCanceledException ex) when (deadline.IsCancellationRequested && !sessionToken.IsCancellationRequested)
             {
-                _logger.LogError(ex, "Error sending ClientReadyAfterMapChange packet.");
+                throw new TimeoutException("Timed out confirming the map change.", ex);
+            }
+
+            async Task WriteReadyAsync()
+            {
+                // OpenMU SendAsync has no cancellation token and discards the flush result.
+                using var outputLock = await connection.OutputLock.LockAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (!connection.Connected)
+                    throw new InvalidOperationException("Disconnected before confirming the map change.");
+
+                var output = connection.Output;
+                output.Advance(PacketBuilder.BuildClientReadyAfterMapChangePacket(output));
+                var result = await output.FlushAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (result.IsCanceled || result.IsCompleted || !connection.Connected)
+                    throw new InvalidOperationException("The map change confirmation could not be flushed.");
             }
         }
 
         /// <summary>
-        /// Selects the specified character on the game server.
+        /// Returns false for a failure before writing. A failed flush must close the session
+        /// because the server may already have accepted the selection.
         /// </summary>
-        public async Task SelectCharacterAsync(string characterName)
+        public async Task<bool> SelectCharacterAsync(string characterName, CancellationToken cancellationToken = default)
         {
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("Not connected — cannot select character.");
-                return;
+                return false;
             }
 
             _logger.LogInformation("Selecting character '{CharacterName}'...", characterName);
+            bool written = false;
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildSelectCharacterPacket(_connectionManager.Connection.Output, characterName));
+                var connection = _connectionManager.Connection;
+                using var outputLock = await connection.OutputLock.LockAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!connection.Connected)
+                    return false;
+
+                var output = connection.Output;
+                output.Advance(PacketBuilder.BuildSelectCharacterPacket(output, characterName));
+                written = true;
+                var result = await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (result.IsCanceled || result.IsCompleted || !connection.Connected)
+                    throw new InvalidOperationException("The character selection could not be flushed.");
                 _logger.LogInformation("Character selection packet sent.");
+                return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!written)
             {
                 _logger.LogError(ex, "Error sending character selection packet.");
+                return false;
             }
         }
 
@@ -1179,17 +1216,17 @@ namespace Client.Main.Networking.Services
         /// <summary>
         /// Sends a walk request along a path of direction steps.
         /// </summary>
-        public async Task SendWalkRequestAsync(byte startX, byte startY, byte[] path)
+        public async Task<bool> SendWalkRequestAsync(byte startX, byte startY, byte[] path)
         {
             if (!_connectionManager.IsConnected)
             {
                 _logger.LogError("Not connected — cannot send walk request.");
-                return;
+                return false;
             }
-            if (path == null || path.Length == 0)
+            if (path == null || path.Length is 0 or > 15)
             {
-                _logger.LogWarning("Empty path — walk request not sent.");
-                return;
+                _logger.LogWarning("Invalid path length — walk request not sent.");
+                return false;
             }
 
             _logger.LogInformation(
@@ -1198,15 +1235,23 @@ namespace Client.Main.Networking.Services
 
             try
             {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildWalkRequestPacket(
-                        _connectionManager.Connection.Output,
-                        startX, startY, path));
+                var connection = _connectionManager.Connection;
+                using var outputLock = await connection.OutputLock.LockAsync(CancellationToken.None).ConfigureAwait(false);
+                if (!connection.Connected || !ReferenceEquals(connection, _connectionManager.Connection))
+                    return false;
+
+                var output = connection.Output;
+                output.Advance(PacketBuilder.BuildWalkRequestPacket(output, startX, startY, path));
+                var result = await output.FlushAsync().ConfigureAwait(false);
+                if (result.IsCanceled || result.IsCompleted || !connection.Connected)
+                    return false;
                 _logger.LogInformation("Walk request sent.");
+                return true;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error sending walk request.");
+                return false;
             }
         }
 
@@ -1931,64 +1976,44 @@ namespace Client.Main.Networking.Services
             }
         }
 
+        internal async Task RequestInventoryRefreshAsync()
+        {
+            if (!_connectionManager.IsConnected) return;
+            try
+            {
+                var connection = _connectionManager.Connection;
+                await connection.SendAsync(() =>
+                {
+                    // InventoryRequest (C3 F3/10). The server replies with a full CharacterInventory.
+                    var request = connection.Output.GetSpan(4);
+                    request[0] = 0xC3;
+                    request[1] = 4;
+                    request[2] = 0xF3;
+                    request[3] = 0x10;
+                    return 4;
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to request an inventory snapshot.");
+            }
+        }
+
         /// <summary>
         /// Sends an inventory item move request (drag and drop inside inventory) using the proper packet format for the protocol version.
         /// </summary>
         /// <param name="fromSlot">Source slot index (including server offset).</param>
         /// <param name="toSlot">Destination slot index (including server offset).</param>
         /// <param name="version">Target protocol version.</param>
-        /// <param name="itemData">Raw item data for Season6 (12 bytes expected). Optional for other versions.</param>
-        public async Task SendItemMoveRequestAsync(byte fromSlot, byte toSlot, TargetProtocolVersion version, byte[] itemData)
-        {
-            if (!_connectionManager.IsConnected)
-            {
-                _logger.LogError("Not connected - cannot send item move request.");
-                return;
-            }
-
-            const ItemStorageKind store = ItemStorageKind.Inventory;
-
-            try
-            {
-                switch (version)
-                {
-                    case TargetProtocolVersion.Season6:
-                        if (itemData == null || itemData.Length < 12)
-                        {
-                            _logger.LogWarning("Season6 item move missing 12-byte item data. Falling back to extended packet.");
-                            await _connectionManager.Connection.SendAsync(() =>
-                                PacketBuilder.BuildItemMoveRequestExtendedPacket(
-                                    _connectionManager.Connection.Output, store, fromSlot, store, toSlot));
-                        }
-                        else
-                        {
-                            await _connectionManager.Connection.SendAsync(() =>
-                                PacketBuilder.BuildItemMoveRequestPacket(
-                                    _connectionManager.Connection.Output, store, fromSlot, itemData, store, toSlot));
-                        }
-                        break;
-
-                    case TargetProtocolVersion.Version097:
-                    case TargetProtocolVersion.Version075:
-                    default:
-                        await _connectionManager.Connection.SendAsync(() =>
-                            PacketBuilder.BuildItemMoveRequestExtendedPacket(
-                                _connectionManager.Connection.Output, store, fromSlot, store, toSlot));
-                        break;
-                }
-
-                _logger.LogInformation("Item move request sent: {From} -> {To}", fromSlot, toSlot);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error sending item move request from {From} to {To}.", fromSlot, toSlot);
-            }
-        }
+        /// <param name="itemData">Item data from the source slot. Only extended moves omit it from the packet.</param>
+        public Task SendItemMoveRequestAsync(byte fromSlot, byte toSlot, TargetProtocolVersion version, byte[] itemData)
+            => SendStorageItemMoveAsync(ItemStorageKind.Inventory, fromSlot, ItemStorageKind.Inventory, toSlot, version, itemData);
 
         /// <summary>
         /// Sends an item move between arbitrary storages (for example, Inventory ↔ Vault or Vault ↔ Vault).
         /// </summary>
-        public async Task SendStorageItemMoveAsync(
+        /// <returns>True once the move is queued and may require a server acknowledgement.</returns>
+        public async Task<bool> SendStorageItemMoveAsync(
             ItemStorageKind fromStorage,
             byte fromSlot,
             ItemStorageKind toStorage,
@@ -1996,53 +2021,51 @@ namespace Client.Main.Networking.Services
             TargetProtocolVersion version,
             byte[] itemData)
         {
-            if (!_connectionManager.IsConnected)
-            {
-                _logger.LogError("Not connected - cannot send storage item move request.");
-                return;
-            }
+            var pending = _characterState.PendingStorageMove;
+            if (pending != null && (pending.Source != fromStorage || pending.From != fromSlot ||
+                pending.Target != toStorage || pending.To != toSlot))
+                return false;
 
+            bool queued = false;
             try
             {
-                switch (version)
-                {
-                    case TargetProtocolVersion.Season6:
-                        bool hasItemData = itemData != null && itemData.Length >= 12;
-                        _logger.LogDebug("Storage move (S6) using {PacketType}: {FromStore}[{From}] -> {ToStore}[{To}]",
-                            hasItemData ? "ItemMoveRequest" : "ItemMoveRequestExtended",
-                            fromStorage, fromSlot, toStorage, toSlot);
+                if (!_connectionManager.IsConnected || itemData == null || itemData.Length == 0)
+                    return false;
+                var connection = _connectionManager.Connection;
+                using var outputLock = await connection.OutputLock.LockAsync(CancellationToken.None).ConfigureAwait(false);
+                if (!connection.Connected || !ReferenceEquals(connection, _connectionManager.Connection) ||
+                    !ReferenceEquals(pending, _characterState.PendingStorageMove))
+                    return false;
 
-                        if (!hasItemData)
-                        {
-                            await _connectionManager.Connection.SendAsync(() =>
-                                PacketBuilder.BuildItemMoveRequestExtendedPacket(
-                                    _connectionManager.Connection.Output,
-                                    fromStorage, fromSlot, toStorage, toSlot));
-                        }
-                        else
-                        {
-                            await _connectionManager.Connection.SendAsync(() =>
-                                PacketBuilder.BuildItemMoveRequestPacket(
-                                    _connectionManager.Connection.Output,
-                                    fromStorage, fromSlot, itemData, toStorage, toSlot));
-                        }
-                        break;
+                // Extended items may themselves be 12-15 bytes. Their length does not select the wire format.
+                var output = connection.Output;
+                bool extended = version == TargetProtocolVersion.Season6 && UseExtendedItemFormat;
+                int length;
+                if (fromStorage == ItemStorageKind.PlayerShop || toStorage == ItemStorageKind.PlayerShop)
+                    length = PacketBuilder.BuildPlayerShopMovePacket(output, fromSlot, toSlot, extended ? null : itemData, version);
+                else if (extended)
+                    length = PacketBuilder.BuildItemMoveRequestExtendedPacket(output, fromStorage, fromSlot, toStorage, toSlot);
+                else
+                    length = PacketBuilder.BuildItemMoveRequestPacket(output, fromStorage, fromSlot, itemData, toStorage, toSlot, version);
 
-                    default:
-                        await _connectionManager.Connection.SendAsync(() =>
-                            PacketBuilder.BuildItemMoveRequestExtendedPacket(
-                                _connectionManager.Connection.Output,
-                                fromStorage, fromSlot, toStorage, toSlot));
-                        break;
-                }
-
-                _logger.LogInformation("Storage item move sent: {FromStore}[{From}] -> {ToStore}[{To}]",
-                    fromStorage, fromSlot, toStorage, toSlot);
+                output.Advance(length);
+                queued = true;
+                var result = await output.FlushAsync().ConfigureAwait(false);
+                if (result.IsCanceled || result.IsCompleted || !connection.Connected)
+                    _logger.LogWarning("Storage move delivery uncertain. Waiting for authoritative storage data.");
+                return true;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error sending storage item move {FromStore}[{From}] -> {ToStore}[{To}]",
                     fromStorage, fromSlot, toStorage, toSlot);
+                return queued;
+            }
+            finally
+            {
+                // Once advanced, the output might reach the server even when flushing fails.
+                if (!queued && pending != null)
+                    _characterState.TryFinishStorageMove(null, 0, null, out _, pending);
             }
         }
 
@@ -2394,21 +2417,11 @@ namespace Client.Main.Networking.Services
             }
         }
 
-        public async Task<bool> SendPlayerShopMoveAsync(byte fromSlot, byte toSlot)
-        {
-            if (!_connectionManager.IsConnected) return false;
-            try
-            {
-                await _connectionManager.Connection.SendAsync(() =>
-                    PacketBuilder.BuildPlayerShopMovePacket(_connectionManager.Connection.Output, fromSlot, toSlot));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error moving player shop item {From} to {To}.", fromSlot, toSlot);
-                return false;
-            }
-        }
+        public Task<bool> SendPlayerShopMoveAsync(byte fromSlot, byte toSlot, TargetProtocolVersion version, byte[] itemData)
+            => fromSlot < 204 && toSlot < 204
+                ? Task.FromResult(false)
+                : SendStorageItemMoveAsync(fromSlot >= 204 ? ItemStorageKind.PlayerShop : ItemStorageKind.Inventory, fromSlot,
+                    toSlot >= 204 ? ItemStorageKind.PlayerShop : ItemStorageKind.Inventory, toSlot, version, itemData);
 
         /// <summary>
         /// Notifies the server that another player's shop is no longer being viewed.

@@ -330,12 +330,6 @@ namespace Client.Main.Scenes
                 return;
             }
 
-            if (World == null)
-            {
-                UpdatePassProfiler.AddScenePost(scenePostStarted);
-                return;
-            }
-
             // Clear MouseHoverObject if no object is currently being hovered
             if (MouseHoverObject != null && !MouseHoverObject.IsMouseHover)
             {
@@ -344,6 +338,12 @@ namespace Client.Main.Scenes
 
             // Update cursor after world objects have been updated
             Cursor.Update(gameTime);
+
+            if (World == null)
+            {
+                UpdatePassProfiler.AddScenePost(scenePostStarted);
+                return;
+            }
 
             // focus management (driven by GameControl.OnClick via FocusControlIfInteractive)
             if (FocusControl != currentFocusControl)
@@ -396,9 +396,19 @@ namespace Client.Main.Scenes
                 MouseHoverObject.OnClick();
             }
 
+            EnsureOverlayOrder();
+            UpdatePassProfiler.AddScenePost(scenePostStarted);
+        }
+
+        protected void EnsureOverlayOrder()
+        {
+            var controls = Controls.GetSnapshotArray();
+            if (controls.Length > 0 && ReferenceEquals(controls[^1], Cursor) &&
+                (DebugPanel.Parent != this || (controls.Length >= 2 && ReferenceEquals(controls[^2], DebugPanel))))
+                return;
+
             DebugPanel.BringToFront();
             Cursor.BringToFront();
-            UpdatePassProfiler.AddScenePost(scenePostStarted);
         }
 
         public void FocusControlIfInteractive(GameControl control)

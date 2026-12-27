@@ -203,7 +203,7 @@ namespace Client.Main.Scenes
 
         private bool Recover(MuHelperConfig c, HeroObject hero, WalkableWorldControl world, CharacterState state, int range, double now)
         {
-            var heal = FindSkill(state, HealSkillId);
+            var heal = c.AutoHeal || c.AutoHealParty ? state.FindSkill(HealSkillId) : null;
             if (heal != null && c.AutoHeal && HpPercent(state) <= c.HealThreshold && Skills.CastSkillFromHotbar(heal, null))
                 return true;
 
@@ -217,7 +217,7 @@ namespace Client.Main.Scenes
             if (c.UseDrainLife && HpPercent(state) <= c.DrainLifeThreshold && FindTarget(world, hero, range, now) is { } target)
             {
                 foreach (ushort id in DrainLifeSkillIds)
-                    if (FindSkill(state, id) is { } drain && InSkillRange(hero, target, id) && Skills.CastSkillFromHotbar(drain, target))
+                    if (state.FindSkill(id) is { } drain && InSkillRange(hero, target, id) && Skills.CastSkillFromHotbar(drain, target))
                         return true;
             }
 
@@ -230,7 +230,7 @@ namespace Client.Main.Scenes
         {
             foreach (int skillId in c.BuffSkillIds)
             {
-                if (FindSkill(state, skillId) is not { } skill)
+                if (state.FindSkill(skillId) is not { } skill)
                     continue;
 
                 if (BuffDue(c, state, hero.NetworkId, skillId, useDuration: true, now) && Skills.CastSkillFromHotbar(skill, null))
@@ -418,7 +418,7 @@ namespace Client.Main.Scenes
             if (skillId == 0)
                 skillId = c.BasicSkillId;
 
-            if (FindSkill(state, skillId) is { } skill)
+            if (state.FindSkill(skillId) is { } skill)
             {
                 if (!InSkillRange(hero, target, skill.SkillId))
                 {
@@ -541,16 +541,6 @@ namespace Client.Main.Scenes
         {
             uint range = SkillDatabase.GetSkillRange(skillId);
             return range == 0 || Vector2.Distance(hero.Location, target.Location) <= range;
-        }
-
-        private static SkillEntryState FindSkill(CharacterState state, int skillId)
-        {
-            if (skillId <= 0)
-                return null;
-            foreach (var skill in state.GetSkills())
-                if (skill.SkillId == skillId)
-                    return skill;
-            return null;
         }
     }
 }

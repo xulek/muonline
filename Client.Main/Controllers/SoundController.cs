@@ -20,6 +20,12 @@ namespace Client.Main.Controllers
         public static SoundController Instance { get; private set; } = new SoundController();
 
         private Dictionary<string, SoundEffect> _soundEffectCache = new Dictionary<string, SoundEffect>();
+        // Music owns its decoded buffers separately. A short effect can use the same file.
+        private readonly Dictionary<string, SoundEffect> _musicCache = new(StringComparer.OrdinalIgnoreCase);
+        private string _preloadedMusicPath;
+        private string _requestedMusicPath;
+        private string _fadingOutMusicPath;
+        private volatile bool _musicCacheDirty;
         private SoundEffectInstance _activeBackgroundMusicInstance;
         private SoundEffectInstance _fadingOutBackgroundMusicInstance;
         private string _currentBackgroundMusicPath;
@@ -81,6 +87,8 @@ namespace Client.Main.Controllers
         public void Update()
         {
             AdvanceBackgroundMusicFade();
+            if (_musicCacheDirty)
+                ReleaseUnusedMusic();
             PauseStaleManagedLoops();
 
             var instance = _activeBackgroundMusicInstance;
@@ -134,7 +142,7 @@ namespace Client.Main.Controllers
             }
             _lastAudioUpdateMs = nowMs;
 
-            bool fadingIn = _backgroundMusicFade < 1f;
+            bool fadingIn = _activeBackgroundMusicInstance != null && _backgroundMusicFade < 1f;
             bool fadingOut = _fadingOutBackgroundMusicInstance != null;
 
             if (!fadingIn && !fadingOut)
@@ -157,7 +165,9 @@ namespace Client.Main.Controllers
 
         private void FadeOutActiveBackgroundMusic()
         {
-            if (_activeBackgroundMusicInstance == null || _activeBackgroundMusicInstance.IsDisposed)
+            if (_activeBackgroundMusicInstance == null)
+                return;
+            if (_activeBackgroundMusicInstance.IsDisposed)
             {
                 StopBackgroundMusicInstance();
                 return;
@@ -165,6 +175,7 @@ namespace Client.Main.Controllers
 
             DisposeFadingOutBackgroundMusicInstance();
             _fadingOutBackgroundMusicInstance = _activeBackgroundMusicInstance;
+            _fadingOutMusicPath = _currentBackgroundMusicPath;
             _fadingOutBackgroundMusicFade = _backgroundMusicFade;
             _activeBackgroundMusicInstance = null;
             _currentBackgroundMusicPath = null;
@@ -177,12 +188,20 @@ namespace Client.Main.Controllers
             _fadingOutBackgroundMusicInstance?.Stop(true);
             _fadingOutBackgroundMusicInstance?.Dispose();
             _fadingOutBackgroundMusicInstance = null;
+            _fadingOutMusicPath = null;
+            _musicCacheDirty = true;
             _fadingOutBackgroundMusicFade = 0f;
         }
 
         public void StopBackgroundMusic()
         {
             Interlocked.Increment(ref _backgroundMusicRequestId);
+            lock (_soundCacheLock)
+            {
+                _requestedMusicPath = null;
+                _preloadedMusicPath = null;
+                _musicCacheDirty = true;
+            }
             FadeOutActiveBackgroundMusic();
         }
 
@@ -205,7 +224,7 @@ namespace Client.Main.Controllers
                 return;
             }
 
-            if (_currentBackgroundMusicPath == relativePath &&
+            if (_musicCache.Comparer.Equals(_currentBackgroundMusicPath, relativePath) &&
                 _activeBackgroundMusicInstance != null &&
                 !_activeBackgroundMusicInstance.IsDisposed &&
                 _activeBackgroundMusicInstance.State == SoundState.Playing)
@@ -213,24 +232,85 @@ namespace Client.Main.Controllers
                 // Cancel an in-flight request for another track: this request makes
                 // the currently playing track authoritative again.
                 Interlocked.Increment(ref _backgroundMusicRequestId);
-                _activeBackgroundMusicInstance.IsLooped = loop;
+                lock (_soundCacheLock)
+                {
+                    if (_requestedMusicPath != null)
+                    {
+                        _requestedMusicPath = null;
+                        _musicCacheDirty = true;
+                    }
+                }
+                if (_backgroundMusicLooped != loop)
+                    _activeBackgroundMusicInstance.IsLooped = loop;
                 _backgroundMusicLooped = loop;
                 return;
             }
 
             var requestId = Interlocked.Increment(ref _backgroundMusicRequestId);
-            _backgroundMusicLooped = loop;
-            _backgroundMusicEndedRaised = false;
-
             _ = PlayBackgroundMusicAsync(relativePath, requestId, loop);
         }
 
         public void PreloadBackgroundMusic(string relativePath)
         {
-            if ((!Constants.BACKGROUND_MUSIC && !Constants.SOUND_EFFECTS) || string.IsNullOrEmpty(relativePath))
+            if (!Constants.BACKGROUND_MUSIC || string.IsNullOrEmpty(relativePath))
                 return;
 
-            _ = LoadSoundEffectDataAsync(Path.Combine(Constants.DataPath, relativePath));
+            _ = LoadMusicAsync(relativePath, preload: true);
+        }
+
+        private Task<SoundEffect> LoadMusicAsync(string relativePath, bool preload, int requestId = 0)
+        {
+            lock (_soundCacheLock)
+            {
+                if (_disposed || !Constants.BACKGROUND_MUSIC ||
+                    (!preload && requestId != Volatile.Read(ref _backgroundMusicRequestId)))
+                    return Task.FromResult<SoundEffect>(null);
+
+                if (preload)
+                    _preloadedMusicPath = relativePath;
+                else
+                {
+                    _requestedMusicPath = relativePath;
+                    if (_musicCache.Comparer.Equals(_preloadedMusicPath, relativePath))
+                        _preloadedMusicPath = null;
+                }
+
+                _musicCacheDirty = true;
+                if (_musicCache.TryGetValue(relativePath, out var cached) && !cached.IsDisposed)
+                    return Task.FromResult(cached);
+
+                var fullPath = Path.Combine(Constants.DataPath, relativePath);
+                if (_failedPaths.Contains(fullPath.ToLowerInvariant()))
+                    return Task.FromResult<SoundEffect>(null);
+
+                return BeginSoundLoad(fullPath, "music:" + relativePath, relativePath);
+            }
+        }
+
+        // Only the game thread moves instances between active and fading out.
+        private void ReleaseUnusedMusic()
+        {
+            List<SoundEffect> expired = null;
+            lock (_soundCacheLock)
+            {
+                _musicCacheDirty = false;
+                foreach (var (path, sound) in _musicCache)
+                {
+                    if (_musicCache.Comparer.Equals(path, _currentBackgroundMusicPath) ||
+                        _musicCache.Comparer.Equals(path, _fadingOutMusicPath) ||
+                        _musicCache.Comparer.Equals(path, _requestedMusicPath) ||
+                        _musicCache.Comparer.Equals(path, _preloadedMusicPath) ||
+                        _soundEffectLoadTasks.ContainsKey("music:" + path))
+                        continue;
+
+                    _musicCache.Remove(path);
+                    (expired ??= new()).Add(sound);
+                }
+            }
+
+            if (expired != null)
+                foreach (var sound in expired)
+                    sound.Dispose();
         }
 
         public void StopAmbientSound()
@@ -279,7 +359,7 @@ namespace Client.Main.Controllers
 
         public async Task PreloadSoundAsync(string relativePath)
         {
-            if ((!Constants.BACKGROUND_MUSIC && !Constants.SOUND_EFFECTS) || string.IsNullOrEmpty(relativePath))
+            if (!Constants.SOUND_EFFECTS || string.IsNullOrEmpty(relativePath))
                 return;
 
             await LoadSoundEffectDataAsync(Path.Combine(Constants.DataPath, relativePath)).ConfigureAwait(false);
@@ -658,7 +738,6 @@ namespace Client.Main.Controllers
             if (!File.Exists(fullPath))
             {
                 _logger?.LogDebug($"[LoadSoundEffectData] File not found: {fullPath}");
-                MarkFailedPath(cacheKey);
                 return null;
             }
 
@@ -680,7 +759,6 @@ namespace Client.Main.Controllers
                     else
                     {
                         _logger?.LogDebug($"[LoadSoundEffectData] Failed to load PCM data from MP3: {fullPath}");
-                        MarkFailedPath(cacheKey);
                     }
                 }
                 else if (extension == ".ogg")
@@ -693,13 +771,11 @@ namespace Client.Main.Controllers
                     else
                     {
                         _logger?.LogDebug($"[LoadSoundEffectData] Failed to load PCM data from OGG: {fullPath}");
-                        MarkFailedPath(cacheKey);
                     }
                 }
                 else
                 {
                     _logger?.LogDebug($"[LoadSoundEffectData] Unsupported audio file extension: {extension} for path {fullPath}");
-                    MarkFailedPath(cacheKey);
                     return null;
                 }
 
@@ -708,7 +784,6 @@ namespace Client.Main.Controllers
             catch (Exception ex)
             {
                 _logger?.LogDebug($"[LoadSoundEffectData] Error loading sound data from '{fullPath}': {ex.Message}");
-                MarkFailedPath(cacheKey);
             }
             return null;
         }
@@ -818,7 +893,6 @@ namespace Client.Main.Controllers
 
         public void ClearSoundCaches()
         {
-            Interlocked.Increment(ref _cacheGeneration);
             Interlocked.Increment(ref _backgroundMusicRequestId);
             StopBackgroundMusicInstance();
             Interlocked.Increment(ref _ambientSoundRequestId);
@@ -827,7 +901,12 @@ namespace Client.Main.Controllers
             List<SoundEffect> cached;
             lock (_soundCacheLock)
             {
+                Interlocked.Increment(ref _cacheGeneration);
                 cached = new List<SoundEffect>(_soundEffectCache.Values);
+                cached.AddRange(_musicCache.Values);
+                _musicCache.Clear();
+                _requestedMusicPath = null;
+                _preloadedMusicPath = null;
                 _soundEffectCache.Clear();
                 _soundEffectLoadTasks.Clear();
                 _failedPaths.Clear();
@@ -915,10 +994,9 @@ namespace Client.Main.Controllers
         private async Task PlayBackgroundMusicAsync(string relativePath, int requestId, bool loop)
         {
             SoundEffect musicEffect = null;
-            var fullPath = Path.Combine(Constants.DataPath, relativePath);
             try
             {
-                musicEffect = await LoadSoundEffectDataAsync(fullPath).ConfigureAwait(false);
+                musicEffect = await LoadMusicAsync(relativePath, preload: false, requestId: requestId).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -927,93 +1005,147 @@ namespace Client.Main.Controllers
 
             if (musicEffect == null)
             {
-                _logger?.LogDebug($"[PlayBackgroundMusic] Failed to load SoundEffect for: {relativePath}");
+                lock (_soundCacheLock)
+                {
+                    if (requestId == Volatile.Read(ref _backgroundMusicRequestId))
+                        _requestedMusicPath = null;
+                }
+                _logger?.LogDebug("[PlayBackgroundMusic] Failed to load SoundEffect for: {Path}", relativePath);
                 return;
             }
 
             MuGame.ScheduleOnMainThread(() =>
             {
-                if (requestId != _backgroundMusicRequestId || !Constants.BACKGROUND_MUSIC)
+                lock (_soundCacheLock)
                 {
+                    if (requestId != Volatile.Read(ref _backgroundMusicRequestId))
+                        return;
+                    _requestedMusicPath = null;
+                    _musicCacheDirty = true;
+                }
+                if (!Constants.BACKGROUND_MUSIC || musicEffect.IsDisposed)
                     return;
-                }
 
-                if (_activeBackgroundMusicInstance != null && !_activeBackgroundMusicInstance.IsDisposed)
-                {
-                    DisposeFadingOutBackgroundMusicInstance();
-                    _fadingOutBackgroundMusicInstance = _activeBackgroundMusicInstance;
-                    _fadingOutBackgroundMusicFade = _backgroundMusicFade;
-                    _activeBackgroundMusicInstance = null;
-                }
-
-                _activeBackgroundMusicInstance = musicEffect.CreateInstance();
-                _activeBackgroundMusicInstance.IsLooped = loop;
-                _backgroundMusicFade = 0f;
-                _backgroundMusicEndedRaised = false;
+                // Do not change the playing track (including its end event) if startup fails.
+                SoundEffectInstance next = null;
                 try
                 {
-                    ApplyBackgroundMusicVolume();
-                    _activeBackgroundMusicInstance.Play();
-                    _currentBackgroundMusicPath = relativePath;
+                    next = musicEffect.CreateInstance();
+                    next.IsLooped = loop;
+                    next.Volume = 0f;
+                    next.Play();
                 }
                 catch (Exception ex)
                 {
+                    next?.Dispose();
                     _logger?.LogDebug($"[PlayBackgroundMusic] Error playing sound '{relativePath}': {ex.Message}");
-                    StopBackgroundMusicInstance();
+                    return;
                 }
+
+                FadeOutActiveBackgroundMusic();
+                _activeBackgroundMusicInstance = next;
+                _currentBackgroundMusicPath = relativePath;
+                _backgroundMusicLooped = loop;
+                _backgroundMusicFade = 0f;
+                _backgroundMusicEndedRaised = false;
             }, MainThreadDispatcher.WorkPriority.High);
         }
 
         private Task<SoundEffect> LoadSoundEffectDataAsync(string fullPath)
         {
-            if (_disposed)
-                return Task.FromResult<SoundEffect>(null);
-
             string cacheKey = fullPath.ToLowerInvariant();
-            SoundEffect cached = GetCachedSoundEffect(cacheKey);
-            if (cached != null)
-                return Task.FromResult(cached);
-
-            if (IsFailedPath(cacheKey))
-                return Task.FromResult<SoundEffect>(null);
-
             lock (_soundCacheLock)
             {
-                if (_soundEffectLoadTasks.TryGetValue(cacheKey, out var existingTask))
-                    return existingTask;
+                if (_disposed || _failedPaths.Contains(cacheKey))
+                    return Task.FromResult<SoundEffect>(null);
+                if (_soundEffectCache.TryGetValue(cacheKey, out var cached) && !cached.IsDisposed)
+                    return Task.FromResult(cached);
 
-                int generation = Volatile.Read(ref _cacheGeneration);
-                Task<SoundEffect> task = LoadSoundEffectDataBoundedAsync(fullPath, cacheKey, generation);
-                _soundEffectLoadTasks[cacheKey] = task;
-                return task;
+                return BeginSoundLoad(fullPath, cacheKey, null);
             }
         }
 
-        private async Task<SoundEffect> LoadSoundEffectDataBoundedAsync(string fullPath, string cacheKey, int generation)
+        // Caller holds _soundCacheLock. Preload and playback share a single decode.
+        private Task<SoundEffect> BeginSoundLoad(string fullPath, string cacheKey, string musicPath)
         {
+            if (_soundEffectLoadTasks.TryGetValue(cacheKey, out var existingTask))
+                return existingTask;
+
+            var task = LoadSoundEffectDataBoundedAsync(fullPath, cacheKey, Volatile.Read(ref _cacheGeneration), musicPath);
+            if (!task.IsCompleted)
+                _soundEffectLoadTasks[cacheKey] = task;
+            return task;
+        }
+
+        private async Task<SoundEffect> LoadSoundEffectDataBoundedAsync(string fullPath, string cacheKey, int generation, string musicPath)
+        {
+            // A newer request may reuse the same path. Detach a cancelled load under
+            // the same lock as BeginSoundLoad, without removing its replacement later.
+            bool detached = false;
+            bool RetireUnusedMusicLoad()
+            {
+                if (musicPath == null) return false;
+                lock (_soundCacheLock)
+                {
+                    if (generation != _cacheGeneration) return true;
+                    if (_musicCache.Comparer.Equals(musicPath, _requestedMusicPath) ||
+                        _musicCache.Comparer.Equals(musicPath, _preloadedMusicPath))
+                        return false;
+                    detached = true;
+                    _soundEffectLoadTasks.Remove(cacheKey);
+                    return true;
+                }
+            }
+
             await _soundLoadGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                SoundEffect effect = await Task.Run(() => LoadSoundEffectData(fullPath)).ConfigureAwait(false);
+                SoundEffect effect = await Task.Run(() =>
+                {
+                    bool enabled = musicPath == null ? Constants.SOUND_EFFECTS : Constants.BACKGROUND_MUSIC;
+                    if (!enabled || _disposed || generation != Volatile.Read(ref _cacheGeneration) || RetireUnusedMusicLoad())
+                        return null;
+
+                    var decoded = LoadSoundEffectData(fullPath);
+                    if (decoded == null)
+                    {
+                        lock (_soundCacheLock)
+                        {
+                            if (!_disposed && generation == _cacheGeneration)
+                                _failedPaths.Add(fullPath.ToLowerInvariant());
+                        }
+                    }
+                    return decoded;
+                }).ConfigureAwait(false);
                 if (effect == null)
                     return null;
 
-                if (_disposed || generation != Volatile.Read(ref _cacheGeneration))
+                lock (_soundCacheLock)
                 {
-                    effect.Dispose();
-                    return null;
+                    if (!_disposed && generation == _cacheGeneration && !RetireUnusedMusicLoad())
+                    {
+                        if (musicPath == null)
+                            _soundEffectCache[cacheKey] = effect;
+                        else
+                            _musicCache[musicPath] = effect;
+                        return effect;
+                    }
                 }
 
-                CacheSoundEffect(cacheKey, effect);
-                return effect;
+                effect.Dispose();
+                return null;
             }
             finally
             {
                 _soundLoadGate.Release();
-                if (generation == Volatile.Read(ref _cacheGeneration))
+                lock (_soundCacheLock)
                 {
-                    lock (_soundCacheLock)
+                    if (!detached && generation == _cacheGeneration)
+                    {
                         _soundEffectLoadTasks.Remove(cacheKey);
+                        if (musicPath != null)
+                            _musicCacheDirty = true;
+                    }
                 }
             }
         }
@@ -1035,27 +1167,11 @@ namespace Client.Main.Controllers
             return null;
         }
 
-        private void CacheSoundEffect(string cacheKey, SoundEffect effect)
-        {
-            lock (_soundCacheLock)
-            {
-                _soundEffectCache[cacheKey] = effect;
-            }
-        }
-
         private bool IsFailedPath(string cacheKey)
         {
             lock (_soundCacheLock)
             {
                 return _failedPaths.Contains(cacheKey);
-            }
-        }
-
-        private void MarkFailedPath(string cacheKey)
-        {
-            lock (_soundCacheLock)
-            {
-                _failedPaths.Add(cacheKey);
             }
         }
 

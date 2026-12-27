@@ -1,211 +1,149 @@
-﻿using Client.Data.OZB;
+﻿using BCnEncoder.Decoder;
+using Client.Data.OZB;
 using Client.Data.Texture;
 using System.ComponentModel;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using CompressionFormat = BCnEncoder.Shared.CompressionFormat;
 
 namespace Client.Editor
 {
     public partial class CTextureEditor : UserControl
     {
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-        public TextureData Data { get; private set; }
+        public TextureData? Data { get; private set; }
 
         public CTextureEditor()
         {
             InitializeComponent();
             pictureBox1.BackColor = Color.White;
+            pictureBox1.Disposed += (_, _) => pictureBox1.Image?.Dispose();
         }
 
-        public async void Init(string filePath)
+        public async Task InitAsync(string filePath)
+        {
+            // Readers also decode the file synchronously after the asynchronous read.
+            var texture = await Task.Run(() => ReadTextureAsync(filePath));
+            if (IsDisposed)
+                return;
+
+            var bitmap = CreateBitmap(texture);
+            var previous = pictureBox1.Image;
+            pictureBox1.Image = bitmap;
+            Data = texture;
+            previous?.Dispose();
+        }
+
+        private static async Task<TextureData> ReadTextureAsync(string filePath)
         {
             var ext = Path.GetExtension(filePath).ToLowerInvariant();
-
             switch (ext)
             {
                 case ".ozj":
-                    {
-                        var reader = new OZJReader();
-                        Data = await reader.Load(filePath);
-                        SetData();
-                    }
-                    break;
+                    return await new OZJReader().Load(filePath);
                 case ".ozt":
-                    {
-                        var reader = new OZTReader();
-                        Data = await reader.Load(filePath);
-                        SetData();
-                    }
-                    break;
+                    return await new OZTReader().Load(filePath);
+                case ".ozp":
+                    return await new OZPReader().Load(filePath);
                 case ".ozb":
                     {
-                        var reader = new OZBReader();
-                        var texture = await reader.Load(filePath);
-                        Data = new TextureData
+                        var texture = await new OZBReader().Load(filePath);
+                        var rgba = new byte[checked(texture.Data.Length * 4)];
+                        int offset = 0;
+                        foreach (var color in texture.Data)
                         {
-                            Components = 4,
-                            Width = texture.Width,
-                            Height = texture.Height,
-                            Data = texture.Data.SelectMany(x => new byte[] { x.R, x.G, x.B, x.A }).ToArray()
-                        };
+                            rgba[offset++] = color.R;
+                            rgba[offset++] = color.G;
+                            rgba[offset++] = color.B;
+                            rgba[offset++] = color.A;
+                        }
+
+                        return FromRgba(texture.Width, texture.Height, rgba);
                     }
-                    break;
                 case ".ozd":
                     {
-                        var reader = new OZDReader();
-                        Data = await reader.Load(filePath);
-                        SetData();
-                    }
-                    break;
-                case ".ozp":
-                    {
-                        var reader = new OZPReader();
-                        Data = await reader.Load(filePath);
-                        SetData();
-                    }
-                    break;
-                default:
-                    throw new NotImplementedException($"Extension {ext} not supported");
-            }
-        }
-
-        public void SetData()
-        {
-            var textureData = Data;
-
-            var bitmap = new Bitmap((int)textureData.Width, (int)textureData.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-
-            var data = textureData.Data;
-            var components = textureData.Components;
-
-            switch (textureData.Format)
-            {
-                case TextureSurfaceFormat.Color:
-                    // Nothing todo, already in Color format
-                    break;
-                case TextureSurfaceFormat.Dxt3:
-                    data = DecompressDxt3(
-                        data,
-                        (int)textureData.Width,
-                        (int)textureData.Height
-                    );
-                    components = 4;
-                    break;
-                default:
-                    throw new Exception($"Texture format {textureData.Format} not supported");
-            }
-
-            for (int y = 0; y < textureData.Height; y++)
-            {
-                for (int x = 0; x < textureData.Width; x++)
-                {
-                    int index = (y * (int)textureData.Width + x) * components;
-
-                    byte r = data[index];
-                    byte g = data[index + 1];
-                    byte b = data[index + 2];
-                    byte a = (components == 4) ? data[index + 3] : (byte)255; // Si son RGB, se asume A = 255
-
-                    Color color = Color.FromArgb(a, r, g, b);
-
-                    bitmap.SetPixel(x, y, color);
-                }
-            }
-
-            pictureBox1.Image = bitmap;
-        }
-
-        static byte[] DecompressDxt3(byte[] data, int width, int height)
-        {
-            byte[] output = new byte[width * height * 4];
-            int blockIndex = 0;
-
-            for (int y = 0; y < height; y += 4)
-            {
-                for (int x = 0; x < width; x += 4)
-                {
-                    ulong alphaData = BitConverter.ToUInt64(data, blockIndex);
-                    ushort color0 = BitConverter.ToUInt16(data, blockIndex + 8);
-                    ushort color1 = BitConverter.ToUInt16(data, blockIndex + 10);
-                    uint colorIndices = BitConverter.ToUInt32(data, blockIndex + 12);
-
-                    blockIndex += 16;
-
-                    var colors = DecodeColors(color0, color1);
-
-                    for (int py = 0; py < 4; py++)
-                    {
-                        for (int px = 0; px < 4; px++)
+                        var texture = await new OZDReader().Load(filePath);
+                        var format = texture.Format switch
                         {
-                            int pixelIndex = py * 4 + px;
+                            TextureSurfaceFormat.Dxt1 => CompressionFormat.Bc1WithAlpha,
+                            TextureSurfaceFormat.Dxt3 => CompressionFormat.Bc2,
+                            TextureSurfaceFormat.Dxt5 => CompressionFormat.Bc3,
+                            _ => throw new NotSupportedException($"Unsupported texture format {texture.Format}")
+                        };
 
-                            int alpha = (int)((alphaData >> (pixelIndex * 4)) & 0xF);
-                            alpha = (alpha << 4) | alpha; // 4 → 8 bits
+                        _ = checked(texture.Width * texture.Height * 4);
+                        var pixels = new BcDecoder().DecodeRaw(texture.Data, texture.Width, texture.Height, format);
+                        return FromRgba(texture.Width, texture.Height, MemoryMarshal.AsBytes(pixels.AsSpan()).ToArray());
+                    }
+                default:
+                    throw new NotSupportedException($"Extension {ext} not supported");
+            }
+        }
 
-                            int colorIndex = (int)((colorIndices >> (pixelIndex * 2)) & 0x3);
-                            var c = colors[colorIndex];
+        private static TextureData FromRgba(int width, int height, byte[] rgba) => new TextureData
+        {
+            Width = width,
+            Height = height,
+            Format = TextureSurfaceFormat.Color,
+            Components = 4,
+            Data = rgba
+        };
 
-                            int outX = x + px;
-                            int outY = y + py;
+        private static Bitmap CreateBitmap(TextureData texture)
+        {
+            int width = texture.Width;
+            int height = texture.Height;
+            int components = texture.Components;
+            var data = texture.Data;
+            if (width <= 0 || height <= 0 || components is not (3 or 4) ||
+                texture.Format != TextureSurfaceFormat.Color || data.Length != checked(width * height * components))
+                throw new InvalidDataException("Invalid RGB or RGBA texture data.");
 
-                            if (outX < width && outY < height)
-                            {
-                                int outIdx = (outY * width + outX) * 4;
-                                output[outIdx + 0] = c.R;
-                                output[outIdx + 1] = c.G;
-                                output[outIdx + 2] = c.B;
-                                output[outIdx + 3] = (byte)alpha;
-                            }
+            var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            try
+            {
+                var bits = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+                try
+                {
+                    // Format32bppArgb stores bytes in BGRA order on Windows.
+                    var row = new byte[checked(width * 4)];
+                    int src = 0;
+                    for (int y = 0; y < height; y++)
+                    {
+                        for (int dst = 0; dst < row.Length; dst += 4, src += components)
+                        {
+                            row[dst] = data[src + 2];
+                            row[dst + 1] = data[src + 1];
+                            row[dst + 2] = data[src];
+                            row[dst + 3] = components == 4 ? data[src + 3] : (byte)255;
                         }
+
+                        Marshal.Copy(row, 0, bits.Scan0 + y * bits.Stride, row.Length);
                     }
                 }
+                finally
+                {
+                    bitmap.UnlockBits(bits);
+                }
+
+                return bitmap;
             }
-
-            return output;
-        }
-
-        static Color[] DecodeColors(ushort c0, ushort c1)
-        {
-            Color[] colors = new Color[4];
-
-            colors[0] = Rgb565ToColor(c0);
-            colors[1] = Rgb565ToColor(c1);
-
-            colors[2] = Color.FromArgb(
-                (2 * colors[0].R + colors[1].R) / 3,
-                (2 * colors[0].G + colors[1].G) / 3,
-                (2 * colors[0].B + colors[1].B) / 3
-            );
-
-            colors[3] = Color.FromArgb(
-                (colors[0].R + 2 * colors[1].R) / 3,
-                (colors[0].G + 2 * colors[1].G) / 3,
-                (colors[0].B + 2 * colors[1].B) / 3
-            );
-
-            return colors;
-        }
-
-        static Color Rgb565ToColor(ushort value)
-        {
-            int r = ((value >> 11) & 0x1F) << 3;
-            int g = ((value >> 5) & 0x3F) << 2;
-            int b = (value & 0x1F) << 3;
-
-            return Color.FromArgb(r, g, b);
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
         }
 
         public void Export()
         {
-            var bitmap = (Bitmap)pictureBox1.Image;
-            using (var sfd = new SaveFileDialog())
-            {
-                var isPng = Data.Components == 4;
-                sfd.Filter = isPng ? "PNG|*.png" : "JPG|*.jpg";
+            if (IsDisposed || Data == null || pictureBox1.Image is not Bitmap bitmap)
+                return;
 
-                if (sfd.ShowDialog() == DialogResult.OK)
-                {
-                    bitmap.Save(sfd.FileName, isPng ? System.Drawing.Imaging.ImageFormat.Png : System.Drawing.Imaging.ImageFormat.Jpeg);
-                }
-            }
+            var isPng = Data.Components == 4;
+            using var dialog = new SaveFileDialog { Filter = isPng ? "PNG|*.png" : "JPG|*.jpg" };
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+                bitmap.Save(dialog.FileName, isPng ? ImageFormat.Png : ImageFormat.Jpeg);
         }
     }
 }

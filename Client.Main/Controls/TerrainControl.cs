@@ -200,15 +200,32 @@ namespace Client.Main.Controls
                 _loader.SetTextureMapping(_pendingTextureMap, _replaceTextureMapping);
             }
 
-            _data = await _loader.LoadAsync();
+            var data = await _loader.LoadAsync();
+            if (!MuGame.IsMainThread && MuGame.Instance != null && MuGame.FrameIndex > 0)
+                await MuGame.YieldToNextFrameAsync($"Terrain.World{WorldIndex}.InitializeResources");
+            if (Status == GameControlStatus.Disposed)
+                return;
+
+            _data = data;
             _pendingTextureMap.Clear();
             _replaceTextureMapping = false;
 
             if (_data == null)
             {
-                Status = Models.GameControlStatus.Error;
+                if (Parent is WalkableWorldControl)
+                    throw new InvalidOperationException($"Terrain directory World{WorldIndex} is missing.");
+                // Menu and loading worlds can intentionally have no terrain.
                 return;
             }
+
+            const int tileCount = Constants.TERRAIN_SIZE * Constants.TERRAIN_SIZE;
+            if (Parent is WalkableWorldControl &&
+                (_data.Attributes?.TerrainWall?.Length != tileCount ||
+                 _data.HeightMap?.Length != tileCount ||
+                 _data.Mapping.Layer1?.Length != tileCount ||
+                 _data.Mapping.Layer2?.Length != tileCount ||
+                 _data.Mapping.Alpha?.Length != tileCount))
+                throw new InvalidOperationException($"World{WorldIndex} has incomplete terrain data (ATT, MAP or height map).");
 
             // Initialize sub-systems in order of dependency
             _lightManager = new TerrainLightManager(_data, this);

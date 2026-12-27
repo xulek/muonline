@@ -42,7 +42,6 @@ namespace Client.Main.Objects.Effects.Joints
         public float ScaleValue { get; set; }
         public float LifeTimeFrames { get; set; }
 
-        private float _gravity;
         private Vector3 _angle;
         private Vector3 _light = Vector3.One;
 
@@ -288,7 +287,7 @@ namespace Client.Main.Objects.Effects.Joints
 
         public override void DrawAfter(GameTime gameTime)
         {
-            if (Hidden || _ended || Status != GameControlStatus.Ready || _trailTexture == null)
+            if (Hidden || _ended || Status != GameControlStatus.Ready || _trailTexture is not { } texture)
                 return;
 
             var spriteBatch = GraphicsManager.Instance.Sprite;
@@ -296,15 +295,15 @@ namespace Client.Main.Objects.Effects.Joints
             if (ownBatch)
             {
                 using (new SpriteBatchScope(spriteBatch, SpriteSortMode.Deferred, BlendState.Additive, SamplerState.LinearClamp, DepthStencilState.DepthRead, RasterizerState.CullNone))
-                    DrawTrail(gameTime, spriteBatch);
+                    DrawTrail(spriteBatch, texture);
             }
             else
-                DrawTrail(gameTime, spriteBatch);
+                DrawTrail(spriteBatch, texture);
 
             base.DrawAfter(gameTime);
         }
 
-        private void DrawTrail(GameTime gameTime, SpriteBatch spriteBatch)
+        private void DrawTrail(SpriteBatch spriteBatch, Texture2D texture)
         {
             var camera = Camera.Instance;
             var viewport = GraphicsDevice.Viewport;
@@ -329,12 +328,12 @@ namespace Client.Main.Objects.Effects.Joints
                         Constants.RENDER_SCALE * 0.35f;
 
                     spriteBatch.Draw(
-                        _trailTexture,
+                        texture,
                         new Vector2(p.X, p.Y),
                         null,
                         tint,
                         0f,
-                        new Vector2(_trailTexture.Width * 0.5f, _trailTexture.Height * 0.5f),
+                        new Vector2(texture.Width * 0.5f, texture.Height * 0.5f),
                         screenScale,
                         SpriteEffects.None,
                         isLaser ? p.Z : 0.45f);

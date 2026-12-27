@@ -3,6 +3,7 @@ using MUnique.OpenMU.Network.Packets.ServerToClient;
 using Client.Main.Core.Utilities;
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Threading.Tasks;
 using Client.Main.Core.Client;
 using Client.Main.Controllers;
@@ -25,6 +26,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         private readonly CharacterState _characterState;
         private readonly NetworkManager _networkManager;
         private readonly TargetProtocolVersion _targetVersion;
+        private readonly bool _useExtendedItemFormat;
 
         // ───────────────────────── Constructors ─────────────────────────
         public InventoryHandler(
@@ -37,6 +39,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             _characterState = characterState;
             _networkManager = networkManager;
             _targetVersion = targetVersion;
+            _useExtendedItemFormat = networkManager?.GetCharacterService()?.UseExtendedItemFormat ?? true;
         }
 
         // ─────────────────────── Packet Handlers ────────────────────────
@@ -71,6 +74,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             }
             catch (Exception ex)
             {
+                _characterState.RequireInventoryRefresh();
                 _logger.LogError(ex, "Error processing CharacterInventory packet.");
             }
             return Task.CompletedTask;
@@ -134,33 +138,34 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0x22, 0x01)]  // ItemAddedToInventory
         public Task HandleItemAddedToInventoryAsync(Memory<byte> packet)
         {
-            if (_targetVersion >= TargetProtocolVersion.Season6)
+            if (_targetVersion == TargetProtocolVersion.Season6)
             {
                 // Season 6 extended client uses 0x22 without subcodes (slot is in header value).
                 return Task.CompletedTask;
             }
 
-            byte headerType = packet.Span[0];
             try
             {
-                int minLength = (headerType == 0xC1 || headerType == 0xC3) ? 4 : 5;
-                if (packet.Length < minLength + 1)
+                if (packet.Length < 5)
                 {
+                    _characterState.RequireInventoryRefresh();
                     _logger.LogWarning("ItemAddedToInventory packet too short: {Length}", packet.Length);
                     return Task.CompletedTask;
                 }
 
-                var itemAdded = new ItemAddedToInventory(packet);
+                ItemAddedToInventory itemAdded = packet;
                 var data = itemAdded.ItemData;
-                if (data.Length == 0)
+                if (itemAdded.InventorySlot >= 236 || !IsCompleteItem(data))
                 {
-                    _logger.LogWarning("ItemAddedToInventory contains no data.");
+                    _characterState.RequireInventoryRefresh();
+                    _logger.LogWarning("Invalid item added to inventory.");
                     return Task.CompletedTask;
                 }
 
-                _characterState.AddOrUpdateInventoryItem(itemAdded.InventorySlot, data.ToArray());
-                string itemName = ItemDatabase.GetItemName(data) ?? "Unknown Item";
-                _logger.LogInformation("Picked up '{ItemName}' into slot {Slot}.", itemName, itemAdded.InventorySlot);
+                var item = ItemDataParser.ReadStoredItem(data, _targetVersion);
+                _characterState.AddOrUpdateInventoryItem(itemAdded.InventorySlot, item);
+                if (_logger.IsEnabled(LogLevel.Information))
+                    _logger.LogInformation("Picked up '{ItemName}' into slot {Slot}.", ItemDatabase.GetItemName(item) ?? "Unknown Item", itemAdded.InventorySlot);
                 SoundController.Instance.PlayBuffer("Sound/pGetItem.wav");
             }
             catch (Exception ex)
@@ -183,7 +188,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     return Task.CompletedTask;
                 }
 
-                if (_targetVersion >= TargetProtocolVersion.Season6)
+                if (_targetVersion == TargetProtocolVersion.Season6 || packet.Span[0] == 0xC3)
                 {
                     byte value = packet.Span[3];
                     const byte NotGetItem = 0xFF;
@@ -201,7 +206,11 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                     if (value == GetItemZen)
                     {
-                        if (packet.Length >= InventoryMoneyUpdate.Length)
+                        if (packet.Length == ItemPickUpRequestFailed.Length)
+                        {
+                            ShowPickupChatMessage("Your inventory is full (money limit reached).");
+                        }
+                        else if (packet.Length >= InventoryMoneyUpdate.Length)
                         {
                             var moneyUpdate = new InventoryMoneyUpdate(packet);
                             bool hadPendingPickup = _characterState.PendingPickupRawId.HasValue;
@@ -236,23 +245,17 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
                     byte targetSlot = value;
                     int itemDataOffset = 4;
-                    if (packet.Length <= itemDataOffset)
+                    if (targetSlot >= 236 || !IsCompleteItem(packet.Span[itemDataOffset..]))
                     {
-                        _logger.LogWarning("Item pick-up success (slot {Slot}) has no item data.", targetSlot);
-                        ShowPickupChatMessage("Item pick-up error (missing item data).");
+                        _characterState.RequireInventoryRefresh();
+                        _logger.LogWarning("Invalid item data for pick-up into slot {Slot}.", targetSlot);
+                        ShowPickupChatMessage("Item pick-up error (invalid item data).");
                         _characterState.ClearPendingPickedItem();
                         ResetPendingPickupObject();
                         return Task.CompletedTask;
                     }
 
-                    ReadOnlySpan<byte> itemDataSpan = packet.Span.Slice(itemDataOffset);
-                    int itemLen;
-                    if (!ItemDataParser.TryGetExtendedItemLength(itemDataSpan, out itemLen) || itemDataOffset + itemLen > packet.Length)
-                    {
-                        itemLen = Math.Min(itemDataSpan.Length, 12);
-                    }
-
-                    var itemData = itemDataSpan.Slice(0, itemLen).ToArray();
+                    var itemData = ItemDataParser.ReadStoredItem(packet.Span[itemDataOffset..], _targetVersion);
                     _characterState.AddOrUpdateInventoryItem(targetSlot, itemData);
                     _characterState.ClearPendingPickedItem();
                     string itemName = ItemDatabase.GetItemName(itemData) ?? "Item";
@@ -355,7 +358,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
             MuGame.ScheduleOnMainThread(() =>
             {
-                if (MuGame.Instance.ActiveScene?.World is not WalkableWorldControl world)
+                if (MuGame.Instance?.ActiveScene?.World is not WalkableWorldControl world)
                     return;
 
                 ushort masked = (ushort)(rawId.Value & 0x7FFF);
@@ -401,181 +404,59 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             try
             {
                 var span = packet.Span;
-                if (span.Length < 5)
+                if (span.Length < 4 || span[0] is not (0xC1 or 0xC3) || span[1] != span.Length || span[2] != 0x24)
                 {
-                    _logger.LogWarning("ItemMoved/Failed packet too short: {Length}", packet.Length);
+                    _logger.LogWarning("Invalid item move header.");
                     return Task.CompletedTask;
                 }
 
-                bool isFailed = span[0] == 0xC3 && span.Length >= 4 && span[3] == 0xFF;
-                if (isFailed)
+                if (span[3] == 0xFF)
                 {
-                    if (_characterState.TryFinishPlayerShopMove(null, out byte failedShopFrom))
-                    {
-                        _characterState.NotifyPlayerShopMoveResult(failedShopFrom, 0, false);
-                        _characterState.RaiseInventoryChanged();
-                        MuGame.ScheduleOnMainThread(() => RequestDialog.ShowInfo("The server rejected the shop item move."));
+                    // The client keeps the original item until confirmation. A rejection may
+                    // carry no item data, so rebuild the preview from the unchanged storage.
+                    if (!_characterState.TryFinishStorageMove(null, 0, null, out var failed))
                         return Task.CompletedTask;
-                    }
-                    var failed = new ItemMoveRequestFailed(packet);
-                    var itemData = failed.ItemData.ToArray();
-                    // First, try restore inventory<->inventory failed move
-                    if (_characterState.TryConsumePendingInventoryMove(out var fromSlot, out _))
-                    {
-                        // Restore the item at original location
-                        _characterState.AddOrUpdateInventoryItem(fromSlot, itemData);
-                        _logger.LogWarning("Item move failed. Restored item at slot {From}", fromSlot);
-                        // Inform user
-                        MuGame.ScheduleOnMainThread(() =>
-                        {
-                            var gameScene = MuGame.Instance?.ActiveScene as Client.Main.Scenes.GameScene;
-                            gameScene?.ChatLog?.AddMessage("System", "Moving the item failed.", Client.Main.Models.MessageType.Error);
-                        });
-                    }
-                    // Then, try restore any pending storage move (vault <-> inventory)
-                    else if (_characterState.TryConsumePendingVaultMove(out var vFrom, out var vTo))
-                    {
-                        // If the move originated from vault -> inventory, vFrom represents the vault slot and vTo == 0xFF
-                        // Restore the item back into the vault at its original slot.
-                        _characterState.AddOrUpdateVaultItem(vFrom, itemData);
-                        _characterState.RaiseVaultItemsChanged();
-                        _logger.LogWarning("Storage move failed. Restored vault item at slot {From}", vFrom);
 
-                        // As a best-effort, also refresh inventory UI so any temporary visuals get reset.
-                        MuGame.ScheduleOnMainThread(() =>
-                        {
-                            _characterState.RaiseInventoryChanged();
-                            var gameScene = MuGame.Instance?.ActiveScene as Client.Main.Scenes.GameScene;
-                            gameScene?.ChatLog?.AddMessage("System", "Moving the item failed.", Client.Main.Models.MessageType.Error);
-                        });
-                    }
-                    // Chaos machine storage move failed
-                    else if (_characterState.TryConsumePendingChaosMachineMove(out var cFrom, out var cTo))
+                    MuGame.ScheduleOnMainThread(() =>
                     {
-                        _characterState.AddOrUpdateChaosMachineItem(cFrom, itemData);
-                        _characterState.RaiseChaosMachineItemsChanged();
-                        _logger.LogWarning("Chaos machine move failed. Restored item at slot {From}", cFrom);
-
-                        MuGame.ScheduleOnMainThread(() =>
-                        {
-                            _characterState.RaiseInventoryChanged();
-                            var gameScene = MuGame.Instance?.ActiveScene as Client.Main.Scenes.GameScene;
-                            gameScene?.ChatLog?.AddMessage("System", "Moving the item failed.", Client.Main.Models.MessageType.Error);
-                        });
-                    }
-                    else
-                    {
-                        _logger.LogWarning("Item move failed, but no pending move was stashed by client.");
-                        MuGame.ScheduleOnMainThread(() =>
-                        {
-                            var gameScene = MuGame.Instance?.ActiveScene as Client.Main.Scenes.GameScene;
-                            gameScene?.ChatLog?.AddMessage("System", "Moving the item failed.", Client.Main.Models.MessageType.Error);
-                        });
-                    }
+                        if (failed.IsShop)
+                            RequestDialog.ShowInfo("The server rejected the shop item move.");
+                        else if (MuGame.Instance?.ActiveScene is Client.Main.Scenes.GameScene scene)
+                            scene.ChatLog?.AddMessage("System", "Moving the item failed.", MessageType.Error);
+                    });
+                    return Task.CompletedTask;
                 }
-                else
+
+                if (span.Length <= 5)
                 {
-                    var moved = new ItemMoved(packet);
-                    var targetStore = moved.TargetStorageType;
-                    byte toSlot = moved.TargetSlot;
-                    var itemData = moved.ItemData.ToArray();
-
-                    if (_characterState.IsPlayerShopMovePending &&
-                        (targetStore == ItemStorageKind.Inventory || targetStore == ItemStorageKind.PlayerShop) &&
-                        ((_targetVersion == TargetProtocolVersion.Season6 &&
-                          (!ItemDataParser.TryGetExtendedItemLength(itemData, out int shopItemLength) || shopItemLength != itemData.Length)) ||
-                         (_targetVersion != TargetProtocolVersion.Season6 && itemData.Length < 7)))
-                    {
-                        _logger.LogWarning("Invalid item data in pending player shop move response.");
-                        return Task.CompletedTask;
-                    }
-                    if ((targetStore == ItemStorageKind.Inventory || targetStore == ItemStorageKind.PlayerShop) &&
-                        _characterState.TryFinishPlayerShopMove(toSlot, out byte shopFrom))
-                    {
-                        if (shopFrom != toSlot) _characterState.RemoveInventoryItem(shopFrom);
-                        _characterState.AddOrUpdateInventoryItem(toSlot, itemData);
-                        _characterState.NotifyPlayerShopMoveResult(shopFrom, toSlot, true);
-                        return Task.CompletedTask;
-                    }
-
-                    if (targetStore == ItemStorageKind.Vault)
-                    {
-                        // Clear any pending storage move information
-                        if (_characterState.TryConsumePendingVaultMove(out var from, out var to))
-                        {
-                            if (from != to)
-                            {
-                                _characterState.RemoveVaultItem(from);
-                            }
-                        }
-                        // If the move originated from Inventory -> Vault, remove the source inventory slot now.
-                        if (_characterState.TryConsumePendingInventoryMove(out var invFrom, out var _))
-                        {
-                            _characterState.RemoveInventoryItem(invFrom);
-                        }
-
-                        _characterState.AddOrUpdateVaultItem(toSlot, itemData);
-                        _characterState.RaiseVaultItemsChanged();
-                        _logger.LogInformation("Vault item moved to slot {To}.", toSlot);
-                    }
-                    else if (ChaosMixControl.IsMixStorage(targetStore))
-                    {
-                        // Clear any pending chaos machine move information (for chaos->chaos moves)
-                        if (_characterState.TryConsumePendingChaosMachineMove(out var from, out var to))
-                        {
-                            if (from != to)
-                            {
-                                _characterState.RemoveChaosMachineItem(from);
-                            }
-                        }
-
-                        // If the move originated from Inventory -> ChaosMachine, remove the source inventory slot now.
-                        if (_characterState.TryConsumePendingInventoryMove(out var invFrom, out var _))
-                        {
-                            _characterState.RemoveInventoryItem(invFrom);
-                        }
-
-                        _characterState.AddOrUpdateChaosMachineItem(toSlot, itemData);
-                        _characterState.RaiseChaosMachineItemsChanged();
-                        _logger.LogInformation("Chaos machine item moved to slot {To}.", toSlot);
-                    }
-                    else // Inventory or others -> inventory fallback
-                    {
-                        // If we had a pending vault->inventory move, remove from vault
-                        if (_characterState.TryConsumePendingVaultMove(out var vf, out var vt))
-                        {
-                            _characterState.RemoveVaultItem(vf);
-                            _characterState.RaiseVaultItemsChanged();
-                        }
-                        // If we had a pending chaos machine->inventory move, remove from chaos machine
-                        if (_characterState.TryConsumePendingChaosMachineMove(out var cf, out var ct))
-                        {
-                            _characterState.RemoveChaosMachineItem(cf);
-                            _characterState.RaiseChaosMachineItemsChanged();
-                        }
-                        if (_characterState.TryConsumePendingInventoryMove(out var fromSlot, out var pendingTo))
-                        {
-                            if (fromSlot != toSlot)
-                            {
-                                _characterState.RemoveInventoryItem(fromSlot);
-                            }
-                            _characterState.AddOrUpdateInventoryItem(toSlot, itemData);
-                            _logger.LogInformation("Item moved: {From} -> {To}", fromSlot, toSlot);
-                        }
-                        else
-                        {
-                            // No pending move stashed; best effort update
-                            _characterState.AddOrUpdateInventoryItem(toSlot, itemData);
-                            _logger.LogInformation("Item moved to slot {To}, no pending move available.", toSlot);
-                        }
-
-                        // Ensure inventory UI refreshes (e.g. when moving items from vault/chaos machine into inventory).
-                        _characterState.RaiseInventoryChanged();
-                    }
+                    _logger.LogWarning("Item move confirmation has no item data.");
+                    return Task.CompletedTask;
                 }
+
+                ItemMoved moved = packet;
+                var target = moved.TargetStorageType;
+                byte slot = moved.TargetSlot;
+                if (target is not (ItemStorageKind.Inventory or ItemStorageKind.PlayerShop or ItemStorageKind.Vault or ItemStorageKind.Trade)
+                    && !ChaosMixControl.IsMixStorage(target))
+                {
+                    _logger.LogWarning("Unknown move destination {Storage}.", target);
+                    return Task.CompletedTask;
+                }
+
+                var data = span[5..];
+                if (!IsCompleteItem(data))
+                {
+                    _logger.LogWarning("Invalid item data in move confirmation.");
+                    return Task.CompletedTask;
+                }
+
+                // 0x24 is an acknowledgement. Independent inventory updates have their own handlers.
+                if (!_characterState.TryFinishStorageMove(target, slot, ItemDataParser.ReadStoredItem(data, _targetVersion), out _))
+                    _logger.LogWarning("Unmatched move confirmation for {Storage}[{Slot}].", target, slot);
             }
             catch (Exception ex)
             {
+                _characterState.RequireInventoryRefresh();
                 _logger.LogError(ex, "Error parsing ItemMoved/Failed (0x24) packet.");
             }
             return Task.CompletedTask;
@@ -589,7 +470,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 var span = packet.Span;
                 if (span.Length < 5 || span[0] != 0xC1 || span[2] != 0x23)
                 {
-                    _logger.LogWarning("Unexpected DropItem ack format. Data: {Data}", Convert.ToHexString(span));
+                    if (_logger.IsEnabled(LogLevel.Warning))
+                        _logger.LogWarning("Unexpected DropItem ack format. Data: {Data}", Convert.ToHexString(span));
                     return Task.CompletedTask;
                 }
 
@@ -646,7 +528,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             try
             {
                 uint hp = 0, sd = 0;
-                bool extended = packet.Length >= ItemConsumptionFailedExtended.Length && _targetVersion >= TargetProtocolVersion.Season6;
+                bool extended = packet.Length >= ItemConsumptionFailedExtended.Length && _targetVersion == TargetProtocolVersion.Season6;
                 if (extended)
                 {
                     var stats = new ItemConsumptionFailedExtended(packet);
@@ -682,45 +564,20 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                if (packet.Length < 6)
+                if (packet.Length < 6 || packet.Span[4] >= 236 || !IsCompleteItem(packet.Span[5..]))
                 {
-                    _logger.LogWarning("InventoryItemUpgraded packet too short: {Length}", packet.Length);
+                    _characterState.RequireInventoryRefresh();
+                    _logger.LogWarning("Invalid InventoryItemUpgraded packet ({Length} bytes).", packet.Length);
                     return Task.CompletedTask;
                 }
 
-                if (_targetVersion >= TargetProtocolVersion.Season6)
-                {
-                    byte slot = packet.Span[4];
-                    int itemDataOffset = 5;
-                    if (packet.Length <= itemDataOffset)
-                    {
-                        _logger.LogWarning("InventoryItemUpgraded packet missing item data: {Length}", packet.Length);
-                        return Task.CompletedTask;
-                    }
-
-                    ReadOnlySpan<byte> itemSpan = packet.Span.Slice(itemDataOffset);
-                    int itemLen;
-                    if (!ItemDataParser.TryGetExtendedItemLength(itemSpan, out itemLen) || itemDataOffset + itemLen > packet.Length)
-                    {
-                        itemLen = Math.Min(itemSpan.Length, 12);
-                    }
-
-                    var data = itemSpan.Slice(0, itemLen).ToArray();
-                    _characterState.AddOrUpdateInventoryItem(slot, data);
-                    string itemName = ItemDatabase.GetItemName(data) ?? "Unknown Item";
-                    _logger.LogInformation("Item upgraded in slot {Slot}: {ItemName}", slot, itemName);
-                    string sound = GetModifiedItemSound(data);
-                    if (sound != null)
-                        MuGame.ScheduleOnMainThread(() => SoundController.Instance.PlayBuffer(sound));
-                }
-                else
-                {
-                    var upgraded = new InventoryItemUpgraded(packet);
-                    var data = upgraded.ItemData.ToArray();
-                    _characterState.AddOrUpdateInventoryItem(upgraded.InventorySlot, data);
-                    string itemName = ItemDatabase.GetItemName(data) ?? "Unknown Item";
-                    _logger.LogInformation("Item upgraded in slot {Slot}: {ItemName}", upgraded.InventorySlot, itemName);
-                }
+                byte slot = packet.Span[4];
+                var data = ItemDataParser.ReadStoredItem(packet.Span[5..], _targetVersion);
+                _characterState.AddOrUpdateInventoryItem(slot, data);
+                if (_logger.IsEnabled(LogLevel.Information))
+                    _logger.LogInformation("Item upgraded in slot {Slot}: {ItemName}", slot, ItemDatabase.GetItemName(data) ?? "Unknown Item");
+                if (_targetVersion == TargetProtocolVersion.Season6 && GetModifiedItemSound(data) is { } sound)
+                    MuGame.ScheduleOnMainThread(() => SoundController.Instance.PlayBuffer(sound));
             }
             catch (Exception ex)
             {
@@ -747,115 +604,84 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         /// </summary>
         private void UpdateInventoryFromPacket(ReadOnlySpan<byte> span)
         {
-            _characterState.ClearInventory();
-
-            int count = 0, offset = 0, dataSize = 0;
-            switch (_targetVersion)
+            if (!TryReadInventory(span, out var items))
             {
-                case TargetProtocolVersion.Season6:
-                    if (span.Length < 6)
-                    {
-                        _logger.LogWarning("Inventory packet too short for S6 header: {Length}", span.Length);
-                        return;
-                    }
-
-                    count = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(4, 2));
-                    offset = 6;
-                    _logger.LogInformation("Updating inventory (S6): {Count} items.", count);
-                    break;
-
-                case TargetProtocolVersion.Version097:
-                    if (span[0] != 0xC1 || span[2] != 0x10)
-                    {
-                        _logger.LogWarning("Unexpected packet instead of 0.97 inventory.");
-                        return;
-                    }
-                    count = span[4];
-                    offset = 5;
-                    dataSize = 11;
-                    _logger.LogInformation("Updating inventory (0.97): {Count} items.", count);
-                    break;
-
-                case TargetProtocolVersion.Version075:
-                    if (span[0] != 0xC1 || span[2] != 0x10)
-                    {
-                        _logger.LogWarning("Unexpected packet instead of 0.75 inventory.");
-                        return;
-                    }
-                    count = span[4];
-                    offset = 5;
-                    dataSize = 7;
-                    _logger.LogInformation("Updating inventory (0.75): {Count} items.", count);
-                    break;
-
-                default:
-                    _logger.LogWarning("Inventory handling not implemented for version {Version}.", _targetVersion);
-                    return;
+                _characterState.RequireInventoryRefresh();
+                _logger.LogWarning("Rejected incomplete or inconsistent inventory snapshot ({Length} bytes).", span.Length);
+                return;
             }
 
-            int slotSize = 1 + dataSize;
-            int pos = offset;
-            if (_targetVersion == TargetProtocolVersion.Season6)
+            if (!_characterState.TryReplaceInventory(items))
             {
-                int remaining = span.Length - offset;
-                bool fixedLength = count > 0 && remaining == count * (1 + 12);
-                dataSize = fixedLength ? 12 : 0;
+                _logger.LogWarning("Inventory snapshot deferred while an item move is pending.");
+                return;
+            }
+            _logger.LogInformation("Updated inventory ({Version}): {Count} items.", _targetVersion, items.Count);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                foreach (var (slot, data) in items)
+                    _logger.LogDebug("Slot {Slot}: {Name} (DataLen: {Len})", slot, ItemDatabase.GetItemName(data) ?? "Unknown Item", data.Length);
+            }
+        }
 
-                for (int i = 0; i < count; i++)
-                {
-                    if (pos + 1 > span.Length)
-                    {
-                        _logger.LogWarning("Inventory packet too short parsing item {Index}.", i);
-                        break;
-                    }
+        private bool IsCompleteItem(ReadOnlySpan<byte> data) =>
+            ItemDataParser.IsCompleteItem(data, _targetVersion, _useExtendedItemFormat);
 
-                    byte slot = span[pos];
-                    pos += 1;
+        private bool TryReadInventory(ReadOnlySpan<byte> span, out ConcurrentDictionary<byte, byte[]> items)
+        {
+            items = null;
+            if (span.Length < 5) return false;
 
-                    ReadOnlySpan<byte> itemSpan = span.Slice(pos);
-                    int length = dataSize;
-                    if (!fixedLength)
-                    {
-                        if (!ItemDataParser.TryGetExtendedItemLength(itemSpan, out length) || pos + length > span.Length)
-                        {
-                            _logger.LogWarning("Inventory item {Index} has invalid extended data length.", i);
-                            break;
-                        }
-                    }
-
-                    if (pos + length > span.Length)
-                    {
-                        _logger.LogWarning("Inventory packet too short parsing item {Index}.", i);
-                        break;
-                    }
-
-                    var itemData = span.Slice(pos, length).ToArray();
-                    pos += length;
-
-                    _characterState.AddOrUpdateInventoryItem(slot, itemData);
-
-                    string name = ItemDatabase.GetItemName(itemData) ?? "Unknown Item";
-                    _logger.LogDebug("Slot {Slot}: {Name} (DataLen: {Len})", slot, name, length);
-                }
+            int pos, count;
+            bool wide = span[0] is 0xC2 or 0xC4;
+            if (wide)
+            {
+                if (span.Length < 6 || span[3] != 0xF3 || span[4] != 0x10 ||
+                    BinaryPrimitives.ReadUInt16BigEndian(span[1..]) != span.Length) return false;
+                count = span[5];
+                pos = 6;
+            }
+            else if (_targetVersion == TargetProtocolVersion.Season6)
+            {
+                if (span.Length < 6 || span[0] is not (0xC1 or 0xC3) || span[1] != span.Length ||
+                    span[2] != 0xF3 || span[3] != 0x10) return false;
+                count = BinaryPrimitives.ReadUInt16LittleEndian(span[4..]);
+                pos = 6;
             }
             else
             {
-                for (int i = 0; i < count; i++, pos += slotSize)
-                {
-                    if (pos + slotSize > span.Length)
-                    {
-                        _logger.LogWarning("Inventory packet too short parsing item {Index}.", i);
-                        break;
-                    }
-
-                    byte slot = span[pos];
-                    var itemData = span.Slice(pos + 1, dataSize).ToArray();
-                    _characterState.AddOrUpdateInventoryItem(slot, itemData);
-
-                    string name = ItemDatabase.GetItemName(itemData) ?? "Unknown Item";
-                    _logger.LogDebug("Slot {Slot}: {Name} (DataLen: {Len})", slot, name, dataSize);
-                }
+                if (span[0] != 0xC1 || span[1] != span.Length ||
+                    (span[2] != 0x10 && !(span[2] == 0xF3 && span[3] == 0x10))) return false;
+                count = span[4];
+                pos = 5;
             }
+
+            // An 11-byte and a 13-byte extended item have the same total length as
+            // two fixed-size items. OpenMU uses wide lists for its compact items too.
+            int dataSize = _targetVersion switch
+            {
+                TargetProtocolVersion.Season6 => _useExtendedItemFormat ? 0 : 12,
+                TargetProtocolVersion.Version097 => wide && span.Length - pos != count * 12 ? 4 : 11,
+                TargetProtocolVersion.Version075 => wide && span.Length - pos != count * 8 ? 3 : 7,
+                _ => -1
+            };
+            if (dataSize < 0 || count > 236) return false;
+
+            items = new ConcurrentDictionary<byte, byte[]>();
+            for (int i = 0; i < count; i++)
+            {
+                if (pos >= span.Length) return false;
+                byte slot = span[pos++];
+                if (slot >= 236) return false;
+                int length = dataSize;
+                if (length == 0 && !ItemDataParser.TryGetExtendedItemLength(span[pos..], out length))
+                    return false;
+                if (length > span.Length - pos) return false;
+                var data = span.Slice(pos, length);
+                if (!items.TryAdd(slot, ItemDataParser.ReadStoredItem(data, _targetVersion))) return false;
+                pos += length;
+            }
+            return pos == span.Length;
         }
     }
 }

@@ -154,14 +154,14 @@ namespace Client.Main.Objects.Worlds.Raklion
                 var spriteBatch = GraphicsManager.Instance.Sprite;
                 var device = GraphicsManager.Instance.GraphicsDevice;
                 var camera = Camera.Instance;
-                if (spriteBatch != null && device != null && _flakeTexture != null)
+                if (spriteBatch != null && device != null && _flakeTexture is { } flakeTexture)
                 {
-                    DrawFlakes(spriteBatch, device.Viewport, camera.ViewProjection, camera);
+                    DrawFlakes(spriteBatch, device.Viewport, camera.ViewProjection, camera, flakeTexture);
                 }
             }
         }
 
-        private void DrawFlakes(SpriteBatch spriteBatch, Viewport viewport, Matrix viewProjection, Camera camera)
+        private void DrawFlakes(SpriteBatch spriteBatch, Viewport viewport, Matrix viewProjection, Camera camera, Texture2D flakeTexture)
         {
             void draw()
             {
@@ -183,7 +183,7 @@ namespace Client.Main.Objects.Worlds.Raklion
                 if (pixelsPerUnit <= 0f)
                     return;
 
-                Vector2 center = new(_flakeTexture.Width * 0.5f, _flakeTexture.Height * 0.5f);
+                Vector2 center = new(flakeTexture.Width * 0.5f, flakeTexture.Height * 0.5f);
 
                 for (int i = 0; i < _flakes.Length; i++)
                 {
@@ -208,13 +208,13 @@ namespace Client.Main.Objects.Worlds.Raklion
 
                     float sizePx = flake.Scale * pixelsPerUnit;
                     spriteBatch.Draw(
-                        _flakeTexture,
+                        flakeTexture,
                         new Vector2(screenX, screenY),
                         null,
                         Color.White,
                         0f,
                         center,
-                        sizePx / _flakeTexture.Width,
+                        sizePx / flakeTexture.Width,
                         SpriteEffects.None,
                         depth);
                 }

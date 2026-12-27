@@ -114,8 +114,11 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SHOW_RINGS") is { } restore)
     if (restore.Length > 2 && restore.Split(':') is [var from, var to] && byte.TryParse(from, out var f) && byte.TryParse(to, out var t)
         && gmState.GetInventoryItems().TryGetValue(f, out var moving))
     {
-        await gm.GetCharacterService().SendItemMoveRequestAsync(f, t, TargetProtocolVersion.Season6, moving);
-        Console.WriteLine(await WaitFor(() => gmState.GetInventoryItems().ContainsKey(t), 6) ? $"moved {f} -> {t}" : $"move {f} -> {t} failed");
+        if (!gmState.StashPendingInventoryMove(f, t)) throw new InvalidOperationException("Another item move is pending.");
+        await gm.GetCharacterService().SendItemMoveRequestAsync(f, t, gm.TargetVersion, moving);
+        bool moved = await WaitFor(() => !gmState.IsStorageMovePending &&
+            gmState.GetInventoryItems().TryGetValue(t, out var item) && item.SequenceEqual(moving), 6);
+        Console.WriteLine(moved ? $"moved {f} -> {t}" : $"move {f} -> {t} failed");
     }
     await gm.DisposeAsync();
     return 0;

@@ -35,6 +35,16 @@ namespace Client.Main.Diagnostics
     public static partial class StressHarness
     {
         public static bool Enabled { get; } = Environment.GetEnvironmentVariable("MU_STRESS") == "1";
+#if PERFORMANCE_RELEASE
+        private static readonly bool PerformanceRelease = true;
+#else
+        private static readonly bool PerformanceRelease = false;
+#endif
+#if DEBUG
+        private const bool DebugBuild = true;
+#else
+        private const bool DebugBuild = false;
+#endif
 
         private enum Phase { WaitingForScene, Settle, Spawn, Warmup, Measure, Despawn, Inventory, PauseMenu, Windows, MapChange, Hover, GrassToggle, Birds, BackItems, Hud, Shot, HeroWalk, PerformanceSuite, Done }
 
@@ -109,6 +119,7 @@ namespace Client.Main.Diagnostics
         {
             public double UpdateMs, DrawMs, CpuMs, WorldObjectsMs, ShadowMs, TerrainMs, SceneAfterMs, WorldCullMs, WorldHoverMs, ScopePumpMs;
             public long Visible, ModelObjects, AnimationUpdates, CrowdObjects, CrowdDraws, CrowdPoses, RejectedObjects, RejectedMesh, DrawCallsEstimate;
+            public int MinReadyPlayers, MinVisiblePlayers;
         }
 
         /// <summary>Called once at startup instead of connecting and showing the login scene.</summary>
@@ -121,6 +132,11 @@ namespace Client.Main.Diagnostics
             _measureSeconds = ParseInt("MU_STRESS_SECONDS", 8);
             _outPath = Environment.GetEnvironmentVariable("MU_STRESS_OUT") ?? Path.Combine(AppContext.BaseDirectory, "stress-results.csv");
             _label = Environment.GetEnvironmentVariable("MU_STRESS_LABEL") ?? string.Empty;
+            if (PerformanceSuiteProfiling && PerformanceRelease)
+            {
+                FailPerformanceSuite(game, "Build Release with -p:PerformanceRelease=false for pass profiling.");
+                return;
+            }
             if (PerformanceSuiteEnabled && !ConfigurePerformanceSuite(game))
                 return;
 
@@ -218,6 +234,11 @@ namespace Client.Main.Diagnostics
                 }
                 catch (Exception ex)
                 {
+                    if (PerformanceSuiteEnabled || PlayerCount > 0)
+                    {
+                        MuGame.ScheduleOnMainThread(() => FailPerformanceSuite(game, $"Scene data load failed: {ex}"));
+                        return;
+                    }
                     Console.WriteLine($"[stress] scene data load failed: {ex}");
                 }
 
@@ -245,7 +266,7 @@ namespace Client.Main.Diagnostics
                 Console.WriteLine($"[stress] available adapter: {adapter.Description} default={ReferenceEquals(adapter, Microsoft.Xna.Framework.Graphics.GraphicsAdapter.DefaultAdapter)}");
             foreach (var (effectName, error) in GraphicsManager.Instance.EffectLoadErrors)
                 Console.WriteLine($"[stress] effect {effectName} failed to load: {error}");
-            Console.WriteLine($"[stress] graphics: dlShader={Constants.ENABLE_DYNAMIC_LIGHTING_SHADER} terrainGpu={Constants.ENABLE_TERRAIN_GPU_LIGHTING} dynLights={Constants.ENABLE_DYNAMIC_LIGHTS} itemMat={Constants.ENABLE_ITEM_MATERIAL_SHADER} monsterMat={Constants.ENABLE_MONSTER_MATERIAL_SHADER} grass={Constants.DRAW_GRASS} hqTex={Constants.HIGH_QUALITY_TEXTURES} scale={Constants.RENDER_SCALE} msaa={Constants.MSAA_ENABLED} igpu={Constants.OPTIMIZE_FOR_INTEGRATED_GPU} shadowMap={Constants.ENABLE_SHADOW_MAPPING} gpuSkin={Constants.ENABLE_GPU_SKINNING}");
+            Console.WriteLine($"[stress] graphics: dlShader={Constants.ENABLE_DYNAMIC_LIGHTING_SHADER} terrainGpu={Constants.ENABLE_TERRAIN_GPU_LIGHTING} dynLights={Constants.ENABLE_DYNAMIC_LIGHTS} itemMat={Constants.ENABLE_ITEM_MATERIAL_SHADER} monsterMat={Constants.ENABLE_MONSTER_MATERIAL_SHADER} grass={Constants.DRAW_GRASS} hqTex={Constants.HIGH_QUALITY_TEXTURES} scale={Constants.RENDER_SCALE} msaa={Constants.MSAA_ENABLED} msaaSamples={Constants.MSAA_SAMPLES} vsync={game.IsVSyncEnabled} igpu={Constants.OPTIMIZE_FOR_INTEGRATED_GPU} shadowMap={Constants.ENABLE_SHADOW_MAPPING} gpuSkin={Constants.ENABLE_GPU_SKINNING}");
             Console.WriteLine($"[stress] start: types {string.Join(",", Types)}, count {_count}, children {Constants.ENABLE_WALKER_CROWD_INSTANCING_WITH_CHILDREN}, crowd {Constants.ENABLE_WALKER_CROWD_INSTANCING}");
         }
 
@@ -379,6 +400,23 @@ namespace Client.Main.Diagnostics
                         }
                         else
                         {
+                            if (PlayerCount > 0)
+                            {
+                                int margin = PlayerGridSide - 1;
+                                if (HeroX < margin || HeroX > byte.MaxValue - margin || HeroY < margin || HeroY > byte.MaxValue - margin)
+                                {
+                                    FailPerformanceSuite(game, $"MU_STRESS_POS must leave a {margin}-tile margin for {PlayerCount} players.");
+                                    return;
+                                }
+                                if (game.ActiveScene is not GameScene { Hero: { } crowdHero })
+                                {
+                                    FailPerformanceSuite(game, "The crowd workload lost its game scene.");
+                                    return;
+                                }
+                                // Some offline worlds replace the requested position during scene setup.
+                                crowdHero.Location = new Vector2(HeroX, HeroY);
+                                crowdHero.SnapToTerrainHeight();
+                            }
                             Next(Phase.Spawn);
                         }
                     }
@@ -511,17 +549,38 @@ namespace Client.Main.Diagnostics
                     Wander(game);
                     ReplayMonsterAttacks(game);
                     SwitchPresetOnce(elapsed);
-                    if (elapsed >= _warmupSeconds) Next(Phase.Measure);
+                    if (elapsed >= _warmupSeconds)
+                    {
+                        if (PlayerCount > 0)
+                            _renderFailuresAtStart = RenderFailures(game.ActiveScene?.World);
+                        Next(Phase.Measure);
+                    }
                     break;
 
                 case Phase.Measure:
                     Accumulate(game, frame);
+                    if (_typeIndex >= 0 && PlayerCount > 0)
+                        RecordPlayerCounts(game.ActiveScene?.World);
                     Trace(elapsed, frame);
                     Wander(game);
                     ReplayMonsterAttacks(game);
                     if (elapsed >= _measureSeconds)
                     {
                         WriteRow(game, elapsed);
+                        if (PlayerCount > 0)
+                        {
+                            if (game.ActiveScene?.World is not WalkableWorldControl { Visible: true } crowdWorld ||
+                                _renderFailuresAtStart != RenderFailures(crowdWorld))
+                            {
+                                Finish(game, "Crowd workload lost its world or encountered a render failure.");
+                                return;
+                            }
+                            if (_typeIndex >= 0 && (_sum.MinReadyPlayers != PlayerCount || _sum.MinVisiblePlayers == 0))
+                            {
+                                Finish(game, $"Expected {PlayerCount} ready players and at least one visible, observed minima of {_sum.MinReadyPlayers} ready and {_sum.MinVisiblePlayers} visible.");
+                                return;
+                            }
+                        }
                         Next(Phase.Despawn);
                     }
                     break;
@@ -1634,15 +1693,17 @@ namespace Client.Main.Diagnostics
             string name = _typeIndex < 0 ? "-" : Core.Utilities.NpcDatabase.GetNpcName(Types[_typeIndex]);
             double n = Math.Max(1, _frames);
             string F(double v) => v.ToString("F2", CultureInfo.InvariantCulture);
+            string Timing(double total) => PerformanceRelease ? string.Empty : F(total / n);
             string row = string.Join(";",
                 _label, type, name, _typeIndex < 0 ? 0 : _count,
-                F(_frames / seconds), F(_sum.CpuMs / n), F(_sum.UpdateMs / n), F(_sum.DrawMs / n),
-                F(_sum.WorldObjectsMs / n), F(_sum.ShadowMs / n), F(_sum.TerrainMs / n), F(_sum.SceneAfterMs / n),
-                F(_sum.WorldCullMs / n), F(_sum.WorldHoverMs / n), F(_sum.ScopePumpMs / n),
+                F(_frames / seconds), Timing(_sum.CpuMs), Timing(_sum.UpdateMs), Timing(_sum.DrawMs),
+                Timing(_sum.WorldObjectsMs), Timing(_sum.ShadowMs), Timing(_sum.TerrainMs), Timing(_sum.SceneAfterMs),
+                Timing(_sum.WorldCullMs), Timing(_sum.WorldHoverMs), Timing(_sum.ScopePumpMs),
                 F(_sum.Visible / n), F(_sum.ModelObjects / n), F(_sum.AnimationUpdates / n),
                 F(_sum.CrowdObjects / n), F(_sum.CrowdDraws / n), F(_sum.CrowdPoses / n),
                 F(_sum.RejectedObjects / n), F(_sum.RejectedMesh / n), F(_sum.DrawCallsEstimate / n),
-                (ModelObject.LastFrameWalkerCrowdTopRejections ?? string.Empty).Replace(';', ','));
+                (ModelObject.LastFrameWalkerCrowdTopRejections ?? string.Empty).Replace(';', ','),
+                _sum.MinReadyPlayers, _sum.MinVisiblePlayers, PerformanceRelease, DebugBuild);
             Rows.Add(row);
             Console.WriteLine($"[stress] {row}");
             SaveScreenshot(game, $"{_label}_{type}");
@@ -1737,16 +1798,25 @@ namespace Client.Main.Diagnostics
         private static void Finish(MuGame game, string error)
         {
             _phase = Phase.Done;
-            const string header = "label;type;name;count;fps;cpuMs;updateMs;drawMs;worldObjectsMs;shadowMs;terrainMs;sceneAfterMs;cullMs;hoverMs;scopePumpMs;visible;modelObjects;animUpdates;crowdObjects;crowdDraws;crowdPoses;rejectedObj;rejectedMesh;drawCalls;topRejected";
-            bool exists = File.Exists(_outPath);
+            const string header = "label;type;name;count;fps;cpuMs;updateMs;drawMs;worldObjectsMs;shadowMs;terrainMs;sceneAfterMs;cullMs;hoverMs;scopePumpMs;visible;modelObjects;animUpdates;crowdObjects;crowdDraws;crowdPoses;rejectedObj;rejectedMesh;drawCalls;topRejected;minReadyPlayers;minVisiblePlayers;performanceRelease;debugBuild";
+            string existingHeader = File.Exists(_outPath) ? File.ReadLines(_outPath).FirstOrDefault() : null;
+            if (existingHeader != null && existingHeader != header)
+            {
+                FailPerformanceSuite(game, $"Incompatible CSV header in '{_outPath}'. Select a new MU_STRESS_OUT file.");
+                return;
+            }
             var text = new StringBuilder();
-            if (!exists) text.AppendLine(header);
+            if (existingHeader == null) text.AppendLine(header);
             foreach (var row in Rows) text.AppendLine(row);
             if (error != null) text.AppendLine($"{_label};error;{error}");
             File.AppendAllText(_outPath, text.ToString());
             Console.WriteLine($"[stress] done -> {_outPath}");
-            if (error == null)
-                PrintMicrobenchmarks();
+            if (error != null)
+            {
+                FailPerformanceSuite(game, error);
+                return;
+            }
+            PrintMicrobenchmarks();
             game.Exit();
         }
 
@@ -2000,6 +2070,7 @@ namespace Client.Main.Diagnostics
         // glow levels and wings around the hero for every scene; MU_STRESS_PLAYER_WINGS=0 removes the wings,
         // MU_STRESS_PLAYER_SAME=1 gives everybody the same class and equipment. MU_STRESS_COUNT=0: players only.
         private static readonly int PlayerCount = int.TryParse(Environment.GetEnvironmentVariable("MU_STRESS_PLAYERS"), out int players) ? players : 0;
+        private static readonly int PlayerGridSide = (int)Math.Ceiling(Math.Sqrt(Math.Max(0, PlayerCount)));
         private static readonly bool PlayerWings = Environment.GetEnvironmentVariable("MU_STRESS_PLAYER_WINGS") != "0";
         private static readonly bool PlayerSame = Environment.GetEnvironmentVariable("MU_STRESS_PLAYER_SAME") == "1";
         private const ushort FirstPlayerId = 0x0400;
@@ -2010,18 +2081,36 @@ namespace Client.Main.Diagnostics
 
         private static void SpawnPlayers()
         {
-            if (PlayerCount <= 0)
-                return;
-
-            int side = (int)Math.Ceiling(Math.Sqrt(PlayerCount));
+            int side = PlayerGridSide;
+            int margin = side - 1;
             for (int i = 0; i < PlayerCount; i++)
             {
                 int v = PlayerSame ? 1 : i;
                 byte classValue = PlayerClasses[v % PlayerClasses.Length];
-                byte x = (byte)(HeroX - side + (i % side) * 2 + 1);
-                byte y = (byte)(HeroY - side + (i / side) * 2 + 1);
+                byte x = checked((byte)(HeroX - margin + (i % side) * 2));
+                byte y = checked((byte)(HeroY - margin + (i / side) * 2));
                 Inject(BuildPlayerPacket((ushort)(FirstPlayerId + i), x, y, $"Stress{i}", classValue, v));
             }
+        }
+
+        private static void RecordPlayerCounts(WorldControl world)
+        {
+            int ready = 0, visible = 0;
+            for (int i = 0; world != null && i < PlayerCount; i++)
+            {
+                ushort id = (ushort)(FirstPlayerId + i);
+                if (!world.TryGetWalkerById(id, out var walker) || walker.NetworkId != id ||
+                    walker is not Objects.Player.PlayerObject { IsMainWalker: false, Status: Models.GameControlStatus.Ready })
+                    continue;
+
+                ready++;
+                if (walker.Visible && world.IsObjectVisibleInSnapshot(walker))
+                    visible++;
+            }
+
+            // An average rounded to two decimals could hide a missing player for a few frames.
+            _sum.MinReadyPlayers = _frames == 1 ? ready : Math.Min(_sum.MinReadyPlayers, ready);
+            _sum.MinVisiblePlayers = _frames == 1 ? visible : Math.Min(_sum.MinVisiblePlayers, visible);
         }
 
         private static byte[] BuildPlayerPacket(ushort id, byte x, byte y, string name, byte classValue, int variant,

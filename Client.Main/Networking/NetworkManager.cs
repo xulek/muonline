@@ -58,12 +58,15 @@ namespace Client.Main.Networking
         private string _selectedCharacterNameForLogin = string.Empty;
         private readonly Ping _pingSender = new Ping();
 
-        private ClientConnectionState _currentState = ClientConnectionState.Initial;
+        private volatile ClientConnectionState _currentState = ClientConnectionState.Initial;
         private readonly object _loginSync = new();
+        private long _connectServerAttempt;
+        private long _characterSelectionAttempt;
         private bool _loginAccepted;
         private List<ServerInfo> _serverList = new();
         private List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> _lastCharacterList;
         private CancellationTokenSource _managerCts;
+        private CancellationTokenSource _mapReadySession;
 
         private string _currentHost = string.Empty; // Host of current connection
         private int _currentPort; // Port of current connection
@@ -85,8 +88,19 @@ namespace Client.Main.Networking
         public QuestLog GetQuestLog() => _packetRouter.QuestLog;
         public void UpdateBuffs() => _packetRouter.UpdateBuffs();
         public BuffManager GetBuffManager() => _packetRouter.BuffManager;
-        public Task SendClientReadyAfterMapChangeAsync()
-            => _characterService.SendClientReadyAfterMapChangeAsync();
+        public Task SendClientReadyAfterMapChangeAsync() => SendClientReadyAfterMapChangeAsync(null);
+
+        internal Task SendClientReadyAfterMapChangeAsync(RespawnRequest request)
+        {
+            lock (_loginSync)
+            {
+                if (request != null && (!IsCurrentRespawn(request) || _currentState == ClientConnectionState.Initial))
+                    return Task.CompletedTask;
+
+                _mapReadySession ??= CancellationTokenSource.CreateLinkedTokenSource(_managerCts.Token);
+                return _characterService.SendClientReadyAfterMapChangeAsync(_mapReadySession.Token);
+            }
+        }
 
         public CharacterService GetCharacterService() => _characterService;
         public ScopeManager GetScopeManager() => _scopeManager;
@@ -109,7 +123,7 @@ namespace Client.Main.Networking
         public string CurrentHost => _currentHost;
         public int CurrentPort => _currentPort;
         public IReadOnlyList<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> GetCachedCharacterList()
-            => _lastCharacterList is null ? Array.Empty<(string, CharacterClassNumber, ushort, byte[])>() : new List<(string, CharacterClassNumber, ushort, byte[])>(_lastCharacterList);
+            => _lastCharacterList is { } characters ? new List<(string, CharacterClassNumber, ushort, byte[])>(characters) : Array.Empty<(string, CharacterClassNumber, ushort, byte[])>();
 
         // Constructors
         public NetworkManager(ILoggerFactory loggerFactory, MuOnlineSettings settings, CharacterState characterState, ScopeManager scopeManager)
@@ -133,9 +147,12 @@ namespace Client.Main.Networking
             _castleSiegeService = new CastleSiegeService(_connectionManager, loggerFactory.CreateLogger<CastleSiegeService>());
 
             _loginService = new LoginService(_connectionManager, _loggerFactory.CreateLogger<LoginService>(), clientVersionBytes, clientSerialBytes, Xor3Keys);
-            _characterService = new CharacterService(_connectionManager, _loggerFactory.CreateLogger<CharacterService>())
+            _characterService = new CharacterService(_connectionManager, _loggerFactory.CreateLogger<CharacterService>(), _characterState)
             {
-                UseLegacyChatRoomInvitationFormat = settings.UseLegacyChatRoomInvitationFormat
+                UseLegacyChatRoomInvitationFormat = settings.UseLegacyChatRoomInvitationFormat,
+                // OpenMU maps 2.04d to season 106, episode 3. The 1.04d client uses fixed items.
+                UseExtendedItemFormat = targetVersion == TargetProtocolVersion.Season6 &&
+                                        clientVersionBytes.AsSpan().SequenceEqual("20404"u8)
             };
             _connectServerService = new ConnectServerService(_connectionManager, _loggerFactory.CreateLogger<ConnectServerService>());
 
@@ -226,7 +243,7 @@ namespace Client.Main.Networking
             return new ReadOnlyCollection<ServerInfo>(_serverList);
         }
 
-        public Task SendWalkRequestAsync(byte startX, byte startY, byte[] path)
+        public Task<bool> SendWalkRequestAsync(byte startX, byte startY, byte[] path)
             => _characterService.SendWalkRequestAsync(startX, startY, path);
 
         public Task SendInstantMoveRequestAsync(byte x, byte y)
@@ -252,34 +269,43 @@ namespace Client.Main.Networking
             await _characterService.SendWarpCommandRequestAsync(warpInfoIndex, commandKey);
         }
 
-        public async Task ConnectToConnectServerAsync()
+        public Task ConnectToConnectServerAsync()
         {
-            if (_connectionManager.IsConnected)
+            lock (_loginSync)
             {
-                OnErrorOccurred("Already connected. Disconnect first.");
-                return;
-            }
+                if (_managerCts.IsCancellationRequested || _connectionManager.IsConnected)
+                    return Task.CompletedTask;
 
+                _serverList = new();
+                return ConnectToServerAsync(_settings.ConnectServerHost, _settings.ConnectServerPort, gameServer: false);
+            }
+        }
+
+        // Start under _loginSync so the transport and its callbacks always belong to the same attempt.
+        private async Task ConnectToServerAsync(string host, int port, bool gameServer)
+        {
+            long attempt = ++_connectServerAttempt;
             var cancellationToken = _managerCts.Token;
-            if (cancellationToken.IsCancellationRequested) return;
-
-            UpdateState(ClientConnectionState.ConnectingToConnectServer);
-            _packetRouter.SetRoutingMode(true); // Set routing to CS mode
-
-            if (await _connectionManager.ConnectAsync(_settings.ConnectServerHost, _settings.ConnectServerPort, false, cancellationToken))
+            UpdateState(gameServer ? ClientConnectionState.ConnectingToGameServer : ClientConnectionState.ConnectingToConnectServer);
+            _packetRouter.SetRoutingMode(!gameServer);
+            bool connected = await _connectionManager.ConnectAsync(host, port, gameServer, cancellationToken);
+            lock (_loginSync)
             {
-                _currentHost = _settings.ConnectServerHost;
-                _currentPort = _settings.ConnectServerPort;
+                if (attempt != _connectServerAttempt || cancellationToken.IsCancellationRequested)
+                    return;
+                if (!connected)
+                {
+                    OnErrorOccurred($"Connection to {(gameServer ? "Game" : "Connect")} Server {host}:{port} failed.");
+                    UpdateState(ClientConnectionState.Disconnected);
+                    return;
+                }
 
-                var csConnection = _connectionManager.Connection;
-                csConnection.PacketReceived += HandlePacketAsync;
-                csConnection.Disconnected += HandleDisconnectAsync;
+                _currentHost = host;
+                _currentPort = port;
+                var connection = _connectionManager.Connection;
+                connection.PacketReceived += packet => HandlePacketAsync(attempt, packet);
+                connection.Disconnected += () => HandleDisconnectAsync(attempt);
                 _connectionManager.StartReceiving(cancellationToken);
-            }
-            else
-            {
-                OnErrorOccurred($"Connection to Connect Server {_settings.ConnectServerHost}:{_settings.ConnectServerPort} failed.");
-                UpdateState(ClientConnectionState.Disconnected);
             }
         }
 
@@ -291,21 +317,35 @@ namespace Client.Main.Networking
         {
             _logger.LogInformation("Force reconnecting to Connect Server {Host}:{Port}", _settings.ConnectServerHost, _settings.ConnectServerPort);
 
+            long attempt;
+            Task disconnecting;
+            lock (_loginSync)
+            {
+                if (_managerCts.IsCancellationRequested)
+                    return;
+                attempt = ++_connectServerAttempt;
+                disconnecting = _connectionManager.DisconnectAsync();
+                if (_currentState != ClientConnectionState.Disconnected)
+                    _ = _packetRouter.OnDisconnected();
+                UpdateState(ClientConnectionState.ConnectingToConnectServer);
+            }
             try
             {
-                await _connectionManager.DisconnectAsync();
+                await disconnecting;
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Error disconnecting before reconnect.");
             }
 
-            _serverList.Clear();
-            _currentHost = string.Empty;
-            _currentPort = 0;
-            UpdateState(ClientConnectionState.Disconnected);
-
-            await ConnectToConnectServerAsync();
+            Task reconnecting;
+            lock (_loginSync)
+            {
+                if (attempt != _connectServerAttempt || _managerCts.IsCancellationRequested)
+                    return;
+                reconnecting = ConnectToConnectServerAsync();
+            }
+            await reconnecting;
         }
 
         /// <summary>
@@ -320,67 +360,62 @@ namespace Client.Main.Networking
             }
 
             _logger.LogInformation("Applying connect server settings: {Host}:{Port}", host, port);
-            _settings.ConnectServerHost = host;
-            _settings.ConnectServerPort = port;
+            lock (_loginSync)
+            {
+                _settings.ConnectServerHost = host;
+                _settings.ConnectServerPort = port;
+            }
         }
 
-        public async Task RequestServerListAsync()
+        public Task RequestServerListAsync() => RequestServerListAsync(initiatedByUi: true);
+
+        public Task RequestServerListAsync(bool initiatedByUi = false)
+            => RequestServerDataAsync(null, initiatedByUi);
+
+        public Task RequestGameServerConnectionAsync(ushort serverId) => RequestServerDataAsync(serverId, false);
+
+        private async Task RequestServerDataAsync(ushort? serverId, bool initiatedByUi)
         {
-            if (_currentState != ClientConnectionState.ConnectedToConnectServer && _currentState != ClientConnectionState.ReceivedServerList)
+            long attempt;
+            Task<bool> sending;
+            var pending = serverId.HasValue ? ClientConnectionState.RequestingConnectionInfo : ClientConnectionState.RequestingServerList;
+            lock (_loginSync)
             {
-                OnErrorOccurred($"Cannot request server list in state: {_currentState}");
-                return;
-            }
-            UpdateState(ClientConnectionState.RequestingServerList);
-            await _connectServerService.RequestServerListAsync();
-        }
-
-        public async Task RequestGameServerConnectionAsync(ushort serverId)
-        {
-            if (_currentState >= ClientConnectionState.RequestingConnectionInfo && _currentState < ClientConnectionState.InGame)
-            {
-                _logger.LogWarning("RequestGameServerConnectionAsync called while already connecting/connected to GS or requesting info. Ignoring request for ServerId: {ServerId}. CurrentState: {State}", serverId, _currentState);
-                return; // Already in progress or this stage is complete, ignore
-            }
-
-            _logger.LogDebug("NetworkManager.RequestGameServerConnectionAsync called. ServerId: {ServerId}. CurrentState: {State}", serverId, _currentState);
-
-            if (_currentState != ClientConnectionState.ReceivedServerList)
-            {
-                OnErrorOccurred($"Cannot initiate game server connection request from state: {_currentState}");
-                return;
-            }
-            if (!_connectionManager.IsConnected)
-            {
-                OnErrorOccurred("Cannot request game server connection: Not connected to Connect Server.");
-                return;
+                if (_currentState != ClientConnectionState.ReceivedServerList &&
+                    (serverId.HasValue || _currentState != ClientConnectionState.ConnectedToConnectServer))
+                {
+                    if (initiatedByUi)
+                        OnErrorOccurred($"Cannot request server list in state: {_currentState}");
+                    return;
+                }
+                attempt = _connectServerAttempt;
+                UpdateState(pending);
+                sending = serverId.HasValue ? _connectServerService.RequestConnectionInfoAsync(serverId.Value)
+                                            : _connectServerService.RequestServerListAsync();
             }
 
-            _logger.LogInformation("Requesting connection info for Server ID: {ServerId}", serverId);
-            UpdateState(ClientConnectionState.RequestingConnectionInfo);
-            await _connectServerService.RequestConnectionInfoAsync(serverId);
-        }
-
-        public async Task RequestServerListAsync(bool initiatedByUi = false)
-        {
-            _logger.LogDebug("NetworkManager.RequestServerListAsync called. InitiatedByUi: {Initiated}. CurrentState: {State}", initiatedByUi, _currentState);
-
-            if (initiatedByUi && _currentState != ClientConnectionState.ConnectedToConnectServer && _currentState != ClientConnectionState.ReceivedServerList)
+            bool retry = false;
+            try
             {
-                OnErrorOccurred($"Cannot request server list in state: {_currentState}");
-                return;
+                if (await sending)
+                    return;
+                retry = serverId.HasValue;
             }
-            if (!_connectionManager.IsConnected)
+            catch (Exception ex)
             {
-                OnErrorOccurred("Cannot request server list: Not connected.");
-                return;
+                // An address reply has no server ID. Never reuse an ambiguous stream for another choice.
+                _logger.LogError(ex, "Connect Server request may already have reached the server.");
             }
-
-            if (_currentState != ClientConnectionState.RequestingServerList)
+            lock (_loginSync)
             {
-                UpdateState(ClientConnectionState.RequestingServerList);
+                if (attempt != _connectServerAttempt || _currentState != pending)
+                    return;
+                if (retry && IsConnected)
+                    UpdateState(ClientConnectionState.ReceivedServerList);
+                else
+                    _ = DisconnectSessionAsync();
+                OnErrorOccurred(serverId.HasValue ? "Could not request the game server address." : "Could not request the server list.");
             }
-            await _connectServerService.RequestServerListAsync();
         }
 
         /// <summary>
@@ -390,6 +425,8 @@ namespace Client.Main.Networking
         /// <param name="password">Password from UI.</param>
         public async Task SendLoginRequestAsync(string username, string password)
         {
+            long attempt;
+            Task<bool> sending;
             lock (_loginSync)
             {
                 if (_currentState == ClientConnectionState.Authenticating || _loginAccepted)
@@ -402,31 +439,195 @@ namespace Client.Main.Networking
                 }
 
                 UpdateState(ClientConnectionState.Authenticating);
+                attempt = _connectServerAttempt;
+                sending = _loginService.SendLoginRequestAsync(username, password);
             }
 
-            if (!await _loginService.SendLoginRequestAsync(username, password))
-                ProcessLoginResponse(LoginResponse.LoginResult.ConnectionError);
+            if (!await sending)
+            {
+                lock (_loginSync)
+                {
+                    if (attempt == _connectServerAttempt)
+                        ProcessLoginResponse(LoginResponse.LoginResult.ConnectionError);
+                }
+            }
         }
 
-        public async Task SendSelectCharacterRequestAsync(string characterName)
+        public async Task<bool> SendSelectCharacterRequestAsync(string characterName)
         {
-            if (_currentState != ClientConnectionState.ConnectedToGameServer)
+            long attempt;
+            Task timeout;
+            Task<bool> sending;
+            using var writeCancellation = new CancellationTokenSource();
+            lock (_loginSync)
             {
-                OnErrorOccurred($"Cannot select character in state: {_currentState}");
-                return;
+                if (_currentState != ClientConnectionState.ConnectedToGameServer || _managerCts.IsCancellationRequested ||
+                    string.IsNullOrWhiteSpace(characterName))
+                    return false;
+
+                // Discard any party or effect updates that arrived while the character list was open.
+                ClearPartyAndBuffs();
+                attempt = ++_characterSelectionAttempt;
+                _selectedCharacterNameForLogin = characterName;
+                // The Season 6 CharacterInformation packet carries no level; take it from the character list.
+                var listed = _lastCharacterList?.FirstOrDefault(c => c.Name == characterName);
+                if (listed is { Level: > 0 } entry)
+                    _characterState.Level = entry.Level;
+                UpdateState(ClientConnectionState.SelectingCharacter);
+
+                // Capture this transport before another connection can replace it.
+                timeout = Task.Delay(TimeSpan.FromSeconds(15), _managerCts.Token);
+                sending = SendSelectionAsync();
             }
-            _logger.LogInformation("Sending select character request for: {CharacterName}", characterName);
-            _selectedCharacterNameForLogin = characterName;
-            // The Season 6 CharacterInformation packet carries no level; take it from the character list.
-            var listed = _lastCharacterList?.FirstOrDefault(c => c.Name == characterName);
-            if (listed is { Level: > 0 } entry)
-                _characterState.Level = entry.Level;
-            UpdateState(ClientConnectionState.SelectingCharacter);
-            await _characterService.SelectCharacterAsync(characterName);
+
+            _ = WatchCharacterSelectionAsync(attempt, timeout);
+            if (await Task.WhenAny(sending, timeout).ConfigureAwait(false) == sending)
+                return await sending.ConfigureAwait(false);
+
+            writeCancellation.Cancel();
+            return false;
+
+            async Task<bool> SendSelectionAsync()
+            {
+                bool written;
+                try
+                {
+                    written = await _characterService.SelectCharacterAsync(characterName, writeCancellation.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Character selection may already have reached the server.");
+                    lock (_loginSync)
+                    {
+                        if (attempt == _characterSelectionAttempt && _currentState == ClientConnectionState.SelectingCharacter)
+                            _ = DisconnectSessionAsync();
+                    }
+                    return false;
+                }
+
+                lock (_loginSync)
+                {
+                    if (attempt != _characterSelectionAttempt || timeout.IsCompleted || _currentState != ClientConnectionState.SelectingCharacter)
+                        return written && attempt == _characterSelectionAttempt && _currentState == ClientConnectionState.InGame;
+                    if (written)
+                        return true;
+
+                    _selectedCharacterNameForLogin = string.Empty;
+                    if (IsConnected)
+                        UpdateState(ClientConnectionState.ConnectedToGameServer);
+                    else
+                        _ = DisconnectSessionAsync();
+                    return false;
+                }
+            }
+        }
+
+        private async Task WatchCharacterSelectionAsync(long attempt, Task timeout)
+        {
+            try
+            {
+                await timeout.ConfigureAwait(false);
+                lock (_loginSync)
+                {
+                    if (attempt != _characterSelectionAttempt || _currentState != ClientConnectionState.SelectingCharacter)
+                        return;
+
+                    // Replies carry no request ID. Detach this transport before another selection can start.
+                    _logger.LogWarning("Character selection timed out. Returning to login.");
+                    _ = DisconnectSessionAsync();
+                }
+            }
+            catch (OperationCanceledException) when (timeout.IsCanceled)
+            {
+                // NetworkManager is shutting down.
+            }
+        }
+
+        internal Task DisconnectSessionAsync()
+        {
+            lock (_loginSync)
+            {
+                if (_currentState == ClientConnectionState.Disconnected && !_connectionManager.IsConnected)
+                    return Task.CompletedTask;
+                ++_connectServerAttempt;
+                var disconnecting = _connectionManager.DisconnectAsync();
+                UpdateState(ClientConnectionState.Disconnected);
+                _ = _packetRouter.OnDisconnected();
+                return disconnecting;
+            }
         }
 
         // Internal Methods
-        internal void ProcessCharacterRespawn(ushort mapId, byte x, byte y, byte direction)
+        internal sealed record RespawnRequest(ushort CharacterId, ushort MapId, byte Direction,
+            bool WasTeleporting, bool RequiresWorldLoad)
+        {
+            // Until the hero is attached, position corrections belong to this destination.
+            internal Vector2? PendingPosition { get; set; }
+        }
+        private readonly SemaphoreSlim _respawnLock = new(1, 1);
+        private RespawnRequest _latestRespawn;
+        internal bool HasPendingWorldChange => Volatile.Read(ref _latestRespawn) is { RequiresWorldLoad: true } request &&
+            IsCurrentRespawn(request);
+
+        // Offline sessions start in Initial. Reject delayed map packets after logout.
+        internal bool CanProcessRespawn => _currentState is
+            ClientConnectionState.Initial or ClientConnectionState.SelectingCharacter or ClientConnectionState.InGame;
+
+        internal bool IsCurrentRespawn(RespawnRequest request) =>
+            CanProcessRespawn && ReferenceEquals(Volatile.Read(ref _latestRespawn), request) &&
+            _characterState.IsInGame && _characterState.Id == request.CharacterId && _characterState.MapId == request.MapId;
+
+        // Return true only when the caller should also move the live model.
+        internal bool UpdateHeroPosition(ushort id, byte x, byte y, long generation)
+        {
+            lock (_loginSync)
+            {
+                if (!CanProcessRespawn || id != _characterState.Id || generation != _scopeManager.CurrentWorldGeneration)
+                    return false;
+
+                _characterState.UpdatePosition(x, y);
+                if (Volatile.Read(ref _latestRespawn) is { PendingPosition: not null } request && IsCurrentRespawn(request))
+                {
+                    request.PendingPosition = new Vector2(x, y);
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        internal Vector2 TakeRespawnPosition(RespawnRequest request)
+        {
+            lock (_loginSync)
+            {
+                if (!IsCurrentRespawn(request) || request.PendingPosition is not { } position)
+                    throw new OperationCanceledException("Map change superseded.");
+                request.PendingPosition = null;
+                return position;
+            }
+        }
+
+        internal (ushort Id, ushort MapId, byte PositionX, byte PositionY, byte Direction) PrepareInitialWorld(
+            string name, CharacterClassNumber characterClass, ushort level)
+        {
+            lock (_loginSync)
+            {
+                if (_currentState is not (ClientConnectionState.Initial or ClientConnectionState.InGame))
+                    throw new InvalidOperationException("The character session ended while entering the world.");
+
+                // Take the initial spawn and update the roster data under the same lock as
+                // a redirect. Never write the old coordinates over a new server destination.
+                var state = _characterState;
+                state.UpdateCoreCharacterInfo(state.Id, name, characterClass, level, state.PositionX, state.PositionY, state.MapId);
+                if (Volatile.Read(ref _latestRespawn) is { RequiresWorldLoad: true } pending && IsCurrentRespawn(pending))
+                {
+                    // This first load already uses the redirected map. Only its confirmation remains.
+                    Volatile.Write(ref _latestRespawn, pending with { RequiresWorldLoad = false });
+                }
+                return (state.Id, state.MapId, state.PositionX, state.PositionY, state.Direction);
+            }
+        }
+
+        internal void ProcessCharacterRespawn(ushort mapId, byte x, byte y, byte direction, bool wasTeleporting = false)
         {
             _logger.LogInformation(
                 "ProcessCharacterRespawn: MapID={MapId}, X={X}, Y={Y}, Direction={Direction}",
@@ -435,118 +636,133 @@ namespace Client.Main.Networking
                 y,
                 direction);
 
-            _characterState.UpdateMap(mapId);
-            _characterState.UpdatePosition(x, y);
-            _characterState.IsInGame = true;
+            RespawnRequest request;
+            lock (_loginSync)
+            {
+                if (!CanProcessRespawn)
+                    return;
+
+                // A -> B -> A can cancel B before its scene is committed. A is nevertheless
+                // a new server scope and must import its players, NPCs and items again.
+                bool changedMap = _currentState == ClientConnectionState.InGame && _characterState.MapId != mapId;
+                request = new RespawnRequest(_characterState.Id, mapId, direction, wasTeleporting, changedMap || HasPendingWorldChange)
+                {
+                    PendingPosition = new Vector2(x, y)
+                };
+                Volatile.Write(ref _latestRespawn, request);
+                // A previous confirmation may still be waiting for the transport's output lock.
+                CancelMapReadySession();
+                _characterState.UpdateMap(mapId);
+                _characterState.UpdatePosition(x, y);
+                _characterState.UpdateDirection(direction);
+                _characterState.IsInGame = true;
+
+                if (changedMap)
+                    _scopeManager?.OnServerMapChanged();
+
+                if (_currentState == ClientConnectionState.SelectingCharacter)
+                    return; // The selection scene enters the world from CharacterState.
+            }
 
             MuGame.ScheduleOnMainThread(
-                () => ProcessCharacterRespawnOnMainThreadAsync(mapId, x, y, direction),
+                () => ProcessCharacterRespawnOnMainThreadAsync(request),
                 MainThreadDispatcher.WorkPriority.Critical,
                 "ProcessCharacterRespawn.Begin");
         }
 
-        private async Task ProcessCharacterRespawnOnMainThreadAsync(
-            ushort mapId,
-            byte x,
-            byte y,
-            byte direction)
+        internal void ResumeDeferredRespawn()
         {
+            // A warp can be received while the character selection screen is still active.
+            // CharacterState supplies the spawn, but the server still needs the acknowledgement.
+            if (Volatile.Read(ref _latestRespawn) is { } request)
+                _ = ProcessCharacterRespawnOnMainThreadAsync(request);
+        }
+
+        private async Task ProcessCharacterRespawnOnMainThreadAsync(RespawnRequest request)
+        {
+            if (!IsCurrentRespawn(request))
+                return;
+
+            var game = MuGame.Instance;
+            if (game?.ActiveScene is not GameScene scene)
+            {
+                if (game != null && game.ActiveScene is not SelectCharacterScene && _currentState == ClientConnectionState.InGame)
+                    game.ChangeScene(new GameScene());
+                return;
+            }
+
+            await _respawnLock.WaitAsync();
             try
             {
-                var game = MuGame.Instance;
-                if (game?.ActiveScene is SelectCharacterScene)
+                // A newer server destination supersedes an unfinished one. Wait for the
+                // current world to commit or roll back before touching the shared hero.
+                do
                 {
-                    _logger.LogInformation(
-                        "ProcessCharacterRespawn: Currently in SelectCharacterScene; deferring scene change to it.");
+                    await MuGame.YieldToNextFrameAsync(
+                        "ProcessCharacterRespawn.WaitForWorld",
+                        MainThreadDispatcher.WorkPriority.Critical);
+                    if (!IsCurrentRespawn(request) || !ReferenceEquals(MuGame.Instance?.ActiveScene, scene) || scene.WorldLoadFailed)
+                        return;
+                }
+                while (scene.IsWorldTransitionInProgress);
+
+                if (request.RequiresWorldLoad || scene.World is not WalkableWorldControl currentWorld || currentWorld.MapId != request.MapId)
+                {
+                    if (request.MapId > byte.MaxValue || !GameScene.MapWorldRegistry.TryGetValue((byte)request.MapId, out var worldType))
+                        throw new InvalidOperationException($"Unknown map {request.MapId}.");
+                    await scene.ChangeMap(worldType, request);
                     return;
                 }
 
-                if (game?.ActiveScene is not GameScene scene)
-                {
-                    _logger.LogWarning(
-                        "ProcessCharacterRespawn: ActiveScene is not GameScene. Changing scene.");
-                    game?.ChangeScene(new GameScene());
-                    return;
-                }
-
-                var currentWorld = scene.World as WalkableWorldControl;
-                bool mapChanged = currentWorld == null || currentWorld.MapId != mapId;
-                _logger.LogDebug(
-                    "ProcessCharacterRespawn: CurrentWorldIndex: {CurrentIdx}, NewMapId: {NewMapId}, MapChanged: {MapChanged}",
-                    currentWorld?.WorldIndex,
-                    mapId,
-                    mapChanged);
-
-                await MuGame.YieldToNextFrameAsync(
-                    "ProcessCharacterRespawn.ResetHero",
-                    MainThreadDispatcher.WorkPriority.Critical);
-
-                if (!ReferenceEquals(MuGame.Instance?.ActiveScene, scene))
-                    return;
-
+                GameScene.EnsureWorldReady(currentWorld);
                 var hero = scene.Hero;
                 hero.Reset();
+                hero.SetServerLocation(TakeRespawnPosition(request), (Client.Main.Models.Direction)request.Direction);
 
-                // Hide the hero before changing its logical tile. Reading TargetPosition here
-                // would use the old world's terrain and cache an invalid Z value for the new map.
-                if (mapChanged)
-                    hero.Hidden = true;
-
-                hero.Location = new Vector2(x, y);
-                hero.Direction = (Client.Main.Models.Direction)direction;
-                hero.InvalidateTerrainTarget();
-
-                if (!mapChanged)
-                    hero.SnapToTerrainHeight();
-
-                if (mapChanged)
-                {
-                    if (GameScene.MapWorldRegistry.TryGetValue((byte)mapId, out var worldType))
-                    {
-                        await MuGame.YieldToNextFrameAsync(
-                            "ProcessCharacterRespawn.BeginMapChange",
-                            MainThreadDispatcher.WorkPriority.Critical);
-                        await scene.ChangeMap(worldType);
-                    }
-                    else
-                    {
-                        _logger.LogWarning(
-                            "ProcessCharacterRespawn: Unknown mapId {MapId}; recreating GameScene.",
-                            mapId);
-                        game.ChangeScene(new GameScene());
-                    }
-                    return;
-                }
-
-                if (currentWorld != null && !ReferenceEquals(currentWorld.Walker, hero))
+                if (!ReferenceEquals(currentWorld.Walker, hero))
                     currentWorld.Walker = hero;
 
-                if (currentWorld != null && !currentWorld.Objects.Contains(hero))
+                if (!currentWorld.Objects.Contains(hero))
                     currentWorld.Objects.Add(hero);
 
                 hero.SnapToTerrainHeight();
                 hero.Hidden = false;
-                await _characterService.SendClientReadyAfterMapChangeAsync();
+                if (!IsCurrentRespawn(request))
+                    return;
+                if (request.WasTeleporting)
+                    Objects.Effects.TeleportSparkEffect.Spawn(currentWorld, hero.WorldPosition.Translation, hero);
+                await SendClientReadyAfterMapChangeAsync(request);
                 await MuGame.YieldToNextFrameAsync(
                     "ProcessCharacterRespawn.Finalize",
                     MainThreadDispatcher.WorkPriority.Critical);
 
-                if (ReferenceEquals(MuGame.Instance?.ActiveScene, scene))
-                    MuGame.ResetFramePerformanceWindow($"respawn map {mapId}");
+                if (IsCurrentRespawn(request) && ReferenceEquals(MuGame.Instance?.ActiveScene, scene))
+                    MuGame.ResetFramePerformanceWindow($"respawn map {request.MapId}");
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error in ProcessCharacterRespawn.");
+                await MuGame.YieldToNextFrameAsync("ProcessCharacterRespawn.Recover", MainThreadDispatcher.WorkPriority.Critical);
+                if (!scene.WorldLoadFailed && IsCurrentRespawn(request) && ReferenceEquals(MuGame.Instance?.ActiveScene, scene))
+                    scene.ReportWorldLoadFailure(ex);
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _latestRespawn, null, request);
+                _respawnLock.Release();
             }
         }
 
         internal void UpdateState(ClientConnectionState newState)
         {
-            if (newState is ClientConnectionState.Disconnected or ClientConnectionState.ConnectingToGameServer)
+            if (newState is ClientConnectionState.Disconnected or ClientConnectionState.ConnectingToGameServer or ClientConnectionState.ConnectingToConnectServer)
             {
                 lock (_loginSync)
                 {
                     _loginAccepted = false;
+                    _selectedCharacterNameForLogin = string.Empty;
+                    _lastCharacterList = null;
+                    _currentHost = string.Empty;
+                    _currentPort = 0;
                     SetConnectionState(newState);
                 }
                 return;
@@ -564,8 +780,11 @@ namespace Client.Main.Networking
                 _currentState = newState;
                 _logger.LogInformation("=== UpdateState: _currentState is now {CurrentState}", _currentState);
 
+                long attempt = _connectServerAttempt;
                 MuGame.ScheduleOnMainThread(() =>
                 {
+                    if (attempt != Volatile.Read(ref _connectServerAttempt))
+                        return;
                     _logger.LogTrace("--- UpdateState: Raising ConnectionStateChanged event for state {NewState} on main thread.", newState);
                     try
                     {
@@ -587,26 +806,28 @@ namespace Client.Main.Networking
         internal void OnErrorOccurred(string message)
         {
             _logger.LogError("Network Error: {Message}", message);
+            long attempt = Volatile.Read(ref _connectServerAttempt);
             MuGame.ScheduleOnMainThread(() =>
             {
-                ErrorOccurred?.Invoke(this, message);
+                if (attempt == Volatile.Read(ref _connectServerAttempt))
+                    ErrorOccurred?.Invoke(this, message);
             });
         }
 
         internal void ProcessCharacterList(List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> characters)
-        {            // If we receive a character list while in-game (e.g., returning to character selection),
-            // normalize the state back to ConnectedToGameServer so UI can select a character without rejection.
-            if (_currentState == ClientConnectionState.InGame)
-            {
-                _logger.LogInformation("ProcessCharacterList: Current state is InGame; switching to ConnectedToGameServer for character selection.");
-                UpdateState(ClientConnectionState.ConnectedToGameServer);
-            }
+        {
+            // A delayed roster refresh cannot override a selection. Logout explicitly reopens the roster.
+            if (_currentState != ClientConnectionState.ConnectedToGameServer)
+                return;
+            long attempt = Volatile.Read(ref _connectServerAttempt);
             // Cache the last received list for potential fallback usage
             try { _lastCharacterList = characters?.Select(c => (c.Name, c.Class, c.Level, c.Appearance?.ToArray() ?? Array.Empty<byte>())).ToList() ?? new(); }
             catch { _lastCharacterList = characters ?? new(); }
             _logger.LogInformation(">>> ProcessCharacterList: Received list with {Count} characters. Raising event on UI thread...", characters?.Count ?? 0);
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (attempt != Volatile.Read(ref _connectServerAttempt) || _currentState != ClientConnectionState.ConnectedToGameServer)
+                    return;
                 _logger.LogTrace("--- ProcessCharacterList: Raising CharacterListReceived event on main thread.");
                 try
                 {
@@ -622,6 +843,8 @@ namespace Client.Main.Networking
 
         internal void ProcessHelloPacket()
         {
+            if (_currentState != ClientConnectionState.ConnectingToConnectServer)
+                return;
             _logger.LogInformation("Processing Hello packet. Updating state and requesting server list.");
             UpdateState(ClientConnectionState.ConnectedToConnectServer);
             _ = RequestServerListAsync(initiatedByUi: false);
@@ -629,53 +852,49 @@ namespace Client.Main.Networking
 
         internal void StoreServerList(List<ServerInfo> servers)
         {
+            if (_currentState is not (ClientConnectionState.RequestingServerList or ClientConnectionState.ReceivedServerList))
+                return;
             _serverList = servers ?? new List<ServerInfo>(); // Ensure it's not null
+            var received = _serverList;
             UpdateState(ClientConnectionState.ReceivedServerList);
             _logger.LogInformation("Server list received ({Count} servers) and cached.", _serverList.Count);
 
             MuGame.ScheduleOnMainThread(() =>
             {
-                ServerListReceived?.Invoke(this, _serverList.ToList());
+                if (ReferenceEquals(received, _serverList) && _currentState == ClientConnectionState.ReceivedServerList)
+                    ServerListReceived?.Invoke(this, received.ToList());
             });
         }
 
-        internal async void SwitchToGameServer(string host, int port)
+        internal async Task SwitchToGameServer(string host, int port)
         {
-            if (_currentState != ClientConnectionState.RequestingConnectionInfo && _currentState != ClientConnectionState.ReceivedConnectionInfo)
+            long attempt;
+            Task disconnecting;
+            lock (_loginSync)
             {
-                _logger.LogWarning("Received game server info in unexpected state ({CurrentState}). Ignoring.", _currentState);
-                return;
+                if (_currentState != ClientConnectionState.RequestingConnectionInfo || _managerCts.IsCancellationRequested)
+                    return;
+                attempt = ++_connectServerAttempt;
+                UpdateState(ClientConnectionState.ReceivedConnectionInfo);
+                disconnecting = _connectionManager.DisconnectAsync();
             }
-            UpdateState(ClientConnectionState.ReceivedConnectionInfo);
-
-            _logger.LogInformation("Disconnecting from Connect Server...");
-            var oldConnection = _connectionManager.Connection;
-            if (oldConnection != null)
+            try
             {
-                try { oldConnection.PacketReceived -= HandlePacketAsync; } catch { /* Ignore */ }
-                try { oldConnection.Disconnected -= HandleDisconnectAsync; } catch { /* Ignore */ }
+                await disconnecting;
             }
-            await _connectionManager.DisconnectAsync();
-
-            _logger.LogInformation("Connecting to Game Server {Host}:{Port}...", host, port);
-            UpdateState(ClientConnectionState.ConnectingToGameServer);
-            _packetRouter.SetRoutingMode(false);
-
-            if (await _connectionManager.ConnectAsync(host, (ushort)port, true, _managerCts.Token))
+            catch (Exception ex)
             {
-                _currentHost = host;
-                _currentPort = port;
+                _logger.LogWarning(ex, "Error closing the Connect Server connection.");
+            }
 
-                var gsConnection = _connectionManager.Connection;
-                gsConnection.PacketReceived += HandlePacketAsync;
-                gsConnection.Disconnected += HandleDisconnectAsync;
-                _connectionManager.StartReceiving(_managerCts.Token);
-            }
-            else
+            Task connecting;
+            lock (_loginSync)
             {
-                OnErrorOccurred($"Connection to Game Server {host}:{port} failed.");
-                UpdateState(ClientConnectionState.Disconnected);
+                if (attempt != _connectServerAttempt || _managerCts.IsCancellationRequested)
+                    return;
+                connecting = ConnectToServerAsync(host, port, gameServer: true);
             }
+            await connecting;
         }
 
         internal void ProcessGameServerEntered()
@@ -696,7 +915,12 @@ namespace Client.Main.Networking
             // Change state back to allow character selection
             UpdateState(ClientConnectionState.ConnectedToGameServer);
             // Raise LoginSuccess event for UI
-            MuGame.ScheduleOnMainThread(() => LoginSuccess?.Invoke(this, EventArgs.Empty));
+            long attempt = _connectServerAttempt;
+            MuGame.ScheduleOnMainThread(() =>
+            {
+                if (attempt == Volatile.Read(ref _connectServerAttempt) && _loginAccepted)
+                    LoginSuccess?.Invoke(this, EventArgs.Empty);
+            });
             // Send character list request
             _ = _characterService.RequestCharacterListAsync();
             _logger.LogInformation("<<< ProcessLoginSuccess: State updated and CharacterList requested.");
@@ -719,8 +943,11 @@ namespace Client.Main.Networking
                 string reasonString = result.ToString();
                 _logger.LogError("Login failed: {ReasonString}", reasonString);
                 OnErrorOccurred($"Login failed: {reasonString}");
+                long attempt = _connectServerAttempt;
                 MuGame.ScheduleOnMainThread(() =>
                 {
+                    if (attempt != Volatile.Read(ref _connectServerAttempt) || _currentState != ClientConnectionState.ConnectedToGameServer || _loginAccepted)
+                        return;
                     _logger.LogDebug("NetworkManager: Invoking LoginFailed event with reason: {ResultEnum} (Value: {ResultByte})", result, (byte)result);
                     LoginFailed?.Invoke(this, result);
                 });
@@ -731,6 +958,12 @@ namespace Client.Main.Networking
         internal async Task ProcessLogoutResponseAsync(LogOutType type)
         {
             _logger.LogInformation(">>> ProcessLogoutResponse: Received logout response type {Type}", type);
+            if (type == LogOutType.BackToServerSelection)
+            {
+                _ = DisconnectSessionAsync();
+                QueueLogoutResponse(type);
+                return;
+            }
             _characterState.IsInGame = false;
             _guildManager.Reset();
             _friendManager.Reset();
@@ -739,6 +972,7 @@ namespace Client.Main.Networking
             switch (type)
             {
                 case LogOutType.BackToCharacterSelection:
+                    _selectedCharacterNameForLogin = string.Empty;
                     UpdateState(ClientConnectionState.ConnectedToGameServer);
                     QueueLogoutResponse(type);
                     try
@@ -751,19 +985,6 @@ namespace Client.Main.Networking
                     }
                     return;
 
-                case LogOutType.BackToServerSelection:
-                    try
-                    {
-                        await _connectionManager.DisconnectAsync();
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Error while disconnecting from game server during logout to server selection.");
-                    }
-
-                    UpdateState(ClientConnectionState.Disconnected);
-                    break;
-
                 case LogOutType.CloseGame:
                     _logger.LogInformation("Logout type CloseGame received. No additional action taken by client.");
                     break;
@@ -774,8 +995,11 @@ namespace Client.Main.Networking
 
         private void QueueLogoutResponse(LogOutType type)
         {
+            long attempt = Volatile.Read(ref _connectServerAttempt);
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (attempt != Volatile.Read(ref _connectServerAttempt))
+                    return;
                 try
                 {
                     LogoutResponseReceived?.Invoke(this, type);
@@ -789,7 +1013,11 @@ namespace Client.Main.Networking
 
         internal void ResetCharacterSession()
         {
+            Volatile.Write(ref _latestRespawn, null);
+            CancelMapReadySession();
             _characterService.ResetNpcDialog();
+            _characterState.ResetInventoryMoves();
+            ClearPartyAndBuffs();
             _characterState.Resets = null;
             _characterState.ClearItemExpirations();
             MuGame.ScheduleOnMainThread(() =>
@@ -813,25 +1041,36 @@ namespace Client.Main.Networking
             });
         }
 
+        private void CancelMapReadySession()
+        {
+            CancellationTokenSource session;
+            lock (_loginSync)
+            {
+                session = _mapReadySession;
+                _mapReadySession = null;
+            }
+            session?.Cancel();
+            session?.Dispose();
+        }
+
+        private void ClearPartyAndBuffs()
+        {
+            _partyManager.ClearParty();
+            _packetRouter.ClearCharacterBuffs();
+        }
+
         internal void ProcessCharacterInformation()
         {
-            if (_currentState != ClientConnectionState.SelectingCharacter)
+            lock (_loginSync)
             {
-                _logger.LogWarning("ProcessCharacterInformation called in unexpected state ({CurrentState}). Character name might not be set correctly.", _currentState);
-            }
-            else if (string.IsNullOrEmpty(_selectedCharacterNameForLogin))
-            {
-                _logger.LogError("ProcessCharacterInformation called, but _selectedCharacterNameForLogin is null or empty. Cannot set character name in state.");
-            }
-            else
-            {
+                if (_currentState != ClientConnectionState.SelectingCharacter || string.IsNullOrEmpty(_selectedCharacterNameForLogin))
+                    return;
+
                 _characterState.Name = _selectedCharacterNameForLogin;
                 _logger.LogInformation("CharacterState.Name set to '{Name}' based on selection.", _characterState.Name);
                 _selectedCharacterNameForLogin = string.Empty; // Clear the temporary storage
+                UpdateState(ClientConnectionState.InGame);
             }
-
-            _logger.LogInformation(">>> ProcessCharacterInformation: Character selected successfully. Updating state to InGame and raising EnteredGame event...");
-            UpdateState(ClientConnectionState.InGame); // Change state (this will schedule ConnectionStateChanged)
 
             _logger.LogInformation("--- ProcessCharacterInformation: Raising EnteredGame event directly...");
             try
@@ -875,18 +1114,33 @@ namespace Client.Main.Networking
         }
 
         // Private Methods
-        private ValueTask HandlePacketAsync(ReadOnlySequence<byte> sequence)
+        private ValueTask HandlePacketAsync(long attempt, ReadOnlySequence<byte> sequence)
         {
-            return new ValueTask(_packetRouter.RoutePacketAsync(sequence));
+            if (_currentState == ClientConnectionState.InGame)
+                return attempt == Volatile.Read(ref _connectServerAttempt)
+                    ? new ValueTask(_packetRouter.RoutePacketAsync(sequence)) : ValueTask.CompletedTask;
+
+            lock (_loginSync)
+            {
+                if (attempt != _connectServerAttempt || _currentState == ClientConnectionState.Disconnected)
+                    return ValueTask.CompletedTask;
+                return new ValueTask(_packetRouter.RoutePacketAsync(sequence));
+            }
         }
 
-        private ValueTask HandleDisconnectAsync()
+        private ValueTask HandleDisconnectAsync(long attempt)
         {
-            var previousState = _currentState;
-            _logger.LogWarning("Connection lost. Previous state: {PreviousState}", previousState);
-            UpdateState(ClientConnectionState.Disconnected);
-
-            return new ValueTask(_packetRouter.OnDisconnected());
+            // Disposing a superseded OpenMU connection can synchronously wait for this event.
+            if (attempt != Volatile.Read(ref _connectServerAttempt))
+                return ValueTask.CompletedTask;
+            lock (_loginSync)
+            {
+                if (attempt != _connectServerAttempt || _currentState == ClientConnectionState.Disconnected)
+                    return ValueTask.CompletedTask;
+                _logger.LogWarning("Connection lost. Previous state: {PreviousState}", _currentState);
+                UpdateState(ClientConnectionState.Disconnected);
+                return new ValueTask(_packetRouter.OnDisconnected());
+            }
         }
 
         private static byte[] BuildClientVersionBytes(string clientVersion, ILogger logger)
@@ -1160,9 +1414,14 @@ namespace Client.Main.Networking
         public async ValueTask DisposeAsync()
         {
             _logger.LogInformation("Disposing NetworkManager...");
-            _managerCts.Cancel();
+            lock (_loginSync)
+            {
+                ++_connectServerAttempt;
+                _managerCts.Cancel();
+            }
             _pingSender.Dispose();
             await _connectionManager.DisposeAsync();
+            CancelMapReadySession();
             _managerCts.Dispose();
             _logger.LogInformation("NetworkManager disposed.");
             GC.SuppressFinalize(this);

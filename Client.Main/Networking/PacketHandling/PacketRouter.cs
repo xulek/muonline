@@ -74,6 +74,13 @@ namespace Client.Main.Networking.PacketHandling
 
         public void UpdateBuffs() => _buffManager.Update();
 
+        internal void ClearCharacterBuffs()
+        {
+            _characterState.ClearActiveBuffs();
+            _buffManager.Clear();
+            _characterDataHandler.ResetElfBuffs();
+        }
+
         // ───────────────────────── Constructors ─────────────────────────
         public PacketRouter(
             ILoggerFactory loggerFactory,
@@ -177,7 +184,6 @@ namespace Client.Main.Networking.PacketHandling
             // Requests sent before the connection dropped will never be answered.
             if (!_isConnectServerRouting)
             {
-                _buffManager.Clear();
                 _characterState?.ResetAfterDisconnect();
                 _networkManager?.GetGuildManager()?.Reset();
                 _networkManager?.GetFriendManager()?.Reset();
@@ -197,7 +203,8 @@ namespace Client.Main.Networking.PacketHandling
                 return Task.CompletedTask;
             }
 
-            _logger.LogDebug("GS Packet: Header={H:X2}, Code={C:X2}, Sub={S}", headerType, code, subCode);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("GS Packet: Header={H:X2}, Code={C:X2}, Sub={S}", headerType, code, subCode);
             return DispatchPacketInternalAsync(packet, code, subCode, headerType);
         }
 
@@ -209,7 +216,8 @@ namespace Client.Main.Networking.PacketHandling
                 return Task.CompletedTask;
             }
 
-            _logger.LogDebug("CS Packet: Header={H:X2}, Code={C:X2}, Sub={S}", headerType, code, subCode);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("CS Packet: Header={H:X2}, Code={C:X2}, Sub={S}", headerType, code, subCode);
             return DispatchPacketInternalAsync(packet, code, subCode, headerType);
         }
 
@@ -217,8 +225,10 @@ namespace Client.Main.Networking.PacketHandling
 
         private Task DispatchPacketInternalAsync(Memory<byte> packet, byte code, byte subCode, byte headerType)
         {
-            _logger.LogTrace("Dispatching {Mode} packet: Code={C:X2}, Sub={S}, Len={L}",
-                _isConnectServerRouting ? "CS" : "GS", code, subCode == NoSubCode ? "N/A" : subCode.ToString("X2"), packet.Length);
+            bool trace = _logger.IsEnabled(LogLevel.Trace);
+            if (trace)
+                _logger.LogTrace("Dispatching {Mode} packet: Code={C:X2}, Sub={S}, Len={L}",
+                    _isConnectServerRouting ? "CS" : "GS", code, subCode == NoSubCode ? "N/A" : subCode.ToString("X2"), packet.Length);
 
             if (ShouldSkipPacket(code))
                 return Task.CompletedTask;
@@ -226,14 +236,16 @@ namespace Client.Main.Networking.PacketHandling
             var key = (code, subCode);
             if (_packetHandlers.TryGetValue(key, out var handler))
             {
-                _logger.LogTrace("Executing handler for {C:X2}-{S}", code, subCode);
+                if (trace)
+                    _logger.LogTrace("Executing handler for {C:X2}-{S}", code, subCode);
                 return ExecuteHandlerAsync(handler, packet, code, subCode);
             }
 
             // Fallback to main-code-only handler
             if (subCode != NoSubCode && _packetHandlers.TryGetValue((code, NoSubCode), out handler))
             {
-                _logger.LogTrace("Executing main-code handler for {C:X2}-FF", code);
+                if (trace)
+                    _logger.LogTrace("Executing main-code handler for {C:X2}-FF", code);
                 return ExecuteHandlerAsync(handler, packet, code, NoSubCode);
             }
 
@@ -243,14 +255,18 @@ namespace Client.Main.Networking.PacketHandling
 
         private bool ShouldSkipPacket(byte code)
         {
+            // The server sends CharacterInformation before entering the world. The old
+            // character's party, scope effects and item buffs can still arrive until then.
+            // Offline packet playback runs in Initial.
+            if (_networkManager.CurrentState is not (ClientConnectionState.Initial or ClientConnectionState.InGame) &&
+                (code == PartyRequest.Code || code == PartyList.Code || code == RemovePartyMember.Code || code == PartyHealthUpdate.Code ||
+                 code == MagicEffectStatus.Code || code == MagicEffectCancelled.Code || code == AddCharactersToScope.Code ||
+                 code == ConsumeItemWithEffect.Code || code == EffectItemConsumption.Code))
+                return true;
+
             if (code == WeatherStatusUpdate.Code && !_settings.PacketLogging.ShowWeather)
             {
                 _logger.LogTrace("Skipping weather packet by config.");
-                return true;
-            }
-            if (code == ObjectHit.Code && !_settings.PacketLogging.ShowDamage)
-            {
-                _logger.LogTrace("Skipping damage packet by config.");
                 return true;
             }
             return false;
@@ -367,11 +383,9 @@ namespace Client.Main.Networking.PacketHandling
                     case 0xC1:
                     case 0xC3:
                         code = span[2];
-                        bool hasSubCode = SubCodeHolder.ContainsSubCode(code);
-                        if (TargetVersion >= TargetProtocolVersion.Season6 && code == 0x22)
-                        {
-                            hasSubCode = false; // Season 6 extended client uses value byte instead of sub-code.
-                        }
+                        // OpenMU uses a slot or result byte for 0x22 in all versions.
+                        // The pickup handler also distinguishes the two meanings of 0xFE by length.
+                        bool hasSubCode = code != ItemAddedToInventory.Code && SubCodeHolder.ContainsSubCode(code);
                         subCode = (span.Length >= 4 && hasSubCode)
                                   ? span[3]
                                   : NoSubCode;
@@ -381,11 +395,7 @@ namespace Client.Main.Networking.PacketHandling
                     case 0xC4:
                         if (span.Length < 4) return false;
                         code = span[3];
-                        bool hasSubCodeWide = SubCodeHolder.ContainsSubCode(code);
-                        if (TargetVersion >= TargetProtocolVersion.Season6 && code == 0x22)
-                        {
-                            hasSubCodeWide = false;
-                        }
+                        bool hasSubCodeWide = code != ItemAddedToInventory.Code && SubCodeHolder.ContainsSubCode(code);
                         subCode = (span.Length >= 5 && hasSubCodeWide)
                                   ? span[4]
                                   : NoSubCode;
@@ -446,6 +456,8 @@ namespace Client.Main.Networking.PacketHandling
         {
             var key = (_isConnectServerRouting, code, subCode);
             int count = _unhandledPackets.AddOrUpdate(key, 1, (_, c) => c + 1);
+            if (!_logger.IsEnabled(count == 1 ? LogLevel.Information : LogLevel.Trace))
+                return;
             string mode = _isConnectServerRouting ? "CS" : "GS";
             string sub = subCode == NoSubCode ? "N/A" : subCode.ToString("X2");
 
@@ -472,7 +484,7 @@ namespace Client.Main.Networking.PacketHandling
 
         private void LogUnhandledSummary()
         {
-            if (_unhandledPackets.IsEmpty)
+            if (_unhandledPackets.IsEmpty || !_logger.IsEnabled(LogLevel.Information))
                 return;
 
             var lines = _unhandledPackets

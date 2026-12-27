@@ -24,6 +24,10 @@ Use `-GameOnly` to count completed client presentations when ETW capture is unav
 
 Use a build with `-p:PerformanceRelease=false` and add `-Profile -Pairs 1` for pass timings, draw calls, instancing, CPU skinning requests and per-logical-processor samples. Add `-Wpr` in an elevated session to also save a CPU/GPU ETL trace for WPA. `game.csv` timestamps use QPC and `game.json` identifies the game thread. A GameOnly profile also samples the client's GPU engines through Windows performance counters when available.
 
+Both workloads reject `-Profile` for a performance Release build. The script checks CPU, update, draw and terrain timings in profiles. Empty timing fields mean the measurement was unavailable or disabled. Music and sound effects are disabled during the benchmark.
+
+`results.csv` records `PerformanceRelease` and `DebugBuild`. The script rejects a comparison when the reported flags differ. Older standard suites can omit both flags. In that case the script prints a warning and leaves the fields empty. The crowd workload requires both flags.
+
 Add `-CompareStaticTransparentUploadCache` to toggle only the instance buffer cache with GPU models enabled in both runs. Profiles include transparent upload and reuse counts per frame, CPU time spent preparing the instance buffers, and screenshots after each measured scene.
 
 ### Compare two client revisions
@@ -43,6 +47,8 @@ $pair = @{
 ```
 
 The first command runs Low at full resolution with GPU models on both clients. For p95 and p99 presentation intervals, omit `GameOnly` and supply `-PresentMonExe` for that run. `-CrowdPreset` uses the client draw counter and compares idle against a scene with 48 additional players wearing mixed equipment and wings. Compare each scenario only against its counterpart on the other revision. Keep MSAA fixed between builds.
+
+For `-CrowdPreset`, both coordinates in `-Position` must be between 6 and 249 inclusive. Both client builds must report `minReadyPlayers` and `minVisiblePlayers`. These count the expected remote player IDs on each measured frame and record the minimum for the run. All 48 players must be ready and at least one of them must be visible in the world's culling snapshot throughout the crowd measurement. Render failures invalidate both the idle and crowd measurements. `visibleObjects` remains the average for all objects.
 
 ## GPU model rendering in Low
 

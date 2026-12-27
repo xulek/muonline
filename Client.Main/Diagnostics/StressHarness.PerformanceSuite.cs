@@ -31,7 +31,7 @@ public static partial class StressHarness
     private static Vector3 _suiteLastCameraTarget;
     private static double _suiteCameraTravel;
     private static long _suiteStartQpc;
-    private static long _suiteWorldRenderFailures, _suiteDrawFailures;
+    private static (long World, long Draw) _renderFailuresAtStart;
     private static int _suiteAttackStart;
     private static TimeSpan _suiteThreadCpuStart;
     private static long _suiteDrawCalls, _suiteTriangles, _suiteTextureChanges, _suiteTargetChanges;
@@ -45,6 +45,9 @@ public static partial class StressHarness
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
+    private static (long World, long Draw) RenderFailures(WorldControl world) =>
+        (world?.FrameMetrics.LastRenderFailureSequence ?? -1, MuGame.LatestDrawException.Sequence);
+
     private static bool ConfigurePerformanceSuite(MuGame game)
     {
         if (!OperatingSystem.IsWindows() || _warmupSeconds < 1 || _measureSeconds < 3)
@@ -53,13 +56,6 @@ public static partial class StressHarness
             return false;
         }
 
-#if PERFORMANCE_RELEASE
-        if (PerformanceSuiteProfiling)
-        {
-            FailPerformanceSuite(game, "Build Release with -p:PerformanceRelease=false for pass profiling.");
-            return false;
-        }
-#endif
         Types.Clear();
         Types.Add(3); // Spider
         _count = 12;
@@ -113,6 +109,8 @@ public static partial class StressHarness
             StaticTransparentUploadCache = Constants.ENABLE_STATIC_MAP_INSTANCE_UPLOAD_CACHE && Constants.ENABLE_STATIC_MAP_TRANSPARENT_UPLOAD_CACHE,
             GpuSkinning = Constants.ENABLE_GPU_SKINNING,
             Profile = PerformanceSuiteProfiling,
+            PerformanceRelease,
+            DebugBuild,
         }));
         Next(Phase.PerformanceSuite);
     }
@@ -175,8 +173,7 @@ public static partial class StressHarness
                 _suiteWalkingOut = false;
             }
             _suiteLastCameraTarget = Camera.Instance.Target;
-            _suiteWorldRenderFailures = world.FrameMetrics.LastRenderFailureSequence;
-            _suiteDrawFailures = MuGame.LatestDrawException.Sequence;
+            _renderFailuresAtStart = RenderFailures(world);
             _suiteAttackStart = _monsterAttackStep;
             if (PerformanceSuiteProfiling)
                 _suiteThreadCpuStart = MainThreadCpu();
@@ -201,8 +198,7 @@ public static partial class StressHarness
             return;
 
         long endQpc = Stopwatch.GetTimestamp();
-        if (_suiteWorldRenderFailures != world.FrameMetrics.LastRenderFailureSequence ||
-            _suiteDrawFailures != MuGame.LatestDrawException.Sequence ||
+        if (_renderFailuresAtStart != RenderFailures(world) ||
             (_suiteScenario == 1 && _suiteCameraTravel < Constants.TERRAIN_SCALE) ||
             (_suiteScenario == 2 && (_monsterAttackStep == _suiteAttackStart || !SuiteMonstersReady(world))))
         {

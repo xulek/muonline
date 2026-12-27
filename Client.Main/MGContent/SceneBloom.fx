@@ -18,6 +18,8 @@ float3 Lift;          // added to the shadows (colour of the darkest parts)
 float Vignette;       // 0 = off, 1 = strong darkening of the corners
 float Sharpen;        // 0 = off; unsharp mask against the 4 direct neighbours (TexelStep = 1 / scene size)
 float AoStrength;     // 0 = no ambient occlusion in the combine pass
+float CinematicStrength;
+float2 DepthFocus;    // camera depth -> signed distance from the focus plane in half-frame heights
 
 // Ssao (Graphics/ScreenSpaceAO): source = camera depth written by the ShadowCaster techniques.
 float2 ProjScale;     // 1 / Projection.M11, 1 / Projection.M22
@@ -96,14 +98,45 @@ PS_SIG(ExtractQuarterPS)
     return float4(ExtractHighlights(c), 1.0);
 }
 
+static const float3 Luma = float3(0.299, 0.587, 0.114);
+
+float4 CinematicLight(float2 uv)
+{
+    float3 c = SAMPLE_SCENE(uv).rgb;
+    return float4(ExtractHighlights(c), dot(c, Luma));
+}
+
+PS_SIG(CinematicExtractPS)
+{
+    // Threshold each 2x2 footprint just once to retain small flames. Alpha carries the
+    // surrounding luminance through the same blur for local contrast and glare control.
+    float2 d = TexelStep;
+    return (CinematicLight(uv - d) + CinematicLight(uv + d) +
+            CinematicLight(uv + float2(d.x, -d.y)) + CinematicLight(uv + float2(-d.x, d.y))) * 0.25;
+}
+
 PS_SIG(BlurPS)
 {
-    float3 c = SAMPLE_SCENE(uv).rgb * 0.2270270270;
-    c += SAMPLE_SCENE(uv + TexelStep * 1.3846153846).rgb * 0.3162162162;
-    c += SAMPLE_SCENE(uv - TexelStep * 1.3846153846).rgb * 0.3162162162;
-    c += SAMPLE_SCENE(uv + TexelStep * 3.2307692308).rgb * 0.0702702703;
-    c += SAMPLE_SCENE(uv - TexelStep * 3.2307692308).rgb * 0.0702702703;
-    return float4(c, 1.0);
+    float4 c = SAMPLE_SCENE(uv) * 0.2270270270;
+    c += SAMPLE_SCENE(uv + TexelStep * 1.3846153846) * 0.3162162162;
+    c += SAMPLE_SCENE(uv - TexelStep * 1.3846153846) * 0.3162162162;
+    c += SAMPLE_SCENE(uv + TexelStep * 3.2307692308) * 0.0702702703;
+    c += SAMPLE_SCENE(uv - TexelStep * 3.2307692308) * 0.0702702703;
+    return c;
+}
+
+float3 Grade(float3 c)
+{
+    c += Lift * (1.0 - saturate(c));
+    float lum = dot(c, Luma);
+    c = lerp(float3(lum, lum, lum), c, Saturation);
+    return (c - 0.5) * Contrast + 0.5;
+}
+
+float LensFalloff(float2 uv)
+{
+    float2 v = (uv - 0.5) * float2(1.25, 1.0);
+    return 1.0 - Vignette * smoothstep(0.30, 0.85, dot(v, v) * 1.6);
 }
 
 // These flags are compile-time constants so ps_3_0 never branches around gradient samples.
@@ -125,20 +158,71 @@ float4 Combine(float2 uv, bool sharpenScene, bool useAo)
     // Screen-like add: strong glow does not burn to flat white.
     float3 c = scene + bloom * (1.0 - saturate(scene) * 0.45);
 
-    c += Lift * (1.0 - saturate(c));
-    float lum = dot(c, float3(0.299, 0.587, 0.114));
-    c = lerp(float3(lum, lum, lum), c, Saturation);
-    c = (c - 0.5) * Contrast + 0.5;
-
-    float2 v = (uv - 0.5) * float2(1.25, 1.0);
-    float vig = 1.0 - Vignette * smoothstep(0.30, 0.85, dot(v, v) * 1.6);
-    return float4(saturate(c * vig), 1.0);
+    return float4(saturate(Grade(c) * LensFalloff(uv)), 1.0);
 }
 
 PS_SIG(CombinePS)          { return Combine(uv, true, true); }
 PS_SIG(CombineNoAoPS)      { return Combine(uv, true, false); }
 PS_SIG(CombineNoSharpenPS) { return Combine(uv, false, true); }
 PS_SIG(CombineSimplePS)    { return Combine(uv, false, false); }
+
+// In the final pass s3 holds current camera depth. Reject taps across silhouettes so
+// bright scenery doesn't bleed through the hero or the edges of a foreground wall.
+float4 LensTap(float2 uv, float depth)
+{
+    float separation = abs(SAMPLE_HISTORY_DEPTH(uv).r - depth) * DepthFocus.x;
+    float weight = saturate(1.0 - 4.0 * separation);
+    return float4(SAMPLE_SCENE(uv).rgb * weight, weight);
+}
+
+PS_SIG(CinematicPS)
+{
+    float depth = SAMPLE_HISTORY_DEPTH(uv).r;
+    float offset = depth * DepthFocus.x + DepthFocus.y;
+    float distant = smoothstep(0.20, 1.40, offset);
+    float nearField = smoothstep(0.45, 1.05, -offset);
+    float defocus = max(distant, nearField);
+
+    // Keep fine textures legible even at the edge of the focus range.
+    float3 scene = SAMPLE_SCENE(uv).rgb;
+    float radiusPx = clamp(1.0 / (720.0 * TexelStep.y), 1.0, 1.5);
+    float2 radius = TexelStep * lerp(1.0, radiusPx, defocus * CinematicStrength);
+    float2 a = float2(radius.x, 0.0);
+    float2 b = radius * float2(0.5, 0.8660254);
+    float2 d = radius * float2(-0.5, 0.8660254);
+    float4 taps = LensTap(uv + a, depth) + LensTap(uv - a, depth) +
+                  LensTap(uv + b, depth) + LensTap(uv - b, depth) +
+                  LensTap(uv + d, depth) + LensTap(uv - d, depth);
+    float3 soft = (scene + taps.rgb) / (1.0 + taps.a);
+    float3 detail = scene - soft;
+    float3 sharp = clamp(scene + detail * Sharpen, min(scene, soft) * 0.85, max(scene, soft) * 1.15);
+    float ao = lerp(1.0, SAMPLE_AO(uv).r, AoStrength);
+
+    // Sharpen fine detail in focus without boosting high-contrast silhouettes.
+    float edge = max(abs(detail.r), max(abs(detail.g), abs(detail.b)));
+    float boost = 0.25 * (1.0 - smoothstep(0.03, 0.15, edge)) * (1.0 - defocus);
+    float3 c = saturate(lerp(sharp + detail * boost, soft, 0.32 * defocus) * ao);
+
+    // Compare the unoccluded scene with its surroundings so AO isn't applied twice.
+    float4 light = SAMPLE_BLOOM(uv);
+    float local = clamp(dot(scene, Luma) - light.a, -0.15, 0.15);
+    c += c * (1.0 - c) * (0.65 * local * (1.0 - defocus));
+
+    // Let small light sources glow without covering bright surfaces in a veil.
+    float isolation = 1.0 - smoothstep(0.22, 0.80, light.a);
+    float headroom = 1.0 - max(c.r, max(c.g, c.b));
+    float3 halo = light.rgb * BloomTint * (0.8 * BloomIntensity * isolation * headroom);
+    c = saturate(Grade(c + halo));
+
+    // Anchor black and white. Give muted colours more of a boost than saturated ones.
+    float key = dot(c, Luma);
+    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float3 vibrance = (c - key) * (0.44 * (1.0 - chroma));
+    c += c * (1.0 - c) * (vibrance + 0.14 * (2.0 * key - 1.0));
+    float vig = LensFalloff(uv);
+    float3 original = BloomIntensity > 0.0 ? saturate(Grade(sharp * ao) * vig) : scene;
+    return float4(lerp(original, saturate(c * vig), CinematicStrength), 1.0);
+}
 
 float SkyDepth()
 {
@@ -254,7 +338,9 @@ PS_SIG(SsaoPS)
 
 technique Extract { pass P0 { PixelShader = compile BLOOM_PS ExtractPS(); } }
 technique ExtractQuarter { pass P0 { PixelShader = compile BLOOM_PS ExtractQuarterPS(); } }
+technique CinematicExtract { pass P0 { PixelShader = compile BLOOM_PS CinematicExtractPS(); } }
 technique Blur { pass P0 { PixelShader = compile BLOOM_PS BlurPS(); } }
+technique Cinematic { pass P0 { PixelShader = compile BLOOM_PS CinematicPS(); } }
 technique Combine { pass P0 { PixelShader = compile BLOOM_PS CombinePS(); } }
 technique CombineNoAo { pass P0 { PixelShader = compile BLOOM_PS CombineNoAoPS(); } }
 technique CombineNoSharpen { pass P0 { PixelShader = compile BLOOM_PS CombineNoSharpenPS(); } }

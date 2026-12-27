@@ -1,8 +1,6 @@
 using System;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using MUnique.OpenMU.Network;
-using Client.Main.Networking.PacketHandling;
 using MUnique.OpenMU.Network.Packets.ConnectServer;
 
 namespace Client.Main.Networking.Services
@@ -33,49 +31,43 @@ namespace Client.Main.Networking.Services
         /// <summary>
         /// Requests the list of available game servers from the Connect Server.
         /// </summary>
-        public async Task RequestServerListAsync()
-        {
-            if (!_connectionManager.IsConnected)
-            {
-                _logger.LogError("No connection to Connect Server; cannot request server list.");
-                return;
-            }
-
-            _logger.LogInformation("Sending ServerListRequest packet...");
-            try
-            {
-                await _connectionManager.Connection.SendServerListRequestAsync();
-
-                _logger.LogInformation("ServerListRequest packet sent.");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error sending ServerListRequest packet.");
-            }
-        }
+        public Task<bool> RequestServerListAsync() => SendRequestAsync(null);
 
         /// <summary>
         /// Requests connection information (IP and port) for the specified game server.
         /// </summary>
         /// <param name="serverId">The ID of the target game server.</param>
-        public async Task RequestConnectionInfoAsync(ushort serverId)
-        {
-            if (!_connectionManager.IsConnected)
-            {
-                _logger.LogError("No connection to Connect Server; cannot request connection info.");
-                return;
-            }
+        public Task<bool> RequestConnectionInfoAsync(ushort serverId) => SendRequestAsync(serverId);
 
-            _logger.LogInformation("Requesting connection info for Server ID {ServerId}...", serverId);
+        private async Task<bool> SendRequestAsync(ushort? serverId)
+        {
+            bool written = false;
             try
             {
-                await _connectionManager.Connection.SendConnectionInfoRequestAsync(serverId);
+                var connection = _connectionManager.Connection;
+                using var outputLock = await connection.OutputLock.LockAsync().ConfigureAwait(false);
+                if (!connection.Connected)
+                    return false;
 
-                _logger.LogInformation("ConnectionInfoRequest packet sent for Server ID {ServerId}.", serverId);
+                // OpenMU's generated send methods discard FlushResult, including a closed pipe.
+                var output = connection.Output;
+                int length = serverId.HasValue ? ConnectionInfoRequest.Length : ServerListRequest.Length;
+                var memory = output.GetMemory(length).Slice(0, length);
+                if (serverId.HasValue)
+                    _ = new ConnectionInfoRequest(memory) { ServerId = serverId.Value };
+                else
+                    _ = new ServerListRequest(memory);
+                output.Advance(length);
+                written = true;
+                var result = await output.FlushAsync().ConfigureAwait(false);
+                if (result.IsCanceled || result.IsCompleted || !connection.Connected)
+                    throw new InvalidOperationException("Connect Server request was not flushed.");
+                return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!written)
             {
-                _logger.LogError(ex, "Error sending ConnectionInfoRequest packet for Server ID {ServerId}.", serverId);
+                _logger.LogError(ex, "Error sending Connect Server request for server {ServerId}.", serverId);
+                return false;
             }
         }
     }

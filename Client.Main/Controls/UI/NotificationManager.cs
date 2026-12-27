@@ -12,6 +12,7 @@ namespace Client.Main.Controls.UI
     public class NotificationManager : UIControl
     {
         // ──────────────────────────── Fields ────────────────────────────
+        // A null slot advances older notices without creating an invisible UI control.
         private readonly List<FloatingText> _active = new List<FloatingText>();
         private readonly object _sync = new object();
 
@@ -70,18 +71,25 @@ namespace Client.Main.Controls.UI
         {
             if (_active.Count >= MAX_NOTICES)
             {
-                var oldest = _active[0];
-                if (Parent != null)
-                    Parent.Controls.Remove(oldest);
-
+                _active[0]?.Dispose();
                 _active.RemoveAt(0);
             }
 
-            var note = new FloatingText(text, color, _spawnCenter, creationTime);
-            _active.Add(note);
-
-            if (Parent != null)
-                Parent.Controls.Add(note);
+            if (string.IsNullOrEmpty(text))
+            {
+                if (!_active.Exists(static note => note != null))
+                {
+                    _active.Clear();
+                    return;
+                }
+                _active.Add(null);
+            }
+            else
+            {
+                var note = new FloatingText(text, color, _spawnCenter, creationTime);
+                _active.Add(note);
+                Parent?.Controls.Add(note);
+            }
 
             RecalculateStack();
         }
@@ -94,7 +102,7 @@ namespace Client.Main.Controls.UI
             float currentY = _spawnCenter.Y;
             foreach (var note in _active)
             {
-                note.SetCenterY(currentY);
+                note?.SetCenterY(currentY);
                 currentY += UiScaler.VirtualSize.Y * ORIGINAL_NOTICE_LINE_HEIGHT;
             }
         }
@@ -103,12 +111,15 @@ namespace Client.Main.Controls.UI
         public override void Update(GameTime gameTime)
         {
             _latestTotalSeconds = (float)gameTime.TotalGameTime.TotalSeconds;
-            _noticeCountdownSeconds -= (float)gameTime.ElapsedGameTime.TotalSeconds;
             bool removedAny = false;
 
             lock (_sync)
             {
-                while (_noticeCountdownSeconds <= 0f)
+                if (_active.Count == 0)
+                    return;
+
+                _noticeCountdownSeconds -= (float)gameTime.ElapsedGameTime.TotalSeconds;
+                while (_active.Count > 0 && _noticeCountdownSeconds <= 0f)
                 {
                     AddNoticeSlot(string.Empty, Color.Goldenrod, _latestTotalSeconds);
                     _noticeCountdownSeconds += NOTICE_INTERVAL_SECONDS;
@@ -117,11 +128,9 @@ namespace Client.Main.Controls.UI
                 for (int i = _active.Count - 1; i >= 0; i--)
                 {
                     var note = _active[i];
-                    if (!note.Visible || note.Status == GameControlStatus.Disposed)
+                    if (note != null && (!note.Visible || note.Status == GameControlStatus.Disposed))
                     {
-                        if (Parent != null)
-                            Parent.Controls.Remove(note);
-
+                        note.Dispose();
                         _active.RemoveAt(i);
                         removedAny = true;
                     }

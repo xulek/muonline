@@ -26,7 +26,7 @@ namespace Client.Main.Objects.Worlds.Tarkan
 
         // SourceMain AddTerrainLight: type 4 -> white range 3; type 7 -> warm range 3;
         // types 61/65/66 -> warm range 2
-        private Controls.DynamicLight? _terrainLight;
+        private Controls.DynamicLight _terrainLight;
         private bool _impactLightPositioned;
 
         // Only the types with SourceMain per-frame effects (UV scrolling, pulsing light, blend meshes, hidden

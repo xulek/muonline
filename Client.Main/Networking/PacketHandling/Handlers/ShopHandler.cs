@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -23,6 +24,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         private readonly CharacterState _characterState;
         private readonly NetworkManager _networkManager;
         private readonly TargetProtocolVersion _targetVersion;
+        private readonly bool _useExtendedItemFormat;
         private NpcWindowResponse.NpcWindow? _lastWindow;
 
         public ShopHandler(
@@ -35,6 +37,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             _characterState = characterState;
             _networkManager = networkManager;
             _targetVersion = targetVersion;
+            _useExtendedItemFormat = targetVersion == TargetProtocolVersion.Season6 &&
+                                     (networkManager?.GetCharacterService()?.UseExtendedItemFormat ?? true);
         }
 
         /// <summary>
@@ -140,7 +144,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0x3F, 0x05)]
         public Task HandlePlayerShopListAsync(Memory<byte> packet)
         {
-            if (!PlayerShopListParser.TryParse(packet.Span, _targetVersion == TargetProtocolVersion.Season6, out var shop))
+            if (!PlayerShopListParser.TryParse(packet.Span, _useExtendedItemFormat, out var shop, _targetVersion))
             {
                 _logger.LogWarning("Invalid or unsupported player shop list ({Length} bytes).", packet.Length);
                 MuGame.ScheduleOnMainThread(() => RequestDialog.ShowInfo("Could not read the player shop offer."));
@@ -162,7 +166,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0x3F, 0x06)]
         public Task HandlePlayerShopBuyResultAsync(Memory<byte> packet)
         {
-            if (!PlayerShopBuyResultParser.TryParse(packet.Span, _targetVersion == TargetProtocolVersion.Season6, out var result))
+            if (!PlayerShopBuyResultParser.TryParse(packet.Span, _useExtendedItemFormat, out var result, _targetVersion))
             {
                 _logger.LogWarning("Invalid player shop purchase response ({Length} bytes).", packet.Length);
                 MuGame.ScheduleOnMainThread(() => RequestDialog.ShowInfo("Could not read the purchase response. Check your inventory before trying again."));
@@ -309,37 +313,81 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             try
             {
                 var span = packet.Span;
-                if (span.Length < 6)
+                if (span.Length < 6 || (span[0] is not (0xC2 or 0xC4)) || span[3] != 0x31 ||
+                    BinaryPrimitives.ReadUInt16BigEndian(span[1..]) != span.Length)
                 {
-                    _logger.LogWarning("StoreItemList packet too short: {Length}", packet.Length);
+                    _logger.LogWarning("Invalid StoreItemList header ({Length} bytes).", packet.Length);
                     return Task.CompletedTask;
                 }
 
-                var list = new StoreItemList(packet);
-                byte count = list.ItemCount;
-                int offset = 6;
-
-                // Determine item data size by protocol version (matches inventory parsing)
-                int dataSize = _targetVersion switch
+                StoreItemList list = packet;
+                bool isMixResultList = list.Type is StoreItemList.ItemWindow.ChaosMachine or StoreItemList.ItemWindow.ResurrectionFailed;
+                if (!isMixResultList && list.Type != StoreItemList.ItemWindow.Normal)
                 {
-                    TargetProtocolVersion.Season6 => 12,
-                    TargetProtocolVersion.Version097 => 11,
-                    TargetProtocolVersion.Version075 => 7,
-                    _ => 12
-                };
+                    _logger.LogWarning("Unknown StoreItemList type {Type}.", list.Type);
+                    return Task.CompletedTask;
+                }
 
-                _logger.LogInformation("StoreItemList received: Type={Type}, Count={Count}, DataSize={Size}", list.Type, count, dataSize);
-
-                bool isMixResultList = _targetVersion >= TargetProtocolVersion.Season6 &&
-                    (list.Type == StoreItemList.ItemWindow.ChaosMachine || list.Type == StoreItemList.ItemWindow.ResurrectionFailed);
-                bool toChaosMachine = _lastWindow == NpcWindowResponse.NpcWindow.ChaosMachine || isMixResultList || list.Type == StoreItemList.ItemWindow.ChaosMachine;
+                bool toChaosMachine = isMixResultList || _lastWindow == NpcWindowResponse.NpcWindow.ChaosMachine;
                 bool toVault = !toChaosMachine && _lastWindow == NpcWindowResponse.NpcWindow.VaultStorage;
                 var service = _networkManager?.GetCharacterService();
                 var dialog = service?.NpcDialog;
                 if (!toChaosMachine && !toVault && service != null && dialog == null)
                     return Task.CompletedTask;
 
-                var shopItems = !toChaosMachine && !toVault ? new List<(byte Slot, byte[] Data)>(count) : null;
+                // Verify the whole list before replacing any storage. Extended items of 11 and 13
+                // bytes have the same total length as two fixed records.
+                int count = list.ItemCount;
+                int pos = 6;
+                int dataSize = _targetVersion switch
+                {
+                    TargetProtocolVersion.Version097 => span.Length - pos == count * 12 ? 11 : 4,
+                    TargetProtocolVersion.Version075 => span.Length - pos == count * 8 ? 7 : 3,
+                    _ => _useExtendedItemFormat ? 0 : 12
+                };
+                var items = new List<(byte Slot, byte[] Data)>(count);
+                var seen = new HashSet<byte>();
+                for (int i = 0; i < count && pos < span.Length; i++)
+                {
+                    byte slot = span[pos++];
+                    if (!seen.Add(slot) || (toVault && slot >= 240) ||
+                        (toChaosMachine && slot >= ChaosMixControl.Columns * ChaosMixControl.Rows))
+                        break;
+
+                    int length = dataSize;
+                    if ((length == 0 && !ItemDataParser.TryGetExtendedItemLength(span[pos..], out length)) ||
+                        length > span.Length - pos)
+                        break;
+
+                    items.Add((slot, ItemDataParser.ReadStoredItem(span.Slice(pos, length), _targetVersion)));
+                    pos += length;
+                }
+
+                if (items.Count != count || pos != span.Length)
+                {
+                    _logger.LogWarning("Rejected malformed StoreItemList ({Count} items, {Length} bytes).", count, span.Length);
+                    return Task.CompletedTask;
+                }
+
+                if (toChaosMachine || toVault)
+                {
+                    bool replaced = toChaosMachine
+                        ? _characterState.ReplaceChaosMachineItems(items)
+                        : _characterState.ReplaceVaultItems(items);
+                    if (!replaced)
+                    {
+                        _logger.LogWarning("Ignoring a storage list during an unconfirmed move.");
+                        return Task.CompletedTask;
+                    }
+                }
+                else
+                {
+                    MuGame.ScheduleOnMainThread(() =>
+                    {
+                        if (ReferenceEquals(dialog, service?.NpcDialog))
+                            _characterState.ReplaceShopItems(items);
+                    });
+                }
 
                 if (isMixResultList)
                 {
@@ -349,108 +397,6 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                         SoundController.Instance.PlayBuffer("Sound/eBreak.wav");
                     });
                 }
-
-                if (toChaosMachine)
-                {
-                    _characterState.ClearChaosMachineItems();
-                }
-                else if (toVault)
-                {
-                    _characterState.ClearVaultItems();
-                }
-
-                int parsedItems = 0;
-
-                if (_targetVersion >= TargetProtocolVersion.Season6)
-                {
-                    int pos = offset;
-                    int remaining = Math.Max(0, span.Length - offset);
-                    bool fixedLength = count > 0 && remaining == count * (1 + 12);
-
-                    for (int i = 0; i < count; i++)
-                    {
-                        if (pos + 1 > span.Length)
-                        {
-                            _logger.LogWarning("StoreItemList too short while reading slot at item {Index}.", i);
-                            break;
-                        }
-
-                        byte slot = span[pos];
-                        pos += 1;
-
-                        ReadOnlySpan<byte> itemSpan = span.Slice(pos);
-                        int length = 12;
-
-                        if (!fixedLength)
-                        {
-                            if (!ItemDataParser.TryGetExtendedItemLength(itemSpan, out length) || pos + length > span.Length)
-                            {
-                                // Backward compatibility with classic fixed-length store items.
-                                if (pos + 12 <= span.Length)
-                                {
-                                    length = 12;
-                                    _logger.LogDebug(
-                                        "StoreItemList item {Index}: extended length parse failed, falling back to 12-byte item data.",
-                                        i);
-                                }
-                                else
-                                {
-                                    _logger.LogWarning("StoreItemList item {Index} has invalid data length.", i);
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (pos + length > span.Length)
-                        {
-                            _logger.LogWarning("StoreItemList too short while reading item {Index} data.", i);
-                            break;
-                        }
-
-                        var data = span.Slice(pos, length).ToArray();
-                        pos += length;
-
-                        if (toChaosMachine) _characterState.AddOrUpdateChaosMachineItem(slot, data);
-                        else if (toVault) _characterState.AddOrUpdateVaultItem(slot, data);
-                        else shopItems.Add((slot, data));
-
-                        parsedItems++;
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        var si = list[i, StoredItem.GetRequiredSize(dataSize)];
-                        byte slot = si.ItemSlot;
-                        var data = si.ItemData.Slice(0, dataSize).ToArray();
-
-                        if (toChaosMachine) _characterState.AddOrUpdateChaosMachineItem(slot, data);
-                        else if (toVault) _characterState.AddOrUpdateVaultItem(slot, data);
-                        else shopItems.Add((slot, data));
-
-                        parsedItems++;
-                    }
-                }
-
-                _logger.LogInformation(
-                    "StoreItemList parsed: requested={Requested}, parsed={Parsed}, target={Target}",
-                    count,
-                    parsedItems,
-                    toChaosMachine ? "ChaosMachine" : toVault ? "Vault" : "Shop");
-
-                if (toChaosMachine) _characterState.RaiseChaosMachineItemsChanged();
-                else if (toVault) _characterState.RaiseVaultItemsChanged();
-                else MuGame.ScheduleOnMainThread(() =>
-                {
-                    if (!ReferenceEquals(dialog, service?.NpcDialog))
-                        return;
-
-                    _characterState.ClearShopItems();
-                    foreach (var (slot, data) in shopItems)
-                        _characterState.AddOrUpdateShopItem(slot, data);
-                    _characterState.RaiseShopItemsChanged();
-                });
             }
             catch (Exception ex)
             {
@@ -536,9 +482,16 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 }
 
                 // Success case: ItemBought (C1 0x32, no subcode). Contains inventory slot + item data
-                var bought = new ItemBought(packet);
+                ItemBought bought = packet;
                 byte slot = bought.InventorySlot;
-                var data = bought.ItemData.ToArray();
+                var item = bought.ItemData;
+                if (slot >= 236 || !ItemDataParser.IsCompleteItem(item, _targetVersion, _useExtendedItemFormat))
+                {
+                    _characterState.RequireInventoryRefresh();
+                    _logger.LogWarning("Invalid item data in NPC purchase response.");
+                    return Task.CompletedTask;
+                }
+                var data = ItemDataParser.ReadStoredItem(item, _targetVersion);
 
                 _characterState.AddOrUpdateInventoryItem(slot, data);
                 _logger.LogInformation("Item bought to inventory slot {Slot}: {Name}", slot, ItemDatabase.GetItemName(data) ?? "Item");

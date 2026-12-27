@@ -237,7 +237,10 @@ namespace Client.Main.Objects
             if (obj is ModelObject model && model._gpuSkinMaxBoneCount > 0)
             {
                 var (bones, version) = model.GetGpuSkinPose();
-                GpuSkinPalette.Queue(gd, bones, version, model._gpuSkinMaxBoneCount);
+                bool staticPose = model.IsMapPlacementObject && model.Parent == null && model.AllowMapObjectInstancing &&
+                    !model._modelHasOwnAnimation && !model.RequiresPerFrameAnimation && !model.ContinuousAnimation &&
+                    !model.LinkParentAnimation && model.ParentBoneLink < 0 && !model.UsesMutableMeshData;
+                GpuSkinPalette.Queue(gd, bones, version, model._gpuSkinMaxBoneCount, staticPose);
             }
 
             foreach (WorldObject child in obj.Children)

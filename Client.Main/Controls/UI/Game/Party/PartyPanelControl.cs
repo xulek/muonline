@@ -1,4 +1,3 @@
-using System.Linq;
 using System.Threading.Tasks;
 using Client.Main.Core.Client;
 using Client.Main.Controls.UI.Game.Common;
@@ -34,6 +33,9 @@ namespace Client.Main.Controls.UI.Game.Party
         {
             base.OnThemeChanged(e);
             ApplyThemeLayout();
+            // The rows apply their new height and default colors later in this event.
+            if (Visible)
+                MuGame.ScheduleOnMainThread(OnPartyUpdated);
         }
 
         private void ApplyThemeLayout()
@@ -51,22 +53,26 @@ namespace Client.Main.Controls.UI.Game.Party
             if (_partyManager != null)
             {
                 _partyManager.PartyUpdated += OnPartyUpdated;
+                // A roster may have arrived while the world was loading.
+                if (_partyManager.IsPartyActive())
+                    MuGame.ScheduleOnMainThread(OnPartyUpdated);
             }
             await base.Load();
         }
 
         private void OnPartyUpdated()
         {
-            _logger.LogDebug("PartyPanelControl.OnPartyUpdated fired.");
-            // Clear previous controls to rebuild the list
-            foreach (var control in Controls)
-            {
-                control.Dispose();
-            }
-            Controls.Clear();
+            if (_partyManager == null)
+                return;
 
+            _logger.LogDebug("PartyPanelControl.OnPartyUpdated fired.");
             var members = _partyManager.GetPartyMembers();
             _logger.LogDebug("Party contains {Count} members.", members.Count);
+
+            // Rows have no identity of their own. Rebind the ordered members and resize only when needed.
+            int rowCount = members.Count > 1 ? members.Count : 0;
+            for (int i = Controls.Count - 1; i >= rowCount; i--)
+                Controls[i].Dispose();
 
             if (members.Count <= 1)
             {
@@ -78,20 +84,20 @@ namespace Client.Main.Controls.UI.Game.Party
             Visible = true;
             _logger.LogDebug("Party not empty, showing panel.");
             int currentY = 0;
+            int row = 0;
             foreach (var member in members)
             {
-                var memberControl = new PartyMemberControl
+                bool create = row >= Controls.Count;
+                var memberControl = create ? new PartyMemberControl() : (PartyMemberControl)Controls[row];
+                memberControl.Y = currentY;
+                memberControl.UpdateData(member, IsCurrentPlayer(member));
+                if (create)
                 {
-                    Y = currentY
-                };
-
-                bool isCurrentPlayer = IsCurrentPlayer(member);
-
-                memberControl.UpdateData(member, isCurrentPlayer);
-                Controls.Add(memberControl);
-                // Initialize is needed so child controls (labels, etc.) can load their resources.
-                _ = memberControl.Initialize();
+                    Controls.Add(memberControl);
+                    _ = memberControl.Initialize();
+                }
                 currentY += memberControl.ViewSize.Y + VerticalSpacing;
+                row++;
             }
         }
 
@@ -143,6 +149,7 @@ namespace Client.Main.Controls.UI.Game.Party
             if (_partyManager != null)
             {
                 _partyManager.PartyUpdated -= OnPartyUpdated;
+                _partyManager = null;
             }
             base.Dispose();
         }

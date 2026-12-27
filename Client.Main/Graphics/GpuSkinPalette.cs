@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
@@ -43,6 +44,7 @@ namespace Client.Main.Graphics
         private static readonly Texture2D[] Ring = new Texture2D[3];
         private static readonly List<(Texture2D Texture, int Frame)> Retired = new();
         private static readonly Dictionary<PoseKey, PoseSlot> Slots = new();
+        private static readonly Dictionary<(int Length, int Hash), PoseSlot> StaticSlots = new();
         // CPU copy of the current texture; queued rows are uploaded from it in one call.
         private static Vector4[] _mirror = Array.Empty<Vector4>();
         private static Texture2D _texture;
@@ -59,24 +61,54 @@ namespace Client.Main.Graphics
         public static Texture2D Texture => _texture;
 
         public static int UploadsThisFrame { get; private set; }
+        public static int StaticPoseSourcesThisFrame { get; private set; }
+        public static int StaticPoseSlotsThisFrame { get; private set; }
+        public static int UploadedRowsThisFrame { get; private set; }
+        public static int UploadedBytesThisFrame { get; private set; }
 
         /// <summary>Queues a pose for the batched upload of this frame (before any skinned draw).</summary>
-        public static void Queue(GraphicsDevice gd, Matrix[] bones, uint poseVersion, int boneCount)
+        public static void Queue(GraphicsDevice gd, Matrix[] bones, uint poseVersion, int boneCount, bool staticPose)
         {
             if (gd == null || bones == null || boneCount <= 0 || boneCount > MaxBones)
                 return;
 
             BeginFrameIfNeeded(gd);
-            if (_textureReferenced)
-                return;
+            if (!_textureReferenced)
+                QueuePose(gd, bones, poseVersion, boneCount, staticPose);
+        }
 
+        private static void QueuePose(GraphicsDevice gd, Matrix[] bones, uint poseVersion, int boneCount, bool staticPose)
+        {
             var key = new PoseKey(bones, poseVersion);
             if (Slots.TryGetValue(key, out PoseSlot slot) && slot.BoneCount >= boneCount)
                 return;
 
+            // Share only the uploaded address. Compare every matrix with the packed snapshot, so
+            // a hash collision or a later mutation of another object's array cannot change this pose.
+            (int Length, int Hash) staticKey = default;
+            if (staticPose && bones.Length is > 0 and <= MaxBones)
+            {
+                StaticPoseSourcesThisFrame++;
+                var bytes = MemoryMarshal.AsBytes(bones.AsSpan());
+                var hash = new HashCode();
+                hash.AddBytes(bytes);
+                staticKey = (bones.Length, hash.ToHashCode());
+                if (StaticSlots.TryGetValue(staticKey, out slot) && slot.BoneCount >= boneCount &&
+                    bytes.SequenceEqual(MemoryMarshal.AsBytes(_mirror.AsSpan(slot.BaseTexel, bones.Length * 4))))
+                {
+                    Slots[key] = slot;
+                    return;
+                }
+            }
+
             int start = _cursor;
-            if (!TryWrite(gd, key, bones, boneCount, out _))
+            if (!TryWrite(gd, key, bones, boneCount, out slot))
                 return;
+            if (staticKey.Length > 0)
+            {
+                StaticSlots[staticKey] = slot;
+                StaticPoseSlotsThisFrame++;
+            }
             if (_queuedFromTexel < 0)
                 _queuedFromTexel = start;
         }
@@ -95,6 +127,8 @@ namespace Client.Main.Graphics
             int rowCount = Math.Max(1, endRow - firstRow);
             _texture.SetData(0, new Rectangle(0, firstRow, Width, rowCount), _mirror, firstRow * Width, rowCount * Width);
             UploadsThisFrame++;
+            UploadedRowsThisFrame += rowCount;
+            UploadedBytesThisFrame += rowCount * Width * 16;
             _queuedFromTexel = -1;
         }
 
@@ -121,6 +155,8 @@ namespace Client.Main.Graphics
                 _texture.SetData(0, new Rectangle(slot.BaseTexel % Width, slot.BaseTexel / Width, texels, 1),
                     _mirror, slot.BaseTexel, texels);
                 UploadsThisFrame++;
+                UploadedRowsThisFrame++;
+                UploadedBytesThisFrame += texels * 16;
             }
 
             _textureReferenced = true;
@@ -183,13 +219,42 @@ namespace Client.Main.Graphics
             return true;
         }
 
+        // Even a frame without a skinned draw must release the previous pose arrays and
+        // report zero uploads. Keep the texture ring lazy for devices without GPU skinning.
+        internal static void BeginFrame()
+        {
+            _frame = MuGame.FrameIndex;
+            _texture = null;
+            _cursor = 0;
+            _queuedFromTexel = -1;
+            _textureReferenced = false;
+            Slots.Clear();
+            StaticSlots.Clear();
+            UploadsThisFrame = 0;
+            StaticPoseSourcesThisFrame = 0;
+            StaticPoseSlotsThisFrame = 0;
+            UploadedRowsThisFrame = 0;
+            UploadedBytesThisFrame = 0;
+            Generation++;
+
+            for (int i = Retired.Count - 1; i >= 0; i--)
+            {
+                if (_frame - Retired[i].Frame > Ring.Length)
+                {
+                    Retired[i].Texture.Dispose();
+                    Retired.RemoveAt(i);
+                }
+            }
+        }
+
         private static void BeginFrameIfNeeded(GraphicsDevice gd)
         {
-            int frame = MuGame.FrameIndex;
-            if (frame == _frame && _texture is { IsDisposed: false })
+            if (_frame != MuGame.FrameIndex ||
+                (_texture != null && (_texture.IsDisposed || !ReferenceEquals(_texture.GraphicsDevice, gd))))
+                BeginFrame();
+            if (_texture != null)
                 return;
 
-            _frame = frame;
             _ringIndex = (_ringIndex + 1) % Ring.Length;
             Texture2D texture = Ring[_ringIndex];
             if (texture == null || texture.IsDisposed || !ReferenceEquals(texture.GraphicsDevice, gd) ||
@@ -203,21 +268,6 @@ namespace Client.Main.Graphics
             _texture = texture;
             _rows = texture.Height;
             EnsureMirror();
-            _cursor = 0;
-            _queuedFromTexel = -1;
-            _textureReferenced = false;
-            Slots.Clear();
-            UploadsThisFrame = 0;
-            Generation++;
-
-            for (int i = Retired.Count - 1; i >= 0; i--)
-            {
-                if (frame - Retired[i].Frame > Ring.Length)
-                {
-                    Retired[i].Texture.Dispose();
-                    Retired.RemoveAt(i);
-                }
-            }
         }
 
         private static bool Grow(GraphicsDevice gd)
@@ -239,6 +289,7 @@ namespace Client.Main.Graphics
                 _queuedFromTexel = -1;
                 _textureReferenced = false;
                 Slots.Clear();
+                StaticSlots.Clear();
             }
             else if (_cursor > 0)
             {

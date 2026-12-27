@@ -224,46 +224,30 @@ namespace Client.Main.Controls.UI.Game.Trade
 
         public bool CanPlaceAt(Point gridSlot, InventoryItem item)
         {
-            return CanPlaceAt(_myGrid, gridSlot, item);
+            return !IsMyTradeLocked && CanPlaceAt(_myGrid, gridSlot, item);
         }
 
-        public void AcceptItemFromInventory(InventoryItem item, Point dropSlot, byte inventorySlot)
+        public bool AcceptItemFromInventory(InventoryItem item, Point dropSlot, byte inventorySlot)
         {
-            if (item == null || !CanPlaceAt(dropSlot, item)) return;
+            if (item == null || !CanPlaceAt(dropSlot, item)) return false;
 
-            UnacceptTradeIfNeeded();
-
-            // Calculate trade slot (0-31 for 8x4 grid)
             byte tradeSlot = (byte)(dropSlot.Y * TRADE_COLUMNS + dropSlot.X);
+            return TryMoveTradeItem(item, ItemStorageKind.Inventory, inventorySlot, ItemStorageKind.Trade, tradeSlot);
+        }
 
-            // Add to my grid (visual feedback)
-            PlaceItemOnGrid(_myGrid, item, dropSlot);
-            _myItems.Add(item);
+        private bool TryMoveTradeItem(InventoryItem item, ItemStorageKind source, byte from, ItemStorageKind target, byte to)
+        {
+            var service = _networkManager?.GetCharacterService();
+            if (service == null || _characterState?.IsTradeActive != true || IsMyTradeLocked ||
+                !_characterState.TryBeginStorageMove(source, from, target, to))
+                return false;
 
-            // Send to server using ItemMoveRequest (0x24) with ItemStorageKind.Trade
-            var svc = _networkManager?.GetCharacterService();
-            var state = _networkManager?.GetCharacterState();
-            if (svc != null && state != null)
-            {
-                var raw = item.RawData ?? Array.Empty<byte>();
-                state.AddOrUpdateMyTradeItem(tradeSlot, raw);
-
-                // Mark inventory item as pending to prevent visual duplication
-                state.StashPendingInventoryMove(inventorySlot, inventorySlot);
-
-                EnqueueTradeSend(async () =>
-                {
-                    await svc.SendStorageItemMoveAsync(
-                        ItemStorageKind.Inventory,  // FromStorage = Inventory (0)
-                        inventorySlot,              // FromSlot = inventory slot
-                        ItemStorageKind.Trade,      // ToStorage = Trade (1)
-                        tradeSlot,                  // ToSlot = trade slot (0-31)
-                        _networkManager.TargetVersion,
-                        raw);
-                });
-
-                MuGame.ScheduleOnMainThread(() => state.RaiseInventoryChanged());
-            }
+            var pending = _characterState.PendingStorageMove;
+            var raw = item.RawData;
+            EnqueueTradeSend(() => pending != null && ReferenceEquals(_characterState?.PendingStorageMove, pending)
+                ? service.SendStorageItemMoveAsync(source, from, target, to, _networkManager.TargetVersion, raw)
+                : Task.CompletedTask);
+            return true;
         }
 
         public void DrawPickedPreview(SpriteBatch spriteBatch, GameTime gameTime)
@@ -364,6 +348,10 @@ namespace Client.Main.Controls.UI.Game.Trade
 
         public void Show()
         {
+            if (_characterState?.IsTradeActive != true) return;
+            _partnerName = _characterState.TradePartnerName;
+            _partnerLevel = _characterState.TradePartnerLevel;
+            _partnerGuild = _characterState.TradePartnerGuild;
             Visible = true;
             BringToFront();
             InvalidateStaticSurface();
@@ -378,12 +366,11 @@ namespace Client.Main.Controls.UI.Game.Trade
 
         public override void Dispose()
         {
+            if (ReferenceEquals(_instance, this)) _instance = null;
             base.Dispose();
 
             if (_characterState != null)
             {
-                _characterState.TradeWindowOpened -= OnTradeWindowOpened;
-                _characterState.TradeFinished -= OnTradeFinished;
                 _characterState.TradeItemsChanged -= OnTradeItemsChanged;
                 _characterState.TradeMoneyChanged -= OnTradeMoneyChanged;
                 _characterState.TradeButtonStateChanged -= OnTradeButtonStateChanged;
@@ -1369,7 +1356,7 @@ namespace Client.Main.Controls.UI.Game.Trade
 
         private void BeginDrag(InventoryItem item)
         {
-            UnacceptTradeIfNeeded();
+            if (_characterState?.IsTradeActive != true || _characterState.IsStorageMovePending || IsMyTradeLocked) return;
             _draggedItem = item;
             _draggedOriginalSlot = item.GridPosition;
             RemoveItemFromGrid(_myGrid, item);
@@ -1380,70 +1367,26 @@ namespace Client.Main.Controls.UI.Game.Trade
         private void AttemptDrop(Point mousePos)
         {
             if (_draggedItem == null) return;
-            UnacceptTradeIfNeeded();
 
-            var myGridScreen = Translate(_myGridRect);
-            bool dropped = false;
-
-            // Check drop back to my grid
-            if (myGridScreen.Contains(mousePos))
-            {
-                var dropSlot = ItemGridRenderHelper.GetSlotAtScreenPosition(DisplayRectangle, _myGridRect, TRADE_COLUMNS, TRADE_ROWS, TRADE_SQUARE_WIDTH, TRADE_SQUARE_HEIGHT, mousePos);
-                if (dropSlot.X >= 0 && CanPlaceAt(_myGrid, dropSlot, _draggedItem))
-                {
-                    PlaceDraggedItem(dropSlot);
-                    if (dropSlot != _draggedOriginalSlot)
-                    {
-                        // Item moved within trade grid - no network call needed
-                    }
-                    dropped = true;
-                }
-            }
-
-            // Check drop back to inventory
+            byte from = (byte)(_draggedOriginalSlot.Y * TRADE_COLUMNS + _draggedOriginalSlot.X);
             var inventory = InventoryControl.Instance;
-            if (!dropped && inventory != null && inventory.Visible && inventory.DisplayRectangle.Contains(mousePos))
+            if (Translate(_myGridRect).Contains(mousePos))
+            {
+                var dropSlot = GetSlotAtScreenPosition(mousePos);
+                if (dropSlot.X >= 0 && dropSlot != _draggedOriginalSlot && CanPlaceAt(dropSlot, _draggedItem))
+                    TryMoveTradeItem(_draggedItem, ItemStorageKind.Trade, from, ItemStorageKind.Trade,
+                        (byte)(dropSlot.Y * TRADE_COLUMNS + dropSlot.X));
+            }
+            else if (inventory != null && inventory.Visible && inventory.DisplayRectangle.Contains(mousePos))
             {
                 Point invSlot = inventory.GetSlotAtScreenPositionPublic(mousePos);
                 if (invSlot.X >= 0 && inventory.CanPlaceAt(invSlot, _draggedItem))
-                {
-                    // Calculate trade slot and target inventory slot
-                    byte tradeSlot = (byte)(_draggedOriginalSlot.Y * TRADE_COLUMNS + _draggedOriginalSlot.X);
-                    byte targetInventorySlot = (byte)(InventoryControl.InventorySlotOffsetConstant + (invSlot.Y * InventoryControl.Columns) + invSlot.X);
-                    var svc = _networkManager?.GetCharacterService();
-                    var state = _networkManager?.GetCharacterState();
-                    if (svc != null && state != null)
-                    {
-                        byte[] raw = _draggedItem.RawData ?? Array.Empty<byte>();
-
-                        state.RemoveMyTradeItem(tradeSlot);
-                        EnqueueTradeSend(async () =>
-                        {
-                            await svc.SendStorageItemMoveAsync(
-                                ItemStorageKind.Trade,
-                                tradeSlot,
-                                ItemStorageKind.Inventory,
-                                targetInventorySlot,
-                                _networkManager.TargetVersion,
-                                raw);
-                        });
-
-                        MuGame.ScheduleOnMainThread(() => state.RaiseInventoryChanged());
-                    }
-
-                    dropped = true;
-                }
+                    TryMoveTradeItem(_draggedItem, ItemStorageKind.Trade, from, ItemStorageKind.Inventory,
+                        (byte)(InventoryControl.InventorySlotOffsetConstant + invSlot.Y * InventoryControl.Columns + invSlot.X));
             }
 
-            if (!dropped)
-            {
-                // Return to original position
-                ReturnDraggedItem();
-            }
-
-            _draggedItem = null;
-            _draggedOriginalSlot = new Point(-1, -1);
-            _pendingDropSlot = new Point(-1, -1);
+            // The partner and our character state must see the same offer until the acknowledgement.
+            CancelDragIfLocked();
         }
 
         private void ReturnDraggedItem()
@@ -1452,12 +1395,6 @@ namespace Client.Main.Controls.UI.Game.Trade
             {
                 PlaceItemOnGrid(_myGrid, _draggedItem, _draggedOriginalSlot);
             }
-        }
-
-        private void PlaceDraggedItem(Point newSlot)
-        {
-            if (_draggedItem == null) return;
-            PlaceItemOnGrid(_myGrid, _draggedItem, newSlot);
         }
 
         private void CancelDragIfLocked()
@@ -1480,8 +1417,6 @@ namespace Client.Main.Controls.UI.Game.Trade
             _characterState = _networkManager?.GetCharacterState();
             if (_characterState != null)
             {
-                _characterState.TradeWindowOpened += OnTradeWindowOpened;
-                _characterState.TradeFinished += OnTradeFinished;
                 _characterState.TradeItemsChanged += OnTradeItemsChanged;
                 _characterState.TradeMoneyChanged += OnTradeMoneyChanged;
                 _characterState.TradeButtonStateChanged += OnTradeButtonStateChanged;
@@ -1526,44 +1461,7 @@ namespace Client.Main.Controls.UI.Game.Trade
             }
         }
 
-        private void OnTradeWindowOpened()
-        {
-            if (_characterState == null) return;
-
-            _partnerName = _characterState.TradePartnerName;
-            _partnerLevel = _characterState.TradePartnerLevel;
-            _partnerGuild = _characterState.TradePartnerGuild;
-
-            MuGame.ScheduleOnMainThread(() =>
-            {
-                Show();
-
-                // Auto-open inventory as well
-                var inventory = InventoryControl.Instance;
-                inventory?.Show();
-            });
-        }
-
-        private void OnTradeFinished(TradeFinished.TradeResult result)
-        {
-            MuGame.ScheduleOnMainThread(() =>
-            {
-                Hide();
-
-                string message = result switch
-                {
-                    TradeFinished.TradeResult.Success => "Trade completed successfully!",
-                    TradeFinished.TradeResult.Cancelled => "Trade was cancelled.",
-                    TradeFinished.TradeResult.FailedByFullInventory => "Trade failed: Inventory is full.",
-                    TradeFinished.TradeResult.TimedOut => "Trade timed out.",
-                    TradeFinished.TradeResult.FailedByItemsNotAllowedToTrade => "Trade failed: One or more items cannot be traded.",
-                    _ => "Trade ended."
-                };
-
-                MessageWindow.Show(message);
-            });
-        }
-
+        // TradeHandler already handles opening the windows and displaying the result.
         private void OnTradeItemsChanged()
         {
             if (_characterState == null) return;
@@ -1580,6 +1478,7 @@ namespace Client.Main.Controls.UI.Game.Trade
 
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (_characterState?.IsTradeActive != true) return;
                 _partnerMoney = _characterState.TradePartnerMoney;
                 _myMoney = _characterState.MyTradeMoney;
             });
@@ -1591,6 +1490,7 @@ namespace Client.Main.Controls.UI.Game.Trade
 
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (_characterState?.IsTradeActive != true) return;
                 ApplyMyButtonState(_characterState.MyTradeButtonState);
                 ApplyPartnerButtonState(_characterState.PartnerTradeButtonState);
             });
@@ -1620,7 +1520,7 @@ namespace Client.Main.Controls.UI.Game.Trade
 
         private void RefreshTradeItems()
         {
-            if (_characterState == null) return;
+            if (_characterState?.IsTradeActive != true) return;
 
             // Refresh partner items
             _partnerItems.Clear();
@@ -1649,12 +1549,22 @@ namespace Client.Main.Controls.UI.Game.Trade
 
             // Refresh my items
             _myItems.Clear();
-            ClearGrid(_myGrid);
             var myItems = _characterState.GetMyTradeItems();
+            if (_draggedItem != null &&
+                (!myItems.TryGetValue((byte)(_draggedOriginalSlot.Y * TRADE_COLUMNS + _draggedOriginalSlot.X), out var dragged) ||
+                 !ReferenceEquals(dragged, _draggedItem.RawData)))
+                CancelDragIfLocked();
+            ClearGrid(_myGrid);
             foreach (var kv in myItems)
             {
                 byte slot = kv.Key;
                 byte[] data = kv.Value;
+
+                if (_draggedItem != null && ReferenceEquals(data, _draggedItem.RawData))
+                {
+                    _myItems.Add(_draggedItem);
+                    continue;
+                }
 
                 int gridX = slot % TRADE_COLUMNS;
                 int gridY = slot / TRADE_COLUMNS;
@@ -1840,7 +1750,7 @@ namespace Client.Main.Controls.UI.Game.Trade
             _moneyInputText = string.Empty;
         }
 
-        private void CancelTrade()
+        internal void CancelTrade()
         {
             var svc = _networkManager?.GetCharacterService();
             if (svc != null)
@@ -1854,9 +1764,10 @@ namespace Client.Main.Controls.UI.Game.Trade
         {
             bool accept = _myButtonState != TradeButtonStateChanged.TradeButtonState.Checked;
 
-            if (accept && IsMyButtonCoolingDown)
+            if (_characterState?.IsTradeActive != true || (accept && (IsMyButtonCoolingDown ||
+                _characterState.IsStorageMovePending || _draggedItem != null || InventoryControl.Instance.GetDraggedItem() != null)))
             {
-                // Still in "red" warning state; ignore accept attempts.
+                // Accept only the complete, confirmed offer.
                 return;
             }
 
@@ -1873,30 +1784,13 @@ namespace Client.Main.Controls.UI.Game.Trade
             EnqueueTradeSend(() => svc.SendTradeButtonAsync(accept));
         }
 
-        private void UnacceptTradeIfNeeded()
-        {
-            if (_myButtonState != TradeButtonStateChanged.TradeButtonState.Checked)
-            {
-                return;
-            }
-
-            var svc = _networkManager?.GetCharacterService();
-            if (svc == null)
-            {
-                ApplyMyButtonState(TradeButtonStateChanged.TradeButtonState.Unchecked, true);
-                return;
-            }
-
-            ApplyMyButtonState(TradeButtonStateChanged.TradeButtonState.Unchecked, true);
-            EnqueueTradeSend(() => svc.SendTradeButtonAsync(false));
-        }
-
         private void EnqueueTradeSend(Func<Task> sendAsync)
         {
             if (sendAsync == null) return;
 
             lock (_tradeSendLock)
             {
+                var state = _characterState;
                 _tradeSendChain = _tradeSendChain.ContinueWith(async previous =>
                 {
                     try
@@ -1913,7 +1807,8 @@ namespace Client.Main.Controls.UI.Game.Trade
 
                     try
                     {
-                        await sendAsync().ConfigureAwait(false);
+                        if (state?.IsTradeActive == true && ReferenceEquals(_characterState, state))
+                            await sendAsync().ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {

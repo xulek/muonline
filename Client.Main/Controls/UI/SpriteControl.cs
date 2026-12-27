@@ -91,33 +91,21 @@ namespace Client.Main.Controls.UI
             if (Status != GameControlStatus.Ready || !Visible || Texture == null)
                 return;
 
-            var blend = BlendState ?? BlendState.NonPremultiplied;
-            var sprite = GraphicsManager.Instance.Sprite;
-
-            // If a batch is already begun (e.g., by BaseScene with UiScaler transform),
-            // draw directly without creating a new scope to preserve the transform
+            // TextureControl draws both the sprite and its children inside the same batch.
             if (SpriteBatchScope.BatchIsBegun)
             {
-                sprite.Draw(
-                    Texture, DisplayRectangle, SourceRectangle,
-                    Color.White * Alpha);
-            }
-            else
-            {
-                // Fallback for when no batch is active
-                using (new SpriteBatchScope(
-                    sprite,
-                    SpriteSortMode.Deferred,
-                    blend,
-                    SamplerState.PointClamp))
-                {
-                    sprite.Draw(
-                        Texture, DisplayRectangle, SourceRectangle,
-                        Color.White * Alpha);
-                }
+                base.Draw(gameTime);
+                return;
             }
 
-            base.Draw(gameTime);
+            using (new SpriteBatchScope(
+                GraphicsManager.Instance.Sprite,
+                SpriteSortMode.Deferred,
+                BlendState ?? BlendState.NonPremultiplied,
+                SamplerState.PointClamp))
+            {
+                base.Draw(gameTime);
+            }
         }
     }
 }

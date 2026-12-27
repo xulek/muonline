@@ -84,51 +84,53 @@ namespace Client.Main.Worlds
             await _faceLoadGate.WaitAsync();
             try
             {
-                if (requestVersion != Volatile.Read(ref _faceRequestVersion))
+                if (!MuGame.IsMainThread)
+                    await MuGame.YieldToNextFrameAsync("CharacterSelection.PrepareFace");
+                if (requestVersion != Volatile.Read(ref _faceRequestVersion) || Status == GameControlStatus.Disposed)
                     return;
 
                 _showingCreateRoleFace = true;
                 Vector3 anchor = GetCreateRoleFaceAnchor();
 
-                if (_faceModel == null)
+                // SetClass resets the model to NonInitialized before awaiting the BMD.
+                // Keep it out of the world's initialization queue during this explicit load.
+                var face = _faceModel ?? new CreateRoleFaceObject { World = this };
+                face.Hidden = true;
+                if (_faceModel != null)
                 {
-                    var face = new CreateRoleFaceObject
-                    {
-                        World = this,
-                        Hidden = true
-                    };
+                    Objects.Remove(face);
+                    _faceModel = null;
+                }
 
+                try
+                {
                     try
                     {
                         await face.SetClass(modelName, anchor);
-                        if (requestVersion != Volatile.Read(ref _faceRequestVersion) ||
-                            face.Status != GameControlStatus.Ready)
-                        {
-                            face.Dispose();
-                            return;
-                        }
-
-                        Objects.Add(face);
-                        _faceModel = face;
                     }
-                    catch (Exception ex)
+                    finally
+                    {
+                        if (!MuGame.IsMainThread)
+                            await MuGame.YieldToNextFrameAsync("CharacterSelection.PublishFace");
+                    }
+
+                    if (requestVersion != Volatile.Read(ref _faceRequestVersion) ||
+                        Status == GameControlStatus.Disposed || face.Status != GameControlStatus.Ready)
                     {
                         face.Dispose();
-                        _logger.LogWarning(ex, "Unable to load character creation preview {Model}.", modelName);
                         return;
                     }
+
+                    Objects.Add(face);
+                    _faceModel = face;
                 }
-                else
+                catch (Exception ex)
                 {
-                    _faceModel.Hidden = true;
-                    await _faceModel.SetClass(modelName, anchor);
+                    face.Dispose();
+                    _logger.LogWarning(ex, "Unable to load character creation preview {Model}.", modelName);
+                    return;
                 }
 
-                if (requestVersion != Volatile.Read(ref _faceRequestVersion) ||
-                    _faceModel == null || _faceModel.Status != GameControlStatus.Ready)
-                    return;
-
-                _faceModel.Hidden = false;
                 ActivateObjectForRendering(_faceModel, forceFullVisibilityRebuild: true);
             }
             finally

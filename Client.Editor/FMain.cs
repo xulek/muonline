@@ -5,11 +5,12 @@ namespace Client.Editor
     public partial class FMain : Form
     {
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-        public UserControl Editor { get; private set; }
+        public UserControl? Editor { get; private set; }
 
         public FMain()
         {
             InitializeComponent();
+            exportToolStripMenuItem.Enabled = false;
         }
 
         private void FMain_Load(object sender, EventArgs e)
@@ -18,7 +19,7 @@ namespace Client.Editor
             treeView1.NodeMouseDoubleClick += OnNodeMouseDoubleClick;
         }
 
-        private void OnNodeMouseDoubleClick(object? sender, TreeNodeMouseClickEventArgs e)
+        private async void OnNodeMouseDoubleClick(object? sender, TreeNodeMouseClickEventArgs e)
         {
             if (e.Node.Nodes.Count > 0)
                 return;
@@ -28,6 +29,7 @@ namespace Client.Editor
             if (string.IsNullOrEmpty(filePath))
                 return;
 
+            ClearEditor();
             var ext = Path.GetExtension(filePath).ToLowerInvariant();
 
             switch (ext)
@@ -38,15 +40,35 @@ namespace Client.Editor
                 case ".ozd":
                 case ".ozp":
                     {
-                        var editor = new CTextureEditor();
+                        var editor = new CTextureEditor { Dock = DockStyle.Fill };
                         Editor = editor;
-                        editor.Dock = DockStyle.Fill;
-                        editor.Init(filePath);
-                        panel1.Controls.Clear();
                         panel1.Controls.Add(editor);
+
+                        try
+                        {
+                            await editor.InitAsync(filePath);
+                            if (Editor == editor && !editor.IsDisposed)
+                                exportToolStripMenuItem.Enabled = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            if (Editor != editor || editor.IsDisposed)
+                                return;
+
+                            ClearEditor();
+                            MessageBox.Show(this, $"Could not open {Path.GetFileName(filePath)}.\n{ex.Message}",
+                                "Texture error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
                     }
                     break;
             }
+        }
+
+        private void ClearEditor()
+        {
+            exportToolStripMenuItem.Enabled = false;
+            Editor?.Dispose();
+            Editor = null;
         }
 
         private void OnOpenDataFolder(object? sender, EventArgs e)
@@ -58,6 +80,7 @@ namespace Client.Editor
 
             var path = dialog.SelectedPath;
 
+            ClearEditor();
             treeView1.Nodes.Clear();
             LoadDirectory(path, treeView1.Nodes);
             treeView1.Nodes[0].Expand();
@@ -89,7 +112,14 @@ namespace Client.Editor
         {
             if (Editor is CTextureEditor editor)
             {
-                editor.Export();
+                try
+                {
+                    editor.Export();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, ex.Message, "Export failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
             }
         }
     }

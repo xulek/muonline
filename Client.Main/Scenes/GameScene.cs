@@ -127,6 +127,10 @@ namespace Client.Main.Scenes
         private string _pendingWorldActivationName;
         private bool _initialWorldActivationCooldown;
         private bool _initialWorldLoadInProgress = true;
+        private string _worldLoadError;
+        internal bool WorldLoadFailed => _worldLoadError != null;
+        internal bool IsWorldTransitionInProgress => Status != GameControlStatus.Ready ||
+            _initialWorldLoadInProgress || _mapController?.IsChangingWorld == true;
 
         // Performance optimization fields - track object IDs for O(1) lookups
         // ───────────────────────── Properties ─────────────────────────
@@ -241,14 +245,25 @@ namespace Client.Main.Scenes
         {
             await PrepareForFirstPresentedFrameAsync();
 
-            Action<string, float> effectiveProgressCallback = progressCallback ?? UpdateLoadProgress;
-            _sceneShellInitializationTask ??= InitializeSceneShellAsync(effectiveProgressCallback);
-            await _sceneShellInitializationTask;
+            try
+            {
+                Action<string, float> effectiveProgressCallback = progressCallback ?? UpdateLoadProgress;
+                _sceneShellInitializationTask ??= InitializeSceneShellAsync(effectiveProgressCallback);
+                await _sceneShellInitializationTask;
 
-            await MuGame.YieldToNextFrameAsync(
-                "GameScene.InitializeControls",
-                MainThreadDispatcher.WorkPriority.High);
-            await base.InitializeWithProgressReporting(effectiveProgressCallback);
+                await MuGame.YieldToNextFrameAsync(
+                    "GameScene.InitializeControls",
+                    MainThreadDispatcher.WorkPriority.High);
+                await base.InitializeWithProgressReporting(effectiveProgressCallback);
+            }
+            catch (Exception ex) when (ReferenceEquals(MuGame.Instance?.ActiveScene, this))
+            {
+                // This scene is already active. Keep its loading view alive so the player
+                // can leave the failed map through the normal server logout flow.
+                await MuGame.YieldToNextFrameAsync("GameScene.Load.Recover", MainThreadDispatcher.WorkPriority.Critical);
+                if (Status != GameControlStatus.Disposed)
+                    ReportWorldLoadFailure(ex);
+            }
         }
 
         private async Task InitializeSceneShellAsync(Action<string, float> progressCallback)
@@ -423,9 +438,7 @@ namespace Client.Main.Scenes
 
             // Phase 3: HUD and interaction controllers.
             var characterState = MuGame.Network.GetCharacterState();
-            _pauseMenu = new PauseMenuControl();
-            Controls.Add(_pauseMenu);
-            MuGame.Network.LogoutResponseReceived += _pauseMenu.HandleServerLogout;
+            EnsurePauseMenu();
 
             _skillSelectionPanel = new Controls.UI.Game.Skills.SkillSelectionPanel();
             Controls.Add(_skillSelectionPanel);
@@ -611,40 +624,22 @@ namespace Client.Main.Scenes
             {
                 UpdateLoadProgress("Initializing Game Scene...", 0.0f);
 
-                var charState = MuGame.Network?.GetCharacterState();
-                if (charState == null)
-                {
-                    UpdateLoadProgress("Error: CharacterState is null.", 1.0f);
-                    _logger?.LogDebug("CharacterState is null in GameScene.Load, cannot proceed.");
-                    _modernHud.Visible = false;
-                    return;
-                }
-
                 // Phase 1: apply the small, data-only hero state.
                 UpdateLoadProgress("Setting up hero info...", 0.05f);
                 _hero.CharacterClass = _characterInfo.Class;
                 _hero.Name = _characterInfo.Name;
-                charState.UpdateCoreCharacterInfo(
-                    charState.Id,
-                    _characterInfo.Name,
-                    _characterInfo.Class,
-                    _characterInfo.Level,
-                    charState.PositionX,
-                    charState.PositionY,
-                    charState.MapId);
+                var charState = MuGame.Network?.PrepareInitialWorld(_characterInfo.Name, _characterInfo.Class, _characterInfo.Level)
+                    ?? throw new InvalidOperationException("Character data unavailable.");
                 _hero.NetworkId = charState.Id;
-                _hero.Location = new Vector2(charState.PositionX, charState.PositionY);
+                _hero.SetServerLocation(new Vector2(charState.PositionX, charState.PositionY), (Models.Direction)charState.Direction);
                 if (_windowCloseController != null)
                 {
                     _hero.PlayerMoved += _windowCloseController.OnHeroMoved;
                     _hero.PlayerTookDamage += _windowCloseController.OnHeroTookDamage;
                 }
 
-                Type initialWorldType = typeof(LorenciaWorld);
-                if (MapWorldRegistry.TryGetValue((byte)charState.MapId, out Type mappedType))
-                    initialWorldType = mappedType;
-                else
-                    _logger?.LogWarning("Unknown MapId {MapId}. Defaulting to Lorencia.", charState.MapId);
+                if (charState.MapId > byte.MaxValue || !MapWorldRegistry.TryGetValue((byte)charState.MapId, out Type initialWorldType))
+                    throw new InvalidOperationException($"Unknown map {charState.MapId}.");
 
                 await MuGame.YieldToNextFrameAsync(
                     $"GameScene.Load.CreateWorld.{initialWorldType.Name}",
@@ -681,6 +676,7 @@ namespace Client.Main.Scenes
                 // to a named transition phase and cannot be combined with hero publication.
                 UpdateLoadProgress($"Loading world: {initialWorldType.Name}...", 0.30f);
                 await worldInstance.Initialize();
+                EnsureWorldReady(worldInstance);
                 UpdateLoadProgress($"World {initialWorldType.Name} initialized.", 0.60f);
 
                 await MuGame.YieldToNextFrameAsync(
@@ -700,9 +696,13 @@ namespace Client.Main.Scenes
                 await MuGame.YieldToNextFrameAsync(
                     "GameScene.Load.PrepareHero",
                     MainThreadDispatcher.WorkPriority.Critical);
+                if (_hero.Status != GameControlStatus.Ready)
+                    throw new InvalidOperationException($"Failed to load the player for World{worldInstance.WorldIndex}.");
                 _scopeImportController?.EnsureHeroNetworkId(charState.Id, "after hero Load()");
                 _hero.SnapToTerrainHeight(updateCamera: false);
                 await _hero.PrepareGpuTexturesForFirstFrameAsync();
+                if (!MuGame.IsMainThread)
+                    await MuGame.YieldToNextFrameAsync("GameScene.Load.PrepareHeroBuffers");
                 _hero.PrepareRenderResourcesForFirstFrame();
                 await CharacterSpawnEffect.PreloadAsync();
 
@@ -764,14 +764,20 @@ namespace Client.Main.Scenes
                     _scopeImportController?.EnsureWalkerNetworkId(finalWalkable, charState.Id, "final verification");
 
                 _mapController?.UpdateLoadProgress("Preparing first frame...", 0.99f);
+                // A preloaded scene can be initialized before it is drawn. Observe initial
+                // activation failures in SchedulePendingWorldActivation instead of awaiting Draw.
                 _ = QueueWorldActivationAfterLoadingFrame(() =>
                 {
+                    if (MuGame.Network?.GetCharacterState()?.IsInGame != true)
+                        throw new InvalidOperationException("The character session ended while entering the world.");
+                    EnsureWorldReady(worldInstance);
                     _hero.SnapToTerrainHeight();
                     worldInstance.Visible = true;
                     _modernHud.Visible = true;
                     _mapController?.UpdateLoadProgress("Game ready!", 1.0f);
                     ScheduleMapNameUpdateNextFrame("GameScene.UpdateInitialMapName");
                     _ = RefreshMiniMapAsync();
+                    MuGame.Network?.ResumeDeferredRespawn();
                 }, "GameScene.ActivateInitialWorld");
 
                 // Complete this nested async workflow outside the dispatcher action which ran
@@ -783,8 +789,10 @@ namespace Client.Main.Scenes
             {
                 // Activation owns loading-screen cleanup. On failures there is no queued
                 // activation, so release the loading UI immediately.
-                if (_pendingWorldActivation == null)
+                if (_pendingWorldActivation == null && !_initialWorldActivationCooldown)
                 {
+                    if (!MuGame.IsMainThread)
+                        await MuGame.YieldToNextFrameAsync("GameScene.Load.Cleanup", MainThreadDispatcher.WorkPriority.Critical);
                     _initialWorldLoadInProgress = false;
                     _mapController?.DisposeLoadingScreen();
                     if (_loadingView != null)
@@ -829,13 +837,61 @@ namespace Client.Main.Scenes
             }
         }
 
-        // ─────────────────── Map Change Logic (Remains largely the same) ───────────────────
+        // ─────────────────── Map Change Logic ───────────────────
+        internal static void EnsureWorldReady(WorldControl world)
+        {
+            if (world.Status != GameControlStatus.Ready || world.Terrain.Status != GameControlStatus.Ready)
+                throw new InvalidOperationException($"World{world.WorldIndex} failed to initialize.",
+                    world.Terrain.InitializationError ?? world.InitializationError);
+        }
+
+        private void EnsurePauseMenu()
+        {
+            if (_pauseMenu != null)
+                return;
+
+            _pauseMenu = new PauseMenuControl();
+            Controls.Add(_pauseMenu);
+            if (MuGame.Network != null)
+                MuGame.Network.LogoutResponseReceived += _pauseMenu.HandleServerLogout;
+        }
+
+        internal void ReportWorldLoadFailure(Exception exception)
+        {
+            _logger?.LogError(exception, "Cannot enter world. Returning to character selection is required.");
+            // The server already moved the character. Do not resume gameplay on the
+            // restored source map with coordinates belonging to the failed destination.
+            _worldLoadError = exception.GetBaseException().Message;
+            _initialWorldLoadInProgress = false;
+            _loadingView.Subtitle = "Unable to load world";
+            EnsurePauseMenu();
+        }
+
         public async Task ChangeMap([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] Type worldType)
         {
-            if (_mapController != null)
+            while (IsWorldTransitionInProgress && !WorldLoadFailed && ReferenceEquals(MuGame.Instance?.ActiveScene, this))
+                await MuGame.YieldToNextFrameAsync("GameScene.ChangeMap.Wait", MainThreadDispatcher.WorkPriority.High);
+            if (WorldLoadFailed || !ReferenceEquals(MuGame.Instance?.ActiveScene, this))
+                return;
+
+            try
             {
-                await _mapController.ChangeMap(worldType);
+                await ChangeMap(worldType, null);
             }
+            catch (Exception ex)
+            {
+                _logger?.LogError(ex, "Local world change failed.");
+                await MuGame.YieldToNextFrameAsync("GameScene.ChangeMap.Error", MainThreadDispatcher.WorkPriority.High);
+                if (ReferenceEquals(MuGame.Instance?.ActiveScene, this))
+                    MessageWindow.Show($"Cannot load map. {ex.GetBaseException().Message}");
+            }
+        }
+
+        internal Task ChangeMap(
+            [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] Type worldType,
+            NetworkManager.RespawnRequest request)
+        {
+            return _mapController.ChangeMap(worldType, request);
         }
 
         public async Task ChangeMap<T>() where T : WalkableWorldControl, new()
@@ -869,6 +925,17 @@ namespace Client.Main.Scenes
 
         public override void Update(GameTime gameTime)
         {
+            if (WorldLoadFailed)
+            {
+                var game = MuGame.Instance;
+                if ((game.Keyboard.IsKeyDown(Keys.Enter) && game.PrevKeyboard.IsKeyUp(Keys.Enter)) ||
+                    (game.UiMouseState.LeftButton == ButtonState.Pressed && game.PrevUiMouseState.LeftButton == ButtonState.Released))
+                {
+                    _ = _pauseMenu.ReturnToCharacterSelectAsync();
+                }
+                return;
+            }
+
             if (Status != GameControlStatus.Ready)
             {
                 _mapController?.UpdateLoading(gameTime);
@@ -876,6 +943,7 @@ namespace Client.Main.Scenes
             }
 
             if (_initialWorldLoadInProgress ||
+                MuGame.Network?.HasPendingWorldChange == true ||
                 _mapController?.IsChangingWorld == true ||
                 _pendingWorldActivation != null ||
                 _initialWorldActivationCooldown ||
@@ -908,7 +976,6 @@ namespace Client.Main.Scenes
             UpdatePassProfiler.AddGameBuffs(buffsStarted);
 
             long notificationsStarted = UpdatePassProfiler.Start();
-            _notificationManager?.Update(gameTime);
             _notificationController?.ProcessPending();
             UpdatePassProfiler.AddGameNotifications(notificationsStarted);
 
@@ -1023,10 +1090,12 @@ namespace Client.Main.Scenes
 
         private async Task UpdateMapNameNextFrameAsync(string actionName)
         {
+            var world = World;
             await MuGame.YieldToNextFrameAsync(
                 string.IsNullOrWhiteSpace(actionName) ? "GameScene.UpdateMapName" : actionName,
                 MainThreadDispatcher.WorkPriority.High);
-            _mapController?.UpdateMapName();
+            if (ReferenceEquals(MuGame.Instance?.ActiveScene, this) && ReferenceEquals(world, World) && !WorldLoadFailed)
+                _mapController?.UpdateMapName();
         }
 
         internal Task QueueWorldActivationAfterLoadingFrame(
@@ -1068,8 +1137,15 @@ namespace Client.Main.Scenes
                 }
                 catch (Exception ex)
                 {
-                    completion?.TrySetException(ex);
-                    throw;
+                    if (_pendingWorldActivationCleansLoadingUi)
+                    {
+                        completion?.TrySetCanceled();
+                        ReportWorldLoadFailure(ex);
+                    }
+                    else
+                    {
+                        completion?.TrySetException(ex);
+                    }
                 }
                 finally
                 {
@@ -1083,7 +1159,8 @@ namespace Client.Main.Scenes
         }
 
         // ─────────────────────────── Draw Loop ───────────────────────────
-        private bool IsWorldReadyToDraw => !_initialWorldLoadInProgress &&
+        private bool IsWorldReadyToDraw => Status == GameControlStatus.Ready && !WorldLoadFailed && !_initialWorldLoadInProgress &&
+            MuGame.Network?.HasPendingWorldChange != true &&
             _mapController?.IsChangingWorld != true && _pendingWorldActivation == null &&
             !_initialWorldActivationCooldown && World != null && World.Visible &&
             World.Status == GameControlStatus.Ready;
@@ -1096,6 +1173,15 @@ namespace Client.Main.Scenes
 
         public override void Draw(GameTime gameTime)
         {
+            if (WorldLoadFailed)
+            {
+                _loadingView.Progress = 0f;
+                _loadingView.StatusText = $"Press Enter or tap for character selection.  {_worldLoadError}";
+                _loadingView.Visible = true;
+                DrawLoadingView(_loadingView, gameTime);
+                return;
+            }
+
             if (!_sceneShellInitialized)
             {
                 GraphicsDevice.Clear(new Color(12, 12, 20));
@@ -1569,7 +1655,18 @@ namespace Client.Main.Scenes
                     _hero.PlayerTookDamage -= _windowCloseController.OnHeroTookDamage;
                 }
             }
-            base.Dispose();
+
+            // Maps deliberately leave the local player alive between warps. This scene
+            // owns the player for the entire session, including a failed initial load.
+            try
+            {
+                base.Dispose();
+            }
+            finally
+            {
+                if (_hero.Status != GameControlStatus.Disposed)
+                    _hero.Dispose();
+            }
         }
     }
 }

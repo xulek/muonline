@@ -64,7 +64,7 @@ namespace Client.Main.Objects.Effects.Particles
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
-                Texture2D texture = ParticleTexture;
+                Texture2D? texture = ParticleTexture;
                 return texture == null ? 0 : RuntimeHelpers.GetHashCode(texture);
             }
         }
@@ -204,7 +204,7 @@ namespace Client.Main.Objects.Effects.Particles
             if (ActiveCount == 0 || Status != GameControlStatus.Ready)
                 return 0;
 
-            Texture2D texture = ParticleTexture;
+            Texture2D? texture = ParticleTexture;
             if (texture == null || texture.IsDisposed)
                 return 0;
 

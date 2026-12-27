@@ -27,9 +27,9 @@ namespace Client.Main.Objects.Effects
         private const byte MaxStage = 12;
 
         private static readonly Dictionary<ushort, NovaChargeEffect> Active = new();
-        private static readonly Dictionary<ushort, byte> RememberedStage = new();
+        private static readonly Dictionary<ushort, (long WorldId, byte Stage)> RememberedStage = new();
 
-        private struct Light
+        private struct ChargeLight
         {
             public bool Live;
             public Vector3 Position;
@@ -51,7 +51,7 @@ namespace Client.Main.Objects.Effects
         }
 
         private readonly ushort _casterId;
-        private readonly Light[] _lights = new Light[1024];
+        private readonly ChargeLight[] _lights = new ChargeLight[1024];
         private readonly Healing[] _healings = new Healing[192];
         private Texture2D? _lightTexture;
         private Texture2D? _healingTexture;
@@ -76,13 +76,23 @@ namespace Client.Main.Objects.Effects
 
         public byte Stage => _stage;
 
+        // A failed load can still be waiting for removal from the world.
+        private bool CanReuse => !_finishing &&
+            Status is not (GameControlStatus.Error or GameControlStatus.Disposed) &&
+            Caster.Status is not (GameControlStatus.Error or GameControlStatus.Disposed);
+
         public static NovaChargeEffect? GetOrCreate(WorldControl? world, WalkerObject? caster)
         {
             if (world == null || caster == null)
                 return null;
 
-            if (Active.TryGetValue(caster.NetworkId, out var active) && !active._finishing)
-                return active;
+            if (Active.TryGetValue(caster.NetworkId, out var active))
+            {
+                if (active.CanReuse && ReferenceEquals(active.Caster, caster) && ReferenceEquals(active.World, world))
+                    return active;
+
+                active.Finish();
+            }
 
             var effect = new NovaChargeEffect(caster);
             Active[caster.NetworkId] = effect;
@@ -94,15 +104,14 @@ namespace Client.Main.Objects.Effects
 
         public static void StopForCaster(WorldControl? world, ushort casterId)
         {
-            if (Active.TryGetValue(casterId, out var effect))
-                effect.Finish();
+            ConsumeStageAndStop(world, casterId);
         }
 
         public static void UpdateStage(WorldControl? world, ushort casterId, byte stage)
         {
             stage = Math.Min(stage, MaxStage);
-            RememberedStage[casterId] = stage;
-            if (Active.TryGetValue(casterId, out var effect) && !effect._finishing)
+            if (Active.TryGetValue(casterId, out var effect) && effect.CanReuse &&
+                (world == null || ReferenceEquals(effect.World, world)))
             {
                 effect._stage = stage;
                 return;
@@ -114,21 +123,29 @@ namespace Client.Main.Objects.Effects
                 if (created != null)
                     created._stage = stage;
             }
+            else if (world != null && (effect == null || !ReferenceEquals(effect.World, world)))
+            {
+                // A stage can arrive before the caster enters scope. Do not retain the map itself.
+                RememberedStage[casterId] = (world.WorldInstanceId, stage);
+            }
         }
 
         public static byte ConsumeStageAndStop(WorldControl? world, ushort casterId)
         {
             byte stage = 0;
-            if (Active.TryGetValue(casterId, out var effect))
+            if (Active.TryGetValue(casterId, out var effect) &&
+                (world == null || ReferenceEquals(effect.World, world)))
             {
-                stage = effect._stage;
+                if (effect.CanReuse)
+                    stage = effect._stage;
                 effect.Finish();
             }
-            else if (RememberedStage.TryGetValue(casterId, out var remembered))
+            else if (RememberedStage.TryGetValue(casterId, out var remembered) &&
+                     remembered.WorldId == world?.WorldInstanceId)
             {
-                stage = remembered;
+                stage = remembered.Stage;
+                RememberedStage.Remove(casterId);
             }
-            RememberedStage.Remove(casterId);
             return stage;
         }
 
@@ -166,7 +183,7 @@ namespace Client.Main.Objects.Effects
             float lightDecay = MathF.Pow(0.95f, factor);
             for (int i = 0; i < _lights.Length; i++)
             {
-                ref Light l = ref _lights[i];
+                ref ChargeLight l = ref _lights[i];
                 if (!l.Live)
                     continue;
 
@@ -238,7 +255,7 @@ namespace Client.Main.Objects.Effects
         {
             for (int i = 0; i < _lights.Length; i++)
             {
-                ref Light l = ref _lights[i];
+                ref ChargeLight l = ref _lights[i];
                 if (l.Live)
                     continue;
 
@@ -341,7 +358,7 @@ namespace Client.Main.Objects.Effects
                 }
                 for (int i = 0; i < _lights.Length; i++)
                 {
-                    ref Light l = ref _lights[i];
+                    ref ChargeLight l = ref _lights[i];
                     if (l.Live)
                         Batch.AddSprite(l.Position, l.Scale, l.Color);
                 }
@@ -487,6 +504,9 @@ namespace Client.Main.Objects.Effects
                 // sub 6: PKKey = rand() % 5, tails only when 0 (RENDER_FACE_TWO); sub 7: RenderFace 0, Velocity 10.
                 s.Velocity = subType == 7 ? 10f : 50f;
                 s.Tails = subType == 6 && MuGame.Random.Next(5) == 0;
+                if (!s.Tails)
+                    return;
+
                 int maxTails = SourceJointMath.ScaledMaxTails(5);
                 if (s.Trail == null || s.Trail.MaxTails != maxTails)
                     s.Trail = new SourceTrail(maxTails);

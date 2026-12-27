@@ -206,7 +206,6 @@ namespace Client.Main.Controls.UI.Game
             EnsureCharacterState();
         }
 
-        public override bool NonDisposable => true;
         public static VaultControl Instance => _instance ??= new VaultControl();
 
         /// <summary>
@@ -526,6 +525,7 @@ namespace Client.Main.Controls.UI.Game
 
         public override void Dispose()
         {
+            if (ReferenceEquals(_instance, this)) _instance = null;
             base.Dispose();
 
             if (_characterState != null)
@@ -591,7 +591,10 @@ namespace Client.Main.Controls.UI.Game
 
         public bool CanPlaceAt(Point gridSlot, InventoryItem item)
         {
-            if (item?.Definition == null) return false;
+            if (item?.Definition == null || item.Definition.Width <= 0 || item.Definition.Height <= 0)
+                return false;
+            if (GetServerSlotForVisualSlot(gridSlot) / Columns + item.Definition.Height > Rows)
+                return false;
 
             for (int y = 0; y < item.Definition.Height; y++)
             {
@@ -1178,7 +1181,10 @@ namespace Client.Main.Controls.UI.Game
             // Hovered slot highlight (when not dragging item)
             if (activeDragged == null)
             {
-                ItemGridRenderHelper.DrawGridOverlays(spriteBatch, pixel, LayoutRectangle, _gridRect, _hoveredItem, _hoveredSlot,
+                var hovered = _hoveredItem;
+                if (hovered != null && (hovered.GridPosition.Y < 0 || hovered.GridPosition.Y + hovered.Definition.Height > VisibleRows))
+                    hovered = null;
+                ItemGridRenderHelper.DrawGridOverlays(spriteBatch, pixel, LayoutRectangle, _gridRect, hovered, _hoveredSlot,
                                  VAULT_SQUARE_WIDTH, VAULT_SQUARE_HEIGHT, Theme.SlotHover, Theme.Secondary, Alpha);
             }
         }
@@ -1193,19 +1199,20 @@ namespace Client.Main.Controls.UI.Game
             foreach (var item in _items)
             {
                 if (item == _draggedItem) continue;
-                if (!IsItemOnCurrentPage(item)) continue;
-                if (item.GridPosition.Y < 0 || item.GridPosition.Y >= VisibleRows ||
-                    item.GridPosition.Y + item.Definition.Height > VisibleRows)
+                // The server has a single 15-row grid. An item can straddle two classic pages.
+                int firstRow = Math.Max(0, item.GridPosition.Y);
+                int lastRow = Math.Min(VisibleRows, item.GridPosition.Y + item.Definition.Height);
+                if (firstRow >= lastRow)
                     continue;
 
                 var rect = new Rectangle(
                     gridOrigin.X + item.GridPosition.X * VAULT_SQUARE_WIDTH,
-                    gridOrigin.Y + item.GridPosition.Y * VAULT_SQUARE_HEIGHT,
+                    gridOrigin.Y + firstRow * VAULT_SQUARE_HEIGHT,
                     item.Definition.Width * VAULT_SQUARE_WIDTH,
-                    item.Definition.Height * VAULT_SQUARE_HEIGHT);
+                    (lastRow - firstRow) * VAULT_SQUARE_HEIGHT);
 
                 bool isHovered = item == _hoveredItem;
-                Texture2D texture = ResolveItemTexture(item, rect.Width, rect.Height, isHovered, allowGenerate: true);
+                Texture2D texture = ResolveItemTexture(item, rect.Width, item.Definition.Height * VAULT_SQUARE_HEIGHT, isHovered, allowGenerate: true);
 
                 if (!IsSeason6)
                 {
@@ -1233,7 +1240,9 @@ namespace Client.Main.Controls.UI.Game
 
                 if (texture != null)
                 {
-                    spriteBatch.Draw(texture, rect, Color.White * Alpha);
+                    int sourceTop = (firstRow - item.GridPosition.Y) * texture.Height / item.Definition.Height;
+                    int sourceBottom = (lastRow - item.GridPosition.Y) * texture.Height / item.Definition.Height;
+                    spriteBatch.Draw(texture, rect, new Rectangle(0, sourceTop, texture.Width, sourceBottom - sourceTop), Color.White * Alpha);
 
                     if (JewelShineOverlay.ShouldShine(item))
                     {
@@ -1499,6 +1508,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void BeginDrag(InventoryItem item)
         {
+            if (_characterState?.IsStorageMovePending == true) return;
             _draggedItem = item;
             _draggedOriginalSlot = item.GridPosition;
             RemoveItemFromGrid(item);
@@ -1517,149 +1527,42 @@ namespace Client.Main.Controls.UI.Game
 
             var dropSlot = GetSlotAtScreenPosition(mousePos);
             var inventory = InventoryControl.Instance;
-            bool dropped = false;
-
             if (dropSlot.X >= 0 && CanPlaceAt(dropSlot, _draggedItem))
             {
-                PlaceDraggedItem(dropSlot);
-                int w = _draggedItem.Definition.Width * VAULT_SQUARE_WIDTH;
-                int h = _draggedItem.Definition.Height * VAULT_SQUARE_HEIGHT;
-                _ = ResolveItemTexture(_draggedItem, w, h, animated: Constants.ENABLE_ITEM_MATERIAL_ANIMATION);
                 if (dropSlot != _draggedOriginalSlot)
-                {
-                    SendVaultMove(_draggedOriginalSlot, dropSlot);
-                }
-                dropped = true;
+                    SendVaultMove(ItemStorageKind.Vault, (byte)GetServerSlotForVisualSlot(dropSlot));
             }
             else if (inventory != null && inventory.GetFreeEquipSlotAtScreenPosition(mousePos) is int equipSlot && equipSlot >= 0)
             {
-                MoveItemToInventorySlot((byte)equipSlot, inventory);
-                dropped = true;
+                SendVaultMove(ItemStorageKind.Inventory, (byte)equipSlot);
+                inventory.BringToFront();
             }
             else if (inventory != null && inventory.Visible && inventory.DisplayRectangle.Contains(mousePos))
             {
                 Point invSlot = inventory.GetSlotAtScreenPositionPublic(mousePos);
                 if (invSlot.X >= 0 && inventory.CanPlaceAt(invSlot, _draggedItem))
                 {
-                    MoveItemToInventory(invSlot, inventory);
-                    dropped = true;
+                    SendVaultMove(ItemStorageKind.Inventory, (byte)(InventoryControl.InventorySlotOffsetConstant +
+                        invSlot.Y * InventoryControl.Columns + invSlot.X));
+                    inventory.BringToFront();
                 }
             }
 
-            if (!dropped)
-            {
-                ReturnDraggedItem();
-            }
-
+            // Keep the original occupied until the server confirms the destination.
+            PlaceItemOnGrid(_draggedItem, _draggedOriginalSlot);
             _draggedItem = null;
             _draggedOriginalSlot = new Point(-1, -1);
             _pendingDropSlot = new Point(-1, -1);
         }
 
-        private void ReturnDraggedItem()
+        private void SendVaultMove(ItemStorageKind target, byte to)
         {
-            if (_draggedItem != null && _draggedOriginalSlot.X >= 0)
-            {
-                PlaceItemOnGrid(_draggedItem, _draggedOriginalSlot);
-            }
-        }
-
-        private void PlaceDraggedItem(Point newSlot)
-        {
-            if (_draggedItem == null) return;
-            PlaceItemOnGrid(_draggedItem, newSlot);
-        }
-
-        private void MoveItemToInventory(Point targetSlot, InventoryControl inventory)
-        {
-            MoveItemToInventorySlot((byte)(InventoryControl.InventorySlotOffsetConstant +
-                                           (targetSlot.Y * InventoryControl.Columns) + targetSlot.X), inventory);
-        }
-
-        /// <summary>Moves the dragged item to an inventory slot; slots 0-11 put it on.</summary>
-        private void MoveItemToInventorySlot(byte toSlot, InventoryControl inventory)
-        {
-            if (_draggedItem == null) return;
-
-            byte fromSlot = (byte)GetServerSlot(_draggedItem, _draggedOriginalSlot);
-
+            byte from = (byte)GetServerSlot(_draggedItem, _draggedOriginalSlot);
             var svc = _networkManager?.GetCharacterService();
-            var state = _networkManager?.GetCharacterState();
-            var version = _networkManager?.TargetVersion ?? TargetProtocolVersion.Season6;
+            if (svc == null || _characterState?.TryBeginStorageMove(ItemStorageKind.Vault, from, target, to) != true)
+                return;
 
-            if (svc != null && state != null)
-            {
-                state.StashPendingVaultMove(fromSlot, 0xFF);
-
-                var raw = _draggedItem.RawData ?? Array.Empty<byte>();
-
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await svc.SendStorageItemMoveAsync(ItemStorageKind.Vault, fromSlot, ItemStorageKind.Inventory, toSlot, version, raw);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.LogError(ex, "Failed to move item from vault to inventory.");
-                    }
-
-                    await Task.Delay(1200);
-
-                    if (_networkManager != null && state.IsVaultMovePending(fromSlot, 0xFF))
-                    {
-                        MuGame.ScheduleOnMainThread(state.RaiseVaultItemsChanged);
-                    }
-
-                    if (_networkManager != null && state.IsInventoryMovePending(toSlot, toSlot))
-                    {
-                        MuGame.ScheduleOnMainThread(state.RaiseInventoryChanged);
-                    }
-                });
-            }
-
-            _items.Remove(_draggedItem);
-            _serverSlots.Remove(_draggedItem);
-            inventory?.BringToFront();
-        }
-
-        private void SendVaultMove(Point fromSlot, Point toSlot)
-        {
-            byte from = (byte)GetServerSlot(_draggedItem, fromSlot);
-            byte to = (byte)GetServerSlotForVisualSlot(toSlot);
-
-            if (_draggedItem != null)
-                _serverSlots[_draggedItem] = to;
-
-            if (_networkManager == null) return;
-
-            var svc = _networkManager.GetCharacterService();
-            var state = _networkManager.GetCharacterState();
-
-            if (svc == null || state == null) return;
-
-            state.StashPendingVaultMove(from, to);
-
-            var raw = _draggedItem?.RawData ?? Array.Empty<byte>();
-            var version = _networkManager.TargetVersion;
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await svc.SendStorageItemMoveAsync(ItemStorageKind.Vault, from, ItemStorageKind.Vault, to, version, raw);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogError(ex, "Failed to move item inside vault.");
-                }
-
-                await Task.Delay(1200);
-                if (_networkManager != null && state.IsVaultMovePending(from, to))
-                {
-                    MuGame.ScheduleOnMainThread(state.RaiseVaultItemsChanged);
-                }
-            });
+            _ = svc.SendStorageItemMoveAsync(ItemStorageKind.Vault, from, target, to, _networkManager.TargetVersion, _draggedItem.RawData);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -1695,26 +1598,8 @@ namespace Client.Main.Controls.UI.Game
 
         private InventoryItem GetItemAt(Point mousePos)
         {
-            mousePos = ToLayout(mousePos);
-            if (!LayoutRectangle.Contains(mousePos)) return null;
-
-            Point gridOrigin = new(LayoutRectangle.X + _gridRect.X, LayoutRectangle.Y + _gridRect.Y);
-
-            foreach (var item in _items)
-            {
-                if (item == _draggedItem) continue;
-                if (!IsItemOnCurrentPage(item)) continue;
-
-                var rect = new Rectangle(
-                    gridOrigin.X + item.GridPosition.X * VAULT_SQUARE_WIDTH,
-                    gridOrigin.Y + item.GridPosition.Y * VAULT_SQUARE_HEIGHT,
-                    item.Definition.Width * VAULT_SQUARE_WIDTH,
-                    item.Definition.Height * VAULT_SQUARE_HEIGHT);
-
-                if (rect.Contains(mousePos)) return item;
-            }
-
-            return null;
+            var slot = GetSlotAtScreenPosition(mousePos);
+            return slot.X < 0 ? null : _itemGrid[slot.X, slot.Y];
         }
 
         private void HandleVisibilityLost()
@@ -1780,6 +1665,10 @@ namespace Client.Main.Controls.UI.Game
 
             bool wasVisible = Visible;
 
+            _draggedItem = null;
+            _draggedOriginalSlot = new Point(-1, -1);
+            _pendingDropSlot = new Point(-1, -1);
+            _bmdPreviewCache.Clear();
             _items.Clear();
             _serverSlots.Clear();
             ClearGrid();
@@ -1975,10 +1864,10 @@ namespace Client.Main.Controls.UI.Game
         private int GetVisualRow(byte serverSlot)
         {
             int serverRow = serverSlot / Columns;
-            return IsSeason6 ? serverRow % VisibleRows : serverRow;
+            return IsSeason6 ? serverRow - _season6Page * VisibleRows : serverRow;
         }
 
-        private int GetServerSlotForVisualSlot(Point visualSlot)
+        internal int GetServerSlotForVisualSlot(Point visualSlot)
         {
             int serverRow = IsSeason6 ? _season6Page * VisibleRows + visualSlot.Y : visualSlot.Y;
             return serverRow * Columns + visualSlot.X;
@@ -1991,14 +1880,6 @@ namespace Client.Main.Controls.UI.Game
                 : GetServerSlotForVisualSlot(visualSlot);
         }
 
-        private bool IsItemOnCurrentPage(InventoryItem item)
-        {
-            if (!IsSeason6 || item == null || !_serverSlots.TryGetValue(item, out byte serverSlot))
-                return true;
-
-            return serverSlot / Columns / VisibleRows == _season6Page;
-        }
-
         private void RebuildVisibleVaultGrid()
         {
             ClearGrid();
@@ -2007,9 +1888,7 @@ namespace Client.Main.Controls.UI.Game
                 if (!_serverSlots.TryGetValue(item, out byte serverSlot))
                     continue;
 
-                item.GridPosition = new Point(serverSlot % Columns, GetVisualRow(serverSlot));
-                if (IsItemOnCurrentPage(item))
-                    PlaceItemOnGrid(item, item.GridPosition);
+                PlaceItemOnGrid(item, new Point(serverSlot % Columns, GetVisualRow(serverSlot)));
             }
         }
 
@@ -2124,7 +2003,7 @@ namespace Client.Main.Controls.UI.Game
                 {
                     int gx = slot.X + x;
                     int gy = slot.Y + y;
-                    if (gx >= 0 && gx < Columns && gy >= 0 && gy < Rows)
+                    if (gx >= 0 && gx < Columns && gy >= 0 && gy < VisibleRows)
                     {
                         _itemGrid[gx, gy] = item;
                     }

@@ -10,7 +10,9 @@ using System.Reflection;
 using System.Text;
 using Client.Main;
 using Client.Main.Configuration;
+using Client.Main.Controls.UI.Common;
 using Client.Main.Controls.UI.Game;
+using Client.Main.Controls.UI.Game.Party;
 using Client.Main.Controllers;
 using Client.Main.Core.Client;
 using Client.Main.Core.Client.CashShop;
@@ -71,6 +73,34 @@ byte[] C2(byte code, byte[] body)
     data[3] = code;
     body.CopyTo(data, 4);
     return data;
+}
+
+// Inventory controls are recreated on every character selection, while CharacterState survives.
+{
+    uint originalZen = state.InventoryZen;
+    for (int cycle = 0; cycle < 3; cycle++)
+    {
+        var oldView = new Client.Main.Controls.UI.Game.Inventory.InventoryControl(network, logs);
+        oldView.HookEvents();
+        oldView.HookEvents();
+        int before = dispatcher.PendingCount;
+        state.RaiseInventoryChanged();
+        state.UpdateInventoryZen((uint)(cycle + 1));
+        Check(dispatcher.PendingCount == before + 2, "Only the active inventory view queues a refresh and a money update");
+        oldView.Dispose();
+        dispatcher.ProcessPending(64, TimeSpan.FromSeconds(1));
+        Check(oldView.ZenAmount == 0, "A queued money update does not touch the disposed inventory view");
+    }
+
+    using var activeView = new Client.Main.Controls.UI.Game.Inventory.InventoryControl(network, logs);
+    activeView.HookEvents();
+    int queued = dispatcher.PendingCount;
+    state.UpdateInventoryZen(345);
+    Check(dispatcher.PendingCount == queued + 1, "Returning to character selection removes earlier subscriptions");
+    dispatcher.ProcessPending(64, TimeSpan.FromSeconds(1));
+    Check(activeView.ZenAmount == 345, "The new inventory view still receives money changes");
+    state.UpdateInventoryZen(originalZen);
+    dispatcher.ProcessPending(64, TimeSpan.FromSeconds(1));
 }
 
 // F5 uses the server's own warp indexes. Falling back after disconnect keeps retail servers usable.
@@ -136,6 +166,8 @@ Check(ExperienceTable.ProgressPercent(300, 382_706_540, 387_450_000) == 50.0 &&
     var drop = C1(0x2F, 1, 0x34, 0x12, 10, 11, 42, 0, 0, 0);
     await router.RoutePacketAsync(new ReadOnlySequence<byte>(drop));
     var previous = pending[dropId];
+    Check(ReferenceEquals(previous, network.GetScopeManager().GetScopeObjectByMaskedId(dropId)),
+        "An immediate Zen load and a simultaneous map import share one drop descriptor");
     bool wasCurrent = (bool)current.Invoke(scopeHandler, new object[] { dropId, previous })!;
     await router.RoutePacketAsync(new ReadOnlySequence<byte>(C2(0x21, new byte[] { 1, 0x12, 0x34 })));
     Check(wasCurrent && !pending.ContainsKey(dropId) && !(bool)current.Invoke(scopeHandler, new object[] { dropId, previous })!,
@@ -275,7 +307,8 @@ state.ClearChaosMachineItems();
 
     byte[] itemData = [0xE0, 0x0D, 0, 10, 0];
     state.AddOrUpdateInventoryItem(45, itemData);
-    state.StashPendingInventoryMove(45, 45);
+    Check(state.TryBeginStorageMove(ItemStorageKind.Inventory, 45, ItemStorageKind.SeedMountCrafting, 1),
+          "The move records the exact destination, including the Seed Researcher storage");
     await Route(C1([0x24, (byte)ItemStorageKind.SeedMountCrafting, 1, .. itemData]));
     Check(state.GetInventoryItems().All(item => item.Key != 45) && state.GetChaosMachineItems().Any(item => item.Key == 1),
           "A confirmed seed storage move updates the mix grid instead of writing to inventory slot 1");
@@ -355,6 +388,8 @@ var received = state.ServerKeyConfiguration;
 Check(received != null && received.ToBytes().SequenceEqual(config.ToBytes()), "F3/30 key configuration parsed");
 Check(keyPacket[4] == 0x00 && keyPacket[5] == 0x13 && keyPacket[25] == 3 && keyPacket[29] == 6, "Key configuration byte layout (skill big-endian, Q at data 21, R at data 25)");
 
+await PlayerScopeChecks.RunAsync(state, network.GetScopeManager(), Route, C2, (ok, name) => Check(ok, name));
+
 // 1F AddSummonedMonstersToScope: one summon (id 0x1234, Goblin type 26) owned by "Elfie".
 var summon = new byte[1 + 20];
 summon[0] = 1;
@@ -365,8 +400,7 @@ var summonEntry = network.GetScopeManager().GetScopeItems(ScopeObjectType.Npc).O
 Check(summonEntry != null && summonEntry.TypeNumber == 26 && summonEntry.Name.Contains("Elfie") && summonEntry.IsSummoned,
     "1F preserves summon ownership and friendly classification", $"{summonEntry?.Name}");
 
-// Each elf summon keeps the monster type supplied by the server; pooled scope objects
-// must also lose the summon flag before they represent a normal hostile monster.
+// Summons retain the server's monster type. A later hostile spawn starts without a summon flag.
 foreach (ushort type in new ushort[] { 32, 21, 20, 10, 150, 151 })
 {
     summon[4] = (byte)type;
@@ -560,10 +594,18 @@ Check(smokePos.Y == -5f && smokeVelocity.Y == -4f && Math.Abs(smokeScale - 1.025
     "Lightning Shock smoke keeps moving and remains alive after the cracks end");
 await Route(C1(0x07, 0, 0x00, 0x42, 85));
 await Route(C1(0x07, 1, 0x00, 0x42, 8));
+bool removedBeforeNotification = false;
+void ObserveBuffRemoval(object? sender, BuffStateChangedEventArgs e)
+{
+    if (e is { PlayerId: 0x42, EffectId: BuffEffectId.SwellLife, IsActive: false })
+        removedBeforeNotification = !buffManager.HasBuff(e.PlayerId, e.EffectId);
+}
+buffManager.BuffStateChanged += ObserveBuffRemoval;
 buffManager.Clear();
-Check(!buffManager.HasBuff(0x42, BuffEffectId.SwellLife) &&
+buffManager.BuffStateChanged -= ObserveBuffRemoval;
+Check(removedBeforeNotification && !buffManager.HasBuff(0x42, BuffEffectId.SwellLife) &&
       buffEvents.LastOrDefault() is { EffectId: BuffEffectId.SwellLife, IsActive: false },
-    "disconnect cleanup clears active buffs and emits removal");
+    "disconnect cleanup clears active buffs before observers handle removal");
 
 // The short S6 packet carries direction, and all extended variants use 32-bit health and the same Zen offset.
 foreach (int length in new[] { 72, 92, 93, 96 })
@@ -644,6 +686,92 @@ foreach (bool useLegacy in new[] { false, true })
         $"CB chat invitation matches the {expected.Length}-byte format", Convert.ToHexString(receivedInvitation));
 }
 
+// Pause the old Connect Server's close while the user confirms a new address.
+{
+    const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    var sessionState = new CharacterState(logs);
+    await using var session = new NetworkManager(logs, new MuOnlineSettings(), sessionState, new ScopeManager(logs, sessionState));
+    var manager = (ConnectionManager)typeof(NetworkManager).GetField("_connectionManager", hidden)!.GetValue(session)!;
+    var transport = typeof(ConnectionManager).GetField("_connection", hidden)!;
+    var update = typeof(NetworkManager).GetMethod("UpdateState", hidden)!;
+    var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var old = new Connection(new LoginTestPipe(new Pipe().Reader, new Pipe().Writer), null, null, NullLogger<Connection>.Instance);
+    old.Disconnected += () => new ValueTask(closing.Task);
+    transport.SetValue(manager, old);
+    update.Invoke(session, [ClientConnectionState.RequestingConnectionInfo]);
+    var switching = (Task)typeof(NetworkManager).GetMethod("SwitchToGameServer", hidden)!.Invoke(session, ["127.0.0.1", 1])!;
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    session.UpdateConnectServerSettings("127.0.0.1", port);
+    try
+    {
+        await session.ForceReconnectToConnectServerAsync().WaitAsync(timeout.Token);
+    }
+    finally
+    {
+        closing.TrySetResult();
+    }
+    await switching.WaitAsync(timeout.Token);
+    using var peer = await listener.AcceptTcpClientAsync(timeout.Token);
+    using var stream = peer.GetStream();
+    await stream.WriteAsync(C1(0x00, 0x01), timeout.Token);
+    var request = new byte[4];
+    await stream.ReadExactlyAsync(request, timeout.Token);
+    Check(session.CurrentHost == "127.0.0.1" && session.CurrentPort == port && session.IsConnected &&
+          request.AsSpan().SequenceEqual(C1(0xF4, 0x06)),
+        "An old server switch completing after a reconnect leaves the new address, transport and receiver intact");
+
+    await stream.WriteAsync(C2(0xF4, [0x06, 0, 1, 0x34, 0x12, 20, 0]), timeout.Token);
+    while (session.CurrentState != ClientConnectionState.ReceivedServerList)
+        await Task.Delay(10, timeout.Token);
+    await session.RequestGameServerConnectionAsync(session.GetCachedServerList().Single().ServerId).WaitAsync(timeout.Token);
+    var addressRequest = new byte[6];
+    await stream.ReadExactlyAsync(addressRequest, timeout.Token);
+    Check(addressRequest.AsSpan().SequenceEqual(C1(0xF4, 0x03, 0x34, 0x12)),
+        "A server ID above 255 survives the list response and address request after reconnecting");
+}
+
+// A closed reader reports IsCompleted without throwing. Once bytes have been advanced the
+// client cannot safely retry a selection on that stream, even if Connected is still true.
+var selectionAttempt = typeof(NetworkManager).GetField("_characterSelectionAttempt", BindingFlags.Instance | BindingFlags.NonPublic)!;
+var selectionTimer = typeof(NetworkManager).GetMethod("WatchCharacterSelectionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+foreach (bool closeReader in new[] { true, false })
+{
+    const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+    var sessionState = new CharacterState(logs);
+    await using var session = new NetworkManager(logs, new MuOnlineSettings(), sessionState, new ScopeManager(logs, sessionState));
+    var manager = (ConnectionManager)typeof(NetworkManager).GetField("_connectionManager", hidden)!.GetValue(session)!;
+    var output = new Pipe();
+    if (closeReader)
+        await output.Reader.CompleteAsync();
+    var pending = new Connection(new LoginTestPipe(new Pipe().Reader, output.Writer), null, null, NullLogger<Connection>.Instance);
+    var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    pending.Disconnected += () => new ValueTask(closing.Task);
+    typeof(ConnectionManager).GetField("_connection", hidden)!.SetValue(manager, pending);
+    typeof(NetworkManager).GetMethod("UpdateState", hidden)!.Invoke(session, [ClientConnectionState.ConnectedToGameServer]);
+    try
+    {
+        bool sent = await session.SendSelectCharacterRequestAsync("First").WaitAsync(TimeSpan.FromSeconds(2));
+        if (!closeReader)
+        {
+            // Advance the deadline deterministically while the transport close is still pending.
+            var elapsed = (Task)selectionTimer.Invoke(session, [selectionAttempt.GetValue(session), Task.CompletedTask])!;
+            await elapsed.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        Check(sent == !closeReader && !session.IsConnected && session.CurrentState == ClientConnectionState.Disconnected,
+            closeReader ? "A closed output pipe invalidates the selection session"
+                        : "A selection timeout releases the login screen without waiting for the old transport to close");
+    }
+    finally
+    {
+        closing.TrySetResult();
+    }
+}
+
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
+
 // The game server allows retries after a rejection and one successful login per connection.
 var loginOutput = new Pipe();
 var loginConnection = new Connection(new LoginTestPipe(new Pipe().Reader, loginOutput.Writer), null, null,
@@ -682,17 +810,179 @@ await Route(C1(0xF1, 0x01, 1));
 Check(DrainLoginOutput().Length == 0 && network.CurrentState == ClientConnectionState.ConnectedToGameServer,
     "An accepted login ignores another submit and a duplicate reply");
 
+var selectedInfo = new byte[CharacterInformation.Length];
+_ = new CharacterInformation(selectedInfo);
+Check(await network.SendSelectCharacterRequestAsync("Tester"), "The first character can be selected");
+await Route(selectedInfo);
+_ = DrainLoginOutput();
+Check(network.CurrentState == ClientConnectionState.InGame && state.Name == "Tester",
+    "Gameplay updates start after the first character's information arrives");
+
+Check(!await network.SendWalkRequestAsync(1, 2, new byte[16]) && DrainLoginOutput().Length == 0,
+    "The four-bit walk count cannot wrap and silently send an empty segment");
+Check(await network.SendWalkRequestAsync(1, 2, new byte[15]) && DrainLoginOutput().Length > 0,
+    "A full segment is reported as sent only after bytes reach the transport");
+
+byte[] WarpPacket(byte map, byte x, byte y, byte direction) =>
+    [0xC3, 15, 0x1C, 0x0F, 1, 0, map, x, y, direction, 0, 0, 0, 0, 0];
+
+// An early server redirect can arrive during the initial scene transition.
+var warpScope = network.GetScopeManager();
+warpScope.BeginWorldTransition(acceptCurrentMapScopeUpdates: true);
+await Route(WarpPacket(2, 33, 44, 1));
+var pendingWarp = typeof(NetworkManager).GetField("_latestRespawn", BindingFlags.Instance | BindingFlags.NonPublic)!;
+var takePosition = typeof(NetworkManager).GetMethod("TakeRespawnPosition", BindingFlags.Instance | BindingFlags.NonPublic)!;
+var firstWarp = pendingWarp.GetValue(network);
+await Route(C1(0x15, 0, 0x42, 37, 48, 0));
+Check(ReferenceEquals(firstWarp, pendingWarp.GetValue(network)) &&
+      takePosition.Invoke(network, [firstWarp]) is Microsoft.Xna.Framework.Vector2 { X: 37f, Y: 48f } &&
+      state.PositionX == 37 && state.PositionY == 48,
+    "A position correction before world attachment moves the hero without replacing the active warp");
+long warpGeneration = warpScope.CurrentWorldGeneration;
+Task pendingReady;
+using (await loginConnection.OutputLock.LockAsync())
+{
+    pendingReady = network.SendClientReadyAfterMapChangeAsync();
+    await Route(WarpPacket(0, 55, 66, 3));
+}
+try { await pendingReady; }
+catch (OperationCanceledException) { }
+Check(pendingReady.IsCanceled && DrainLoginOutput().Length == 0,
+    "A superseded map cannot confirm readiness after the transport lock becomes available");
+Check(warpScope.IsWorldTransitionActive && warpScope.CurrentWorldGeneration > warpGeneration &&
+      state.MapId == 0 && state.PositionX == 55 && state.PositionY == 66 && state.Direction == 3,
+    "Returning to the first map replaces the full destination without ending the initial scene transition");
+typeof(NetworkManager).GetMethod("PrepareInitialWorld", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .Invoke(network, [state.Name, state.Class, state.Level]);
+var returnWarp = pendingWarp.GetValue(network);
+await Route(C1(0xD4, 0, 0x42, 55, 66, 57, 68, 0));
+Check(ReferenceEquals(returnWarp, pendingWarp.GetValue(network)) &&
+      takePosition.Invoke(network, [returnWarp]) is Microsoft.Xna.Framework.Vector2 { X: 57f, Y: 68f } &&
+      state.PositionX == 57 && state.PositionY == 68 && state.Direction == 3,
+    "A walk received before deferred entry updates the destination tile and preserves the facing from the new map");
+warpScope.CompleteWorldTransition();
+
+// Floating damage numbers may be disabled without losing the underlying hit.
+foreach (bool showDamage in new[] { false, true })
+{
+    settings.PacketLogging.ShowDamage = showDamage;
+    state.UpdateCurrentHealthShield(50, 20);
+    await Route(C1(0x11, 0, 0x42, 0, 10, 0, 0, 5));
+    Check(state.CurrentHealth == 40 && state.CurrentShield == 15, $"ObjectHit applies HP and SD damage with ShowDamage={showDamage}");
+    await Route(C1(0x11, 0, 0x42, 0, 50, 0, 0, 20));
+    Check(state.CurrentHealth == 0 && state.CurrentShield == 0, $"Lethal ObjectHit clamps HP and SD with ShowDamage={showDamage}");
+    state.UpdateCurrentHealthShield(50, 20);
+    await Route(C1(0x11, 0, 0x42, 0x80, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF));
+    Check(state.CurrentHealth == 0 && state.CurrentShield == 0,
+        $"Unsigned extended damage cannot heal the flagged target with ShowDamage={showDamage}");
+}
+
+var party = network.GetPartyManager();
+var lateRoster = C1([0x42, 0x01, 1, .. new byte[24]]);
+Encoding.ASCII.GetBytes("Tester").CopyTo(lateRoster, 5);
+await Route(lateRoster);
+Check(party.IsMember(state.Id), "The current character can receive its own roster before the party HUD loads");
+party.UpdatePartyList(Enumerable.Range(0, 5).Select(i => new PartyMemberInfo
+{
+    Index = (byte)i, Id = (ushort)(0x42 + i), Name = i == 0 ? state.Name : $"Member{i}", MaximumHealth = 100, CurrentHealth = 100
+}).ToList());
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
+var loggerProperty = typeof(MuGame).GetProperty(nameof(MuGame.AppLoggerFactory))!;
+var previousLogger = loggerProperty.GetValue(null);
+loggerProperty.SetValue(null, logs);
+networkProperty.SetValue(null, network);
+var partyPanel = new PartyPanelControl();
+await partyPanel.Initialize();
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
+var partyRows = partyPanel.Controls.OfType<PartyMemberControl>().ToArray();
+Check(partyPanel.Visible && partyRows.Length == 5 && partyRows[0].IsCurrentPlayer,
+    "A roster received before the HUD loads is visible without another server update");
+int partyUpdates = 0;
+void CountPartyUpdates() => partyUpdates++;
+party.PartyUpdated += CountPartyUpdates;
+var partyHealth = C1(0x44, 5, 0x01, 0x12, 0x23, 0x34, 0x45);
+await Route(partyHealth);
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
+Check(partyUpdates == 1 && party.GetPartyMembers().Select(m => m.CurrentHealth).SequenceEqual(new uint[] { 10, 20, 30, 40, 50 }),
+    "One party health packet publishes one refresh after updating all five members");
+Check(partyRows.Length == 5 && partyPanel.Controls.SequenceEqual(partyRows) &&
+      partyRows.Select((row, i) => Math.Abs(row.Controls.OfType<ColorBarControl>().Sum(bar => bar.Percentage) / 4f - (i + 1) / 10f) < 0.001f).All(ok => ok),
+    "All five health bars change in place without replacing their controls");
+await Route(partyHealth);
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
+Check(partyUpdates == 1, "An unchanged party health packet leaves the HUD alone");
+party.PartyUpdated -= CountPartyUpdates;
+party.RemoveMember(0);
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
+Check(partyRows.Length == 5 && partyPanel.Controls.Count == 4 && partyPanel.Controls[0] == partyRows[0] &&
+      !partyRows[0].IsCurrentPlayer && partyRows[0].MemberInfo.Id == 0x43 && partyRows[4].Parent == null,
+    "Removing a member rebinds the remaining rows and detaches the surplus control");
+
+await Route(C1(0x07, 1, 0x00, 0x42, 4));
+Check(state.HasActiveBuff(4, 0x42) && buffManager.HasBuff(0x42, BuffEffectId.ManaShield) && party.IsMember(0x43),
+    "The first character has Soul Barrier and a party target before returning to selection");
+
 var logoutNotifications = new List<string>();
 network.LogoutResponseReceived += (_, type) => logoutNotifications.Add(type.ToString());
 network.CharacterListReceived += (_, _) => logoutNotifications.Add("CharacterList");
 await Route(C1(0xF1, 0x02, 1));
 Check(!state.IsInGame && DrainLoginOutput() is [0xC1, 5, 0xF3, 0x00, _],
     "A server-initiated return to character selection refreshes the list on the same session");
+var logoutPosition = (state.MapId, state.PositionX, state.PositionY, state.Direction);
+await Route(WarpPacket(3, 22, 44, 6));
+Check(!state.IsInGame && (state.MapId, state.PositionX, state.PositionY, state.Direction) == logoutPosition,
+    "A late map change cannot restore the departed character while waiting for the roster");
 await Route(C1(0xF3, 0x00, 0, 0, 0, 0));
+dispatcher.ProcessPending(1024, TimeSpan.FromSeconds(1));
 Check(logoutNotifications.SequenceEqual(new[] { "BackToCharacterSelection", "CharacterList" }),
     "Character selection is notified of logout before the refreshed list");
+Check(!state.HasActiveBuff(4, 0x42) && !buffManager.HasBuff(0x42, BuffEffectId.ManaShield) && !party.IsMember(0x43),
+    "Returning to character selection clears both buff registries and old party targets without disconnecting");
+Check(!partyPanel.Visible && partyPanel.Controls.Count == 0, "Returning to selection also empties the party HUD");
+partyPanel.Dispose();
+networkProperty.SetValue(null, previousNetwork);
+loggerProperty.SetValue(null, previousLogger);
 await network.SendLoginRequestAsync("test", "example");
 Check(DrainLoginOutput().Length == 0, "Returning to character selection keeps the account authenticated");
+// A local write failure does not always produce a Disconnected event.
+long failedAttempt;
+using (var failedWrite = new Connection(new LoginTestPipe(new Pipe().Reader, new Pipe().Writer), null, null,
+           NullLogger<Connection>.Instance))
+{
+    await failedWrite.Output.CompleteAsync();
+    var transport = connectionManager.GetType().GetField("_connection", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    transport.SetValue(connectionManager, failedWrite);
+    bool sent = await network.SendSelectCharacterRequestAsync("Second");
+    failedAttempt = (long)selectionAttempt.GetValue(network)!;
+    Check(!sent && network.IsConnected && network.CurrentState == ClientConnectionState.ConnectedToGameServer,
+        "A failed selection write releases the pending selection while the connection stays open");
+    transport.SetValue(connectionManager, loginConnection);
+}
+await Route(C1(0x07, 1, 0x00, 0x42, 4));
+await Route(lateRoster);
+Check(!state.HasActiveBuff(4, state.Id) && !buffManager.HasBuff(state.Id, BuffEffectId.ManaShield) && party.GetPartyMembers().Count == 0,
+    "Late party and magic packets cannot repopulate the character list screen");
+bool nextSelectionSent = await network.SendSelectCharacterRequestAsync("Second");
+await (Task)selectionTimer.Invoke(network, [failedAttempt, Task.CompletedTask])!;
+Check(network.IsConnected && network.CurrentState == ClientConnectionState.SelectingCharacter,
+    "An old timeout cannot disconnect a newer attempt to select the same character");
+Check(nextSelectionSent && DrainLoginOutput().Length > 0 && state.Id == 0x42 &&
+      !state.HasActiveBuff(4, state.Id) && !buffManager.HasBuff(state.Id, BuffEffectId.ManaShield),
+    "The next character reusing the ID does not inherit a late buff from the previous character");
+await Route(C1(0xF3, 0x00, 0, 0, 0, 0));
+Check(network.CurrentState == ClientConnectionState.SelectingCharacter && logoutNotifications.Count == 2,
+    "A delayed roster refresh cannot clear the pending character selection");
+await Route(C1(0x07, 1, 0x00, 0x42, 4));
+await Route(C1(0x29, 0, 30, 0));
+await Route(lateRoster);
+await Route(selectedInfo);
+Check(!state.HasActiveBuff(4, state.Id) && !state.HasActiveBuff(240, state.Id) &&
+      !buffManager.HasBuff(state.Id, BuffEffectId.ManaShield) && party.GetPartyMembers().Count == 0,
+    "The second character does not inherit magic, item effects or party packets received while selection was pending");
+_ = DrainLoginOutput();
+await Route(C1(0xF3, 0x00, 0, 0, 0, 0));
+Check(network.CurrentState == ClientConnectionState.InGame && state.Name == "Second" && logoutNotifications.Count == 2,
+    "A delayed roster refresh cannot send an entered character back to selection without logout");
 typeof(NetworkManager).GetMethod("UpdateState", BindingFlags.Instance | BindingFlags.NonPublic)!
     .Invoke(network, [ClientConnectionState.Disconnected]);
 await Route(C1(0xF1, 0x00, 1, 0, 0x42, 0, 0, 0, 0, 0));
@@ -709,6 +999,125 @@ Check(removeFruitPacket is [0xC3, 6, 0x26, 25, 0, 1], "Fruit consumption can req
     Convert.ToHexString(removeFruitPacket));
 
 var characterService = network.GetCharacterService();
+// The final socket is missing. A 12-byte prefix does not make this a classic drop.
+{
+    byte[] socketDrop = [0x10, 0x21, 0, 50, 0x89, 1, 2, 5, 1, 2, 3, 4, 5];
+    await Route(C2(0x20, [1, 0x12, 0x37, 5, 6, .. socketDrop[..^1]]));
+    Check(network.GetScopeManager().GetScopeObjectByMaskedId(0x1237) == null,
+        "A truncated extended socket drop cannot be published using a fixed item size");
+}
+// OpenMU reads the destination immediately after the fixed item, even for its compact legacy records.
+foreach (var (protocol, version, raw) in new (TargetProtocolVersion, string, byte[])[]
+{
+    (TargetProtocolVersion.Version075, "0.75", [0xED, 0x24, 11]),
+    (TargetProtocolVersion.Version097, "0.97", [0xCD, 0x24, 11, 0x80]),
+    (TargetProtocolVersion.Season6, "1.04d", [13, 0x24, 11, 0, 0, 0xE0, 0, 0, 0, 0, 0, 0])
+})
+{
+    var fixedSettings = new MuOnlineSettings { ProtocolVersion = protocol.ToString(), ClientVersion = version };
+    var fixedState = new CharacterState(logs);
+    await using var fixedNetwork = new NetworkManager(logs, fixedSettings, fixedState, new ScopeManager(logs, fixedState));
+    var handler = new Client.Main.Networking.PacketHandling.Handlers.InventoryHandler(logs, fixedState, fixedNetwork, protocol);
+    var snapshot = C2(0xF3, [0x10, 1, 12, .. raw]);
+    snapshot[0] = 0xC4;
+    await handler.HandleCharacterInventoryAsync(snapshot);
+    if (!fixedState.GetInventoryItems().TryGetValue(12, out var stored))
+    {
+        Check(false, $"{version} imports a complete fixed item");
+        continue;
+    }
+
+    Check(ItemDatabase.TryGetItemGroupAndNumber(stored, out var group, out var number) && group == 14 && number == 13,
+        $"{version} preserves both the group and number of the jewel");
+
+    // Both drops must use the same record format as the inventory. Reading a
+    // compact item as 12 bytes used to swallow the second drop's id and position.
+    var dropRouter = (PacketRouter)typeof(NetworkManager).GetField("_packetRouter", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(fixedNetwork)!;
+    dropRouter.SetRoutingMode(false);
+    var dropScope = fixedNetwork.GetScopeManager();
+    var dropList = C2(0x20, [2, 0x92, 0x34, 1, 2, .. raw, 0x12, 0x35, 3, 4, .. raw]);
+    var partialDrops = dropList[..^1];
+    BinaryPrimitives.WriteUInt16BigEndian(partialDrops.AsSpan(1), (ushort)partialDrops.Length);
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(partialDrops));
+    Check(dropScope.GetScopeObjectByMaskedId(0x1234) == null,
+        $"{version} rejects a truncated drop list before publishing its first item");
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(dropList));
+    Check(dropScope.GetScopeObjectByMaskedId(0x1234) is ItemScopeObject { RawId: 0x9234, PositionX: 1, PositionY: 2 } firstDrop &&
+          dropScope.GetScopeObjectByMaskedId(0x1235) is ItemScopeObject { RawId: 0x1235, PositionX: 3, PositionY: 4 } secondDrop &&
+          firstDrop.ItemData.Span.SequenceEqual(stored) && secondDrop.ItemData.Span.SequenceEqual(stored),
+        $"{version} preserves both dropped items and the fresh-drop flag at their own coordinates");
+
+    var zenPacket = protocol == TargetProtocolVersion.Version075
+        ? C2(0x20, [1, 0x92, 0x36, 7, 8, 0xEF, 0x12, 0x34, 0x56, 0])
+        : C2(0x20, [1, 0x92, 0x36, 7, 8, 15, 0x12, 0x34, 0, 0x56, 0xE0, 0, 0, 0, 0, 0, 0]);
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(zenPacket));
+    Check(dropScope.GetScopeObjectByMaskedId(0x1236) is MoneyScopeObject { RawId: 0x9236, Amount: 0x123456, PositionX: 7, PositionY: 8 },
+        $"{version} reads all three Zen bytes at the protocol-specific offsets");
+    dropScope.ClearDroppedItemsFromScope();
+
+    // All three serializers put the slot at byte 3 of C3 22, even for slot 1.
+    byte[] pickup = [0xC3, (byte)(4 + raw.Length), 0x22, 1, .. raw];
+    fixedState.SetPendingPickupRawId(0x9234);
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(pickup));
+    Check(fixedState.PendingPickupRawId == null && fixedState.GetInventoryItems().TryGetValue(1, out var picked) &&
+          picked.AsSpan().SequenceEqual(stored), $"{version} completes a pickup into slot 1 with the inventory item format");
+    byte[] money = [0xC3, 8, 0x22, 0xFE, 0, 0, 1, 2];
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(money));
+    fixedState.SetPendingPickupRawId(0x9236);
+    byte[] moneyLimit = [0xC3, 4, 0x22, 0xFE];
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(moneyLimit));
+    Check(fixedState.PendingPickupRawId == null && fixedState.InventoryZen == 258,
+        $"{version} distinguishes the money limit from the longer balance update with the same result byte");
+
+    byte[] extendedBaseStats = C1([0xF3, 0x32, 99, .. new byte[19]]);
+    await dropRouter.RoutePacketAsync(new ReadOnlySequence<byte>(extendedBaseStats));
+    Check(fixedState.Strength == (protocol == TargetProtocolVersion.Season6 ? 99 : 0),
+        $"{version} only accepts extended base stats on the Season 6 protocol");
+
+    var writer = new ArrayBufferWriter<byte>();
+    writer.Advance(PacketBuilder.BuildPlayerShopMovePacket(writer, 12, 204, stored, protocol));
+    byte[] expectedMove = [0xC3, (byte)(7 + raw.Length), 0x24, 0, 12, .. raw, 4, 204];
+    Check(writer.WrittenSpan.SequenceEqual(expectedMove), $"{version} restores the wire item before the shop slot");
+    Check(fixedState.TryBeginPlayerShopMove(12, 204) &&
+          !await fixedNetwork.GetCharacterService().SendPlayerShopMoveAsync(12, 204, protocol, stored) &&
+          !fixedState.IsStorageMovePending && fixedState.HasInventoryItem(12),
+        $"{version} releases a move rejected before connection without losing the source");
+}
+{
+    byte[] invalid = [1, 2];
+    state.AddOrUpdateInventoryItem(12, invalid);
+    Check(state.TryBeginStorageMove(ItemStorageKind.Inventory, 12, ItemStorageKind.Vault, 8) &&
+          !await characterService.SendStorageItemMoveAsync(ItemStorageKind.Inventory, 12, ItemStorageKind.Vault, 8,
+              TargetProtocolVersion.Version097, invalid) &&
+          !state.IsStorageMovePending && state.HasInventoryItem(12) && DrainLoginOutput().Length == 0,
+        "A fixed move rejected by the packet builder releases the reservation and writes nothing");
+}
+// A rejected inventory list must request the authoritative contents once, even with the window hidden.
+using (var inventoryView = new Client.Main.Controls.UI.Game.Inventory.InventoryControl(network, logs))
+{
+    inventoryView.HookEvents();
+    var poll = inventoryView.GetType().GetMethod("CheckInventoryRefresh", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    await Route(C2(0xF3, [0x10, 1, 12, 0x10]));
+    poll.Invoke(inventoryView, null);
+    poll.Invoke(inventoryView, null);
+    Check(DrainLoginOutput() is [0xC3, 4, 0xF3, 0x10] && state.InventoryRefreshRequired,
+        "Two frames waiting for a replacement inventory request exactly one list");
+    await Route(C2(0xF3, [0x10, 0]));
+    Check(!state.IsStorageMovePending, "A complete server response unlocks item movement");
+}
+// The extended protocol omits item bytes from a move, even for long socket records.
+foreach (byte[] socketItem in new byte[][]
+{
+    [0x10, 0x21, 0, 50, 0x81, 1, 5, 1, 2, 3, 4, 5],
+    [0x10, 0x21, 0, 50, 0xB9, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
+})
+{
+    await characterService.SendStorageItemMoveAsync(ItemStorageKind.Inventory, 12, ItemStorageKind.Trade, 0,
+        network.TargetVersion, socketItem);
+    Check(DrainLoginOutput() is [0xC3, 7, 0x24, 0, 12, 1, 0],
+        $"An extended {socketItem.Length}-byte item keeps the trade destination at bytes 5 and 6");
+}
 await Route(C1(0xA0, 7, 0xAA, 0x36));
 Check(state.HasLegacyQuestStateList &&
       state.GetLegacyQuestState(5) == LegacyQuestState.Active &&
@@ -763,6 +1172,18 @@ await Route(merchantWindow);
 await Route(merchantItems);
 Check(NpcShopControl.Instance.Visible && state.GetShopItems().ContainsKey(0),
     "Reopening the merchant accepts the new window and item list");
+{
+    byte[] firstItem = [0x10, 0x21, 0, 50, 0x80, 5, 1, 2, 3, 4, 5];
+    byte[] secondItem = [0x10, 0x22, 0, 50, 0x89, 1, 2, 5, 1, 2, 3, 4, 5];
+    await Route(C2(0x31, [0, 2, 0, .. firstItem, 8, .. secondItem]));
+    var listedItems = state.GetShopItems();
+    Check(listedItems.TryGetValue(0, out var first) && first.SequenceEqual(firstItem) &&
+          listedItems.TryGetValue(8, out var second) && second.SequenceEqual(secondItem),
+        "Two extended merchant records totaling 24 bytes preserve their own boundaries");
+    await Route(C2(0x31, [0, 2, 1, .. firstItem, 9, 0x10]));
+    Check(state.GetShopItems().ContainsKey(8) && !state.GetShopItems().ContainsKey(1),
+        "A truncated store list cannot publish a partial replacement");
+}
 NpcShopControl.Instance.CloseWindow();
 
 // The cash shop uses script version identifiers and separate wallet balances.

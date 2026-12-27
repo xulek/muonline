@@ -140,7 +140,7 @@ namespace Client.Main.Controls.Terrain
 
             var tasks = new List<Task>();
             var worldFolder = $"World{_worldIndex}";
-            var fullPathWorldFolder = Path.Combine(Constants.DataPath, worldFolder);
+            var fullPathWorldFolder = GetActualPath(Path.Combine(Constants.DataPath, worldFolder));
 
             if (string.IsNullOrEmpty(fullPathWorldFolder) || !Directory.Exists(fullPathWorldFolder))
                 return null;

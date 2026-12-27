@@ -32,6 +32,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0x40, PacketRouter.NoSubCode)]
         public Task HandlePartyRequestAsync(Memory<byte> packet)
         {
+            int session = _partyManager.Session;
             var request = new PartyRequest(packet);
             ushort requesterId = request.RequesterId;
             if (!_scopeManager.TryGetScopeObjectName(requesterId, out string requesterName))
@@ -42,15 +43,22 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (session != _partyManager.Session)
+                    return;
+
                 RequestDialog.Show(
                     $"{requesterName} has invited you to a party.",
                     onAccept: () =>
                     {
+                        if (session != _partyManager.Session)
+                            return;
                         _ = _characterService.SendPartyResponseAsync(true, requesterId);
                         _logger.LogInformation("Accepted party invite from {Name} ({Id}).", requesterName, requesterId);
                     },
                     onReject: () =>
                     {
+                        if (session != _partyManager.Session)
+                            return;
                         _ = _characterService.SendPartyResponseAsync(false, requesterId);
                         _logger.LogInformation("Rejected party invite from {Name} ({Id}).", requesterName, requesterId);
                     }
@@ -116,12 +124,13 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         public Task HandlePartyHealthUpdateAsync(Memory<byte> packet)
         {
             var healthUpdate = new PartyHealthUpdate(packet);
-            for (int i = 0; i < healthUpdate.Count; i++)
+            Span<(byte Index, float HealthPercentage)> updates = stackalloc (byte, float)[healthUpdate.Count];
+            for (int i = 0; i < updates.Length; i++)
             {
                 var memberHealth = healthUpdate[i];
-                float healthPercentage = memberHealth.Value / 10.0f;
-                _partyManager.UpdateMemberHealth(memberHealth.Index, healthPercentage);
+                updates[i] = (memberHealth.Index, memberHealth.Value / 10.0f);
             }
+            _partyManager.UpdateMemberHealth(updates);
             return Task.CompletedTask;
         }
     }

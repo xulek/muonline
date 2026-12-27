@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Client.Main.Core.Client;
 using Client.Main.Networking.PacketHandling;
 
 static void Check(bool condition, string message)
@@ -28,6 +29,10 @@ BinaryPrimitives.WriteUInt32LittleEndian(legacy.AsSpan(91), 876543);
 Check(PlayerShopListParser.TryParse(legacy, false, out var shop), "classic packet rejected");
 Check(shop!.OwnerId == 0x1234 && shop.OwnerName == "Seller" && shop.ShopName == "Shop", "owner identity lost");
 Check(shop.Items.Count == 2 && shop.Items[0].Slot == 204 && shop.Items[0].Price == 123456 && shop.Items[1].Price == 876543, "classic slots or prices corrupted");
+Check(shop.Items[0].ItemData.Length == 12, "fixed Season 6 shop item was shortened");
+Check(PlayerShopListParser.TryParse(legacy, false, out var compactShop, TargetProtocolVersion.Version097) &&
+      compactShop!.Items[0].ItemData is [2, 0, 0, 0, 0, 0x20] && compactShop.Items[1].Price == 876543,
+    "compact items must be decoded without changing the fixed offer stride");
 legacy[75] = 204;
 Check(!PlayerShopListParser.TryParse(legacy, false, out _), "duplicate slots accepted");
 legacy[75] = 205;
@@ -48,10 +53,20 @@ Check(!PlayerShopListParser.TryParse(extended, true, out _), "unsupported item c
 extended[59] = 0;
 extended[68] = 0x80;
 Check(!PlayerShopListParser.TryParse(extended, true, out _), "truncated socket item accepted");
+var invalidSockets = Header(76, 1);
+invalidSockets[63] = 207;
+invalidSockets[68] = 0x80;
+invalidSockets[69] = 6;
+Check(!PlayerShopListParser.TryParse(invalidSockets, true, out _), "six sockets accepted because the total item size still fits in 15 bytes");
 var result = new byte[] { 0xC1, 13, 0x3F, 0x06, 0x34, 0x12, 1, 25, 0x44, 0, 0, 0, 0 };
 Check(PlayerShopBuyResultParser.TryParse(result, true, out var purchase), "purchase response rejected");
 Check(purchase!.SellerId == 0x1234 && purchase.Success && purchase.InventorySlot == 25 && purchase.ItemData.Length == 5, "purchase response misinterpreted");
 Check(!PlayerShopBuyResultParser.TryParse(result.AsSpan(0, 12), true, out _), "truncated purchase accepted");
+var badSlot = result.ToArray();
+badSlot[7] = 0xFF;
+Check(!PlayerShopBuyResultParser.TryParse(badSlot, true, out _), "extended purchase accepted a sentinel inventory slot");
+byte[] badClassicSlot = [0xC1, 21, 0x3F, 6, 1, 0x12, 0x34, .. new byte[13], 236];
+Check(!PlayerShopBuyResultParser.TryParse(badClassicSlot, false, out _), "classic purchase escaped the inventory slot range");
 var paddedResult = new byte[23];
 result.CopyTo(paddedResult, 0);
 paddedResult[1] = (byte)paddedResult.Length;

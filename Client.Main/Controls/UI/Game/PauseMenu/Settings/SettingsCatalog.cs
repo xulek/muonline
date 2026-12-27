@@ -128,6 +128,22 @@ namespace Client.Main.Controls.UI.Game.PauseMenu.Settings
                 },
                 new SettingToggle
                 {
+                    Label = "Cinematic",
+                    Description = "Sharpen fine detail, improve contrast and bring out the colours of each map.",
+                    Get = () => Constants.ENABLE_CINEMATIC,
+                    Set = v => Constants.ENABLE_CINEMATIC = v
+                },
+                new SettingSlider
+                {
+                    Label = "Cinematic Strength",
+                    Description = "Adjust detail, contrast and colour in the world. The interface stays sharp.",
+                    Step = 5f,
+                    Get = () => Constants.CINEMATIC_STRENGTH * 100f,
+                    Set = v => Constants.CINEMATIC_STRENGTH = v / 100f,
+                    IsAvailable = () => Constants.ENABLE_CINEMATIC
+                },
+                new SettingToggle
+                {
                     Label = "High Quality Textures",
                     Description = "Use full resolution textures for the world and characters.",
                     Get = () => Constants.HIGH_QUALITY_TEXTURES,
@@ -202,14 +218,14 @@ namespace Client.Main.Controls.UI.Game.PauseMenu.Settings
                 new SettingToggle
                 {
                     Label = "Map Colour Grading",
-                    Description = "Per-map colour mood (warm Lorencia, cold Devias, teal Atlans...). Needs World Glow.",
+                    Description = "Per-map colours, from warm Lorencia to cold Devias. Needs World Glow or Cinematic.",
                     Get = () => Constants.ENABLE_MAP_COLOR_GRADE,
                     Set = v => Constants.ENABLE_MAP_COLOR_GRADE = v
                 },
                 new SettingToggle
                 {
                     Label = "Ambient Occlusion (SSAO)",
-                    Description = "Darkens creases and where models meet the ground. Extra depth pass, about 1-2 ms. Needs World Glow.",
+                    Description = "Darkens creases and where models meet the ground. Needs World Glow or Cinematic.",
                     Get = () => Constants.ENABLE_SSAO,
                     Set = v => Constants.ENABLE_SSAO = v
                 },

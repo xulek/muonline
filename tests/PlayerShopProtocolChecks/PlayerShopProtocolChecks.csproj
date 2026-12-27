@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Client.Main/Core/Client/ClientEnums.cs" Link="ClientEnums.cs" />
     <Compile Include="../../Client.Main/Core/Utilities/ItemDataParser.cs" Link="ItemDataParser.cs" />
     <Compile Include="../../Client.Main/Networking/PacketHandling/PlayerShopListParser.cs" Link="PlayerShopListParser.cs" />
   </ItemGroup>

@@ -24,10 +24,6 @@ namespace Client.Main.Scenes
     {
         private readonly GameScene _scene;
         private readonly ILogger _logger;
-        private readonly HashSet<ushort> _activePlayerIds = new();
-        private readonly HashSet<ushort> _activeMonsterIds = new();
-        private readonly HashSet<ushort> _activeNpcIds = new();
-        private readonly HashSet<ushort> _activeItemIds = new();
 
         public GameSceneScopeImportController(GameScene scene, ILogger logger)
         {
@@ -37,17 +33,17 @@ namespace Client.Main.Scenes
 
         public async Task ImportPendingNpcsMonstersAsync()
         {
-            if (_scene.World is not WalkableWorldControl world)
+            if (_scene.World is not WalkableWorldControl world || MuGame.Network?.GetCharacterState()?.MapId != world.MapId)
                 return;
 
-            var list = ScopeHandler.TakePendingNpcsMonsters();
-            if (list.Count > 0)
-                ScopeHandler.EnqueuePendingNpcsMonsters(list, world);
+            ScopeHandler.EnqueuePendingNpcsMonsters(world);
 
             long started = Stopwatch.GetTimestamp();
             int slice = 0;
             while (ScopeHandler.HasPendingNpcSpawnWork)
             {
+                if (!ReferenceEquals(_scene.World, world) || MuGame.Network?.GetCharacterState()?.MapId != world.MapId)
+                    return;
                 ScopeHandler.PumpNpcSpawnQueue(world, maxPerFrame: 8);
                 slice++;
 
@@ -70,7 +66,7 @@ namespace Client.Main.Scenes
             if (_scene.World is not WalkableWorldControl world)
                 return;
 
-            var list = ScopeHandler.TakePendingPlayers();
+            var list = ScopeHandler.SnapshotPendingPlayers(world.MapId);
             if (list.Count == 0)
                 return;
 
@@ -78,12 +74,14 @@ namespace Client.Main.Scenes
             ushort heroId = MuGame.Network.GetCharacterState().Id;
             foreach (var scopeObject in list)
             {
-                if (scopeObject.Id == heroId || _activePlayerIds.Contains(scopeObject.Id))
+                if (scopeObject.Id == heroId || !ScopeHandler.IsCurrentPlayer(world.MapId, scopeObject) ||
+                    ReferenceEquals(world.FindWalkerById(scopeObject.Id)?.ScopeEntry, scopeObject))
                     continue;
 
                 var remote = new PlayerObject(new AppearanceData(scopeObject.AppearanceData))
                 {
                     NetworkId = scopeObject.Id,
+                    ScopeEntry = scopeObject,
                     Name = scopeObject.Name,
                     CharacterClass = scopeObject.Class,
                     Location = new Vector2(scopeObject.PositionX, scopeObject.PositionY),
@@ -116,17 +114,14 @@ namespace Client.Main.Scenes
                             try
                             {
                                 if (!ReferenceEquals(_scene.World, world) ||
-                                    world.Status != GameControlStatus.Ready ||
-                                    _activePlayerIds.Contains(scopeObject.Id))
+                                    !ScopeHandler.IsCurrentPlayer(world.MapId, scopeObject) ||
+                                    !ScopeHandler.TryPublishWalker(world, remote))
                                 {
                                     remote.Dispose();
                                     publishCompletion.TrySetResult(false);
                                     return;
                                 }
 
-                                remote.SnapToTerrainHeight(updateCamera: false);
-                                remote.PrepareRenderResourcesForFirstFrame();
-                                world.Objects.Add(remote);
                                 publishCompletion.TrySetResult(true);
                             }
                             catch (Exception ex)
@@ -136,7 +131,7 @@ namespace Client.Main.Scenes
                                     "Error publishing pending remote player {PlayerName} ({PlayerId:X4}).",
                                     scopeObject.Name,
                                     scopeObject.Id);
-                                remote.Dispose();
+                                WorldMutationQueue.RemoveAndDispose(world, remote);
                                 publishCompletion.TrySetResult(false);
                             }
                         }, MainThreadDispatcher.WorkPriority.High, $"ScopeImport.PublishPlayer.{scopeObject.Id:X4}");
@@ -154,6 +149,7 @@ namespace Client.Main.Scenes
 
                         if (ReferenceEquals(_scene.World, world) &&
                             world.Status == GameControlStatus.Ready &&
+                            ScopeHandler.IsCurrentPlayer(world.MapId, scopeObject) &&
                             world.FindWalkerById(scopeObject.Id) == remote)
                         {
                             bool activated = world.ActivateObjectForRendering(
@@ -161,14 +157,12 @@ namespace Client.Main.Scenes
                                 forceFullVisibilityRebuild: true);
                             if (activated)
                             {
-                                _activePlayerIds.Add(scopeObject.Id);
                                 if ((scopeObject.RawId & 0x8000) != 0)
                                     CharacterSpawnEffect.Start(remote);
                                 ElfBuffEffectManager.Instance?.EnsureBuffsForPlayer(scopeObject.Id);
                             }
                             else
                             {
-                                _activePlayerIds.Remove(scopeObject.Id);
                                 world.RemoveObject(remote);
                                 remote.Dispose();
                             }
@@ -207,7 +201,7 @@ namespace Client.Main.Scenes
 
         public Task ImportPendingDroppedItemsAsync()
         {
-            if (_scene.World is not WalkableWorldControl world)
+            if (_scene.World is not WalkableWorldControl world || MuGame.Network?.GetCharacterState()?.MapId != world.MapId)
                 return Task.CompletedTask;
 
             var scopeManager = MuGame.Network?.GetScopeManager();
@@ -221,7 +215,8 @@ namespace Client.Main.Scenes
 
             foreach (var scopeObject in allDrops)
             {
-                if (_activeItemIds.Contains(scopeObject.Id))
+                ushort itemId = scopeObject.Id;
+                if (world.FindDroppedItemById(itemId)?.Represents(scopeObject) == true)
                     continue;
 
                 var droppedItem = DroppedItemObject.Rent(
@@ -247,37 +242,40 @@ namespace Client.Main.Scenes
                         {
                             try
                             {
+                                if (droppedItem.World != world || droppedItem.LoadGeneration != loadGeneration)
+                                {
+                                    // A different rental now owns this instance.
+                                    completion.TrySetResult(false);
+                                    return;
+                                }
                                 if (!ReferenceEquals(_scene.World, world) ||
-                                    droppedItem.World != world ||
-                                    droppedItem.LoadGeneration != loadGeneration ||
-                                    _activeItemIds.Contains(scopeObject.Id))
+                                    !ScopeHandler.TryPublishDrop(world, scopeManager, scopeObject, droppedItem))
                                 {
                                     droppedItem.Recycle();
                                     completion.TrySetResult(false);
                                     return;
                                 }
 
-                                droppedItem.PrepareRenderResourcesForFirstFrame();
-                                world.Objects.Add(droppedItem);
-                                _activeItemIds.Add(scopeObject.Id);
                                 droppedItem.Hidden = false;
                                 completion.TrySetResult(true);
                             }
                             catch (Exception ex)
                             {
-                                _logger.LogError(ex, "Error publishing pending dropped item {ItemId:X4}.", scopeObject.Id);
-                                droppedItem.Recycle();
+                                _logger.LogError(ex, "Error publishing pending dropped item {ItemId:X4}.", itemId);
+                                if (droppedItem.World == world && droppedItem.LoadGeneration == loadGeneration)
+                                    WorldMutationQueue.RemoveAndRecycle(world, droppedItem);
                                 completion.TrySetResult(false);
                             }
-                        }, MainThreadDispatcher.WorkPriority.Low, $"ScopeImport.PublishDrop.{scopeObject.Id:X4}");
+                        }, MainThreadDispatcher.WorkPriority.Low, $"ScopeImport.PublishDrop.{itemId:X4}");
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, "Error loading pending dropped item {ItemId:X4}.", scopeObject.Id);
-                        droppedItem.Recycle();
+                        _logger.LogError(ex, "Error loading pending dropped item {ItemId:X4}.", itemId);
+                        if (droppedItem.World == world && droppedItem.LoadGeneration == loadGeneration)
+                            droppedItem.Recycle();
                         completion.TrySetResult(false);
                     }
-                }, TaskScheduler.Priority.Low, $"ScopeImport.LoadDrop.{scopeObject.Id:X4}");
+                }, TaskScheduler.Priority.Low, $"ScopeImport.LoadDrop.{itemId:X4}");
 
                 if (!queued)
                 {
@@ -287,52 +285,6 @@ namespace Client.Main.Scenes
             }
 
             return loadTasks.Count == 0 ? Task.CompletedTask : Task.WhenAll(loadTasks);
-        }
-
-        public void ClearObjectTracking()
-        {
-            if (_scene.World?.Objects != null)
-            {
-                var objectsToRemove = new List<WorldObject>();
-
-                foreach (var obj in _scene.World.Objects.ToList())
-                {
-                    if (obj == _scene.Hero) continue;
-
-                    objectsToRemove.Add(obj);
-                }
-
-                foreach (var obj in objectsToRemove)
-                {
-                    _scene.World.Objects.Remove(obj);
-                    if (obj is DroppedItemObject drop)
-                        drop.Recycle();
-                    else
-                        obj.Dispose();
-                }
-
-                _logger?.LogDebug("ClearObjectTracking: Removed {Count} objects from previous map", objectsToRemove.Count);
-            }
-
-            _activePlayerIds.Clear();
-            _activeMonsterIds.Clear();
-            _activeNpcIds.Clear();
-            _activeItemIds.Clear();
-
-            var scopeManager = MuGame.Network?.GetScopeManager();
-            if (scopeManager != null)
-            {
-                scopeManager.ClearDroppedItemsFromScope();
-                _logger?.LogDebug("ClearObjectTracking: Manually cleared dropped items from ScopeManager");
-            }
-        }
-
-        public void RemoveObjectFromTracking(ushort networkId)
-        {
-            _activePlayerIds.Remove(networkId);
-            _activeMonsterIds.Remove(networkId);
-            _activeNpcIds.Remove(networkId);
-            _activeItemIds.Remove(networkId);
         }
 
         public void EnsureHeroNetworkId(ushort expectedId, string context = "")

@@ -72,8 +72,12 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                     // Special message for Elf Soldier buff (ID 3 - NPC Helper buff) - only for local player
                     if (effectId == 3 && (playerId & 0x7FFF) == (_characterState.Id & 0x7FFF))
                     {
+                        int session = _elfBuffEffectManager.Session;
                         MuGame.ScheduleOnMainThread(() =>
                         {
+                            if (session != _elfBuffEffectManager.Session)
+                                return;
+
                             var gameScene = MuGame.Instance?.ActiveScene as Scenes.GameScene;
                             if (gameScene != null)
                             {
@@ -333,6 +337,9 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0xF3, 0x04)] // RespawnAfterDeath
         public Task HandleRespawnAfterDeathAsync(Memory<byte> packet)
         {
+            if (!_networkManager.CanProcessRespawn)
+                return Task.CompletedTask;
+
             try
             {
                 byte x, y, mapId, direction;
@@ -386,9 +393,6 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 _logger.LogInformation(
                     "🔄 Respawn: Pos=({X},{Y}), Map={Map}, HP={HP}, MP={MP}, SD={SD}, AG={AG}",
                     x, y, mapId, currentHp, currentMana, currentShield, currentAbility);
-                _characterState.UpdatePosition(x, y);
-                _characterState.UpdateMap(mapId);
-                _characterState.UpdateDirection(direction);
                 _characterState.UpdateCurrentHealthShield(currentHp, currentShield);
                 _characterState.UpdateCurrentManaAbility(currentMana, currentAbility);
                 // OpenMU puts master experience in the Season 6 field for evolved classes.
@@ -423,6 +427,9 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         [PacketHandler(0x1C, 0x0F)] // MapChanged (teleport/respawn)
         public Task HandleMapChangedAsync(Memory<byte> packet)
         {
+            if (!_networkManager.CanProcessRespawn)
+                return Task.CompletedTask;
+
             byte x = 0, y = 0, direction = 0;
             ushort mapNumber = 0;
 
@@ -454,25 +461,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             _characterState.ClearPendingPickedItem();
             _characterState.ClearPendingPickupRawId();
 
-            // Update state & notify
-            _characterState.UpdatePosition(x, y);
-            _characterState.UpdateMap(mapId);
-            _characterState.UpdateDirection(direction);
-            _networkManager.ProcessCharacterRespawn(mapId, x, y, direction);
-
-            // Show hero after teleport completes
-            if (wasTeleporting)
-            {
-                MuGame.ScheduleOnMainThread(() =>
-                {
-                    if (MuGame.Instance.ActiveScene is GameScene gs && gs.Hero != null)
-                    {
-                        gs.Hero.Hidden = false;
-                        // Teleport arrival flash; it follows the hero onto the new tile.
-                        Objects.Effects.TeleportSparkEffect.Spawn(gs.World, gs.Hero.WorldPosition.Translation, gs.Hero);
-                    }
-                });
-            }
+            // Arrival and visibility belong to the same transition as the destination.
+            _networkManager.ProcessCharacterRespawn(mapId, x, y, direction, wasTeleporting);
 
             // Heuristic: Some servers go directly to MapChanged without sending CharacterInformation
             if (_networkManager.CurrentState == ClientConnectionState.SelectingCharacter)
@@ -494,7 +484,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 ushort newLevel = _characterState.Level, newPoints = _characterState.LevelUpPoints;
 
                 if (packet.Length >= CharacterLevelUpdateExtended.Length
-                    && _targetVersion >= TargetProtocolVersion.Season6)
+                    && _targetVersion == TargetProtocolVersion.Season6)
                 {
                     var upd = new CharacterLevelUpdateExtended(packet);
                     newLevel = upd.Level;
@@ -584,7 +574,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 bool updatedManaAbility = false;
 
                 if (packet.Length >= CurrentStatsExtended.Length
-                    && _targetVersion >= TargetProtocolVersion.Season6)
+                    && _targetVersion == TargetProtocolVersion.Season6)
                 {
                     var stats = new CurrentStatsExtended(packet);
                     currentHp = stats.Health;
@@ -631,7 +621,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 bool updatedManaAbility = false;
 
                 if (packet.Length >= MaximumStatsExtended.Length
-                    && _targetVersion >= TargetProtocolVersion.Season6)
+                    && _targetVersion == TargetProtocolVersion.Season6)
                 {
                     var stats = new MaximumStatsExtended(packet);
                     maxHp = stats.Health;
@@ -677,7 +667,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 bool updatedHealthShield = false;
 
                 if (packet.Length >= CurrentStatsExtended.Length
-                    && _targetVersion >= TargetProtocolVersion.Season6)
+                    && _targetVersion == TargetProtocolVersion.Season6)
                 {
                     var stats = new CurrentStatsExtended(packet);
                     currentHp = stats.Health;
@@ -732,7 +722,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 bool updatedHealthShield = false;
 
                 if (packet.Length >= MaximumStatsExtended.Length
-                    && _targetVersion >= TargetProtocolVersion.Season6)
+                    && _targetVersion == TargetProtocolVersion.Season6)
                 {
                     var stats = new MaximumStatsExtended(packet);
                     maxHp = stats.Health;
@@ -777,7 +767,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 uint addedExperience = 0;
                 ushort killedObjectId = 0;
 
-                if (_targetVersion >= TargetProtocolVersion.Season6
+                if (_targetVersion == TargetProtocolVersion.Season6
                     && packet.Length >= ExperienceGainedExtended.Length)
                 {
                     var exp = new ExperienceGainedExtended(packet);
@@ -898,7 +888,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 CharacterStatAttribute attr = default;
                 ushort addedAmount = 1;
 
-                if (_targetVersion >= TargetProtocolVersion.Season6
+                if (_targetVersion == TargetProtocolVersion.Season6
                     && packet.Length >= CharacterStatIncreaseResponseExtended.Length)
                 {
                     var resp = new CharacterStatIncreaseResponseExtended(packet);
@@ -1090,7 +1080,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
         {
             try
             {
-                if (_targetVersion >= TargetProtocolVersion.Season6 && packet.Length >= BaseStatsExtended.Length)
+                if (_targetVersion == TargetProtocolVersion.Season6 && packet.Length >= BaseStatsExtended.Length)
                 {
                     var stats = new BaseStatsExtended(packet);
                     _characterState.UpdateStats(
@@ -1124,7 +1114,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 ushort mlvl = 0; ulong mexp = 0, nextMexp = 1; ushort mpts = 0;
 
                 if (packet.Length >= MasterStatsUpdateExtended.Length
-                    && _targetVersion >= TargetProtocolVersion.Season6)
+                    && _targetVersion == TargetProtocolVersion.Season6)
                 {
                     var upd = new MasterStatsUpdateExtended(packet);
                     mlvl = upd.MasterLevel;
@@ -1776,7 +1766,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 World = world
             };
 
-            if (!Objects.Effects.Skills.SkillVisualEffectRegistry.TrySpawn(skillId, context, out WorldObject? effect) || effect == null)
+            if (!Objects.Effects.Skills.SkillVisualEffectRegistry.TrySpawn(skillId, context, out var effect) || effect == null)
                 return;
 
             if (effect.World == null)
@@ -1793,6 +1783,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
 
         private static bool IsDragonLowerHit(ushort skillId, ushort rawTargetId) =>
             skillId == 264 && (rawTargetId & 0x7FFF) != 0;
+
+        internal void ResetElfBuffs() => _elfBuffEffectManager.Reset();
 
         private void HandleElfBuffVisual(byte effectId, ushort playerId, bool isActive) =>
             _elfBuffEffectManager.HandleBuff(effectId, playerId, isActive);

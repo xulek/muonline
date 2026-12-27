@@ -188,7 +188,7 @@ namespace Client.Main.Core.Client
         public ushort MaximumAttackSpeed { get; private set; } = 0;
 
         // Inventory and Money
-        private readonly ConcurrentDictionary<byte, byte[]> _inventoryItems = new();
+        private volatile ConcurrentDictionary<byte, byte[]> _inventoryItems = new();
         private readonly ConcurrentDictionary<byte, DateTime> _itemExpirations = new();
         internal void ClearItemExpirations() => _itemExpirations.Clear();
         internal void SetItemExpiration(byte slot, DateTime expiresAtUtc) => _itemExpirations[slot] = expiresAtUtc;
@@ -197,10 +197,6 @@ namespace Client.Main.Core.Client
         public uint InventoryZen { get; set; } = 0;
         public event Action MoneyChanged;
         private byte? _pendingSellSlot;
-        private byte? _pendingVaultMoveFrom;
-        private byte? _pendingVaultMoveTo;
-        private byte? _pendingChaosMachineMoveFrom;
-        private byte? _pendingChaosMachineMoveTo;
 
         // NPC Shop items
         private readonly ConcurrentDictionary<byte, byte[]> _shopItems = new();
@@ -293,7 +289,7 @@ namespace Client.Main.Core.Client
         }
 
         // Trade State
-        private bool _isTradeActive;
+        private volatile bool _isTradeActive;
         private ushort _tradePartnerId;
         private string _tradePartnerName = string.Empty;
         private ushort _tradePartnerLevel;
@@ -404,8 +400,32 @@ namespace Client.Main.Core.Client
         public event Action EquipmentChanged; // Raised only when slots 0-11 change
 
         private byte[] _pendingPickedItem;
-        private byte? _pendingMoveFromSlot;
-        private byte? _pendingMoveToSlot;
+        internal sealed record StorageMove(ItemStorageKind Source, byte From, ItemStorageKind Target, byte To)
+        {
+            public long StartedAt { get; } = Environment.TickCount64;
+            public bool IsShop => Source == ItemStorageKind.PlayerShop || Target == ItemStorageKind.PlayerShop;
+            public ItemStorageKind ExternalStorage => Source == ItemStorageKind.Inventory ? Target : Source;
+            public bool IsExternal => !IsShop && ExternalStorage != ItemStorageKind.Inventory;
+            public bool IsMix => IsExternal && ExternalStorage is not (ItemStorageKind.Vault or ItemStorageKind.Trade);
+        }
+
+        private sealed record ShopPrice(byte From, byte To, uint Price)
+        {
+            public long StartedAt { get; } = Environment.TickCount64;
+        }
+
+        // A rejection contains no coordinates. Keep exactly one outstanding move across all storages.
+        private readonly object _playerShopMoveLock = new();
+        private volatile ShopPrice _pendingPlayerShopPrice;
+        private volatile StorageMove _pendingMove;
+        private volatile bool _invalidInventory;
+        public bool IsStorageMovePending => _pendingMove != null || _invalidInventory || IsPlayerShopPricePending;
+        internal StorageMove PendingStorageMove => _pendingMove;
+        public bool InventoryRefreshRequired => _invalidInventory ||
+            (_pendingMove is { } move && Environment.TickCount64 - move.StartedAt >= 1200) ||
+            (_pendingPlayerShopPrice is { } price && Environment.TickCount64 - price.StartedAt >= 1200);
+
+        internal void RequireInventoryRefresh() => _invalidInventory = true;
 
         /// <summary>
         /// Gets the raw ID of the item currently being picked up, if any.
@@ -416,7 +436,7 @@ namespace Client.Main.Core.Client
         /// Gets the inventory slot that has a pending move (item being transferred somewhere).
         /// Used to hide items that are being moved to vault/trade.
         /// </summary>
-        public byte? PendingMoveFromSlot => _pendingMoveFromSlot;
+        public byte? PendingMoveFromSlot => _pendingMove is { Source: ItemStorageKind.Inventory } move ? move.From : null;
 
         /// <summary>
         /// Sets the raw ID of the item currently being picked up.
@@ -434,7 +454,8 @@ namespace Client.Main.Core.Client
         public void StashPickedItem(byte[] rawItemData)
         {
             _pendingPickedItem = rawItemData;
-            _logger.LogTrace("Stashed item data for pending pickup: {ItemDataHex}", BitConverter.ToString(rawItemData ?? Array.Empty<byte>()).Replace("-", ""));
+            if (_logger.IsEnabled(LogLevel.Trace))
+                _logger.LogTrace("Stashed item data for pending pickup: {ItemDataHex}", Convert.ToHexString(rawItemData ?? Array.Empty<byte>()));
         }
 
         /// <summary>
@@ -450,8 +471,8 @@ namespace Client.Main.Core.Client
             }
 
             AddOrUpdateInventoryItem(slot, _pendingPickedItem);
-            string itemName = ItemDatabase.GetItemName(_pendingPickedItem) ?? "Unknown Item";
-            _logger.LogDebug("Committed stashed item '{ItemName}' to slot {Slot}.", itemName, slot);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Committed stashed item '{ItemName}' to slot {Slot}.", ItemDatabase.GetItemName(_pendingPickedItem) ?? "Unknown Item", slot);
             _pendingPickedItem = null; // Clear after successful commit
             return true;
         }
@@ -468,13 +489,6 @@ namespace Client.Main.Core.Client
             }
         }
 
-        /// <summary>
-        /// Stashes the last requested inventory move (fromSlot -> toSlot) until the server confirms or rejects it.
-        /// </summary>
-        private readonly object _playerShopMoveLock = new();
-        private (byte From, byte To)? _pendingPlayerShopMove;
-        private (byte From, byte To, uint Price)? _pendingPlayerShopPrice;
-
         // ─────────────── Daily gameplay state (vault lock, pets, summons, key configuration) ───────────────
 
         /// <summary>
@@ -483,6 +497,7 @@ namespace Client.Main.Core.Client
         /// </summary>
         public (byte Type, byte Level, byte Slot)? PendingEventTicket { get; set; }
 
+#nullable enable annotations
         /// <summary>MiniGameOpeningState (0x91): (mini game type, minutes until opening, participants).</summary>
         public event Action<byte, int, byte>? MiniGameOpeningStateReceived;
         public void RaiseMiniGameOpeningState(byte type, int minutes, byte users) => MiniGameOpeningStateReceived?.Invoke(type, minutes, users);
@@ -490,6 +505,7 @@ namespace Client.Main.Core.Client
         /// <summary>VaultProtectionInformation (0x83) state: 0 unprotected, 1 locked, 10-13 results, 12 unlocked.</summary>
         public byte VaultProtectionState { get; private set; }
         public event Action<byte>? VaultProtectionChanged;
+#nullable restore annotations
 
         public void SetVaultProtectionState(byte state)
         {
@@ -520,9 +536,11 @@ namespace Client.Main.Core.Client
             return true;
         }
 
+#nullable enable annotations
         /// <summary>Key configuration stored on the server (0xF3/0x30), null until received.</summary>
         public KeyConfiguration? ServerKeyConfiguration { get; private set; }
         public event Action<KeyConfiguration>? KeyConfigurationReceived;
+#nullable restore annotations
 
         public void SetServerKeyConfiguration(KeyConfiguration configuration)
         {
@@ -555,68 +573,163 @@ namespace Client.Main.Core.Client
 
         public void NotifyPlayerShopMoveResult(byte fromSlot, byte toSlot, bool success)
             => PlayerShopMoveResult?.Invoke(fromSlot, toSlot, success);
-        public bool IsPlayerShopPricePending
-        {
-            get { lock (_playerShopMoveLock) return _pendingPlayerShopPrice.HasValue; }
-        }
+        public bool IsPlayerShopPricePending => _pendingPlayerShopPrice != null;
 
         public bool TryBeginPlayerShopPrice(byte fromSlot, byte toSlot, uint price)
         {
             lock (_playerShopMoveLock)
             {
                 if (IsPlayerShopOpen || price == 0 || price > int.MaxValue || fromSlot < 12 || fromSlot >= 236 ||
-                    toSlot < 204 || toSlot >= 236 || _pendingPlayerShopPrice.HasValue ||
-                    _pendingPlayerShopMove.HasValue || _pendingMoveFromSlot.HasValue ||
-                    _pendingVaultMoveFrom.HasValue || _pendingChaosMachineMoveFrom.HasValue ||
-                    !_inventoryItems.ContainsKey(fromSlot)) return false;
-                _pendingPlayerShopPrice = (fromSlot, toSlot, price);
+                    toSlot < 204 || toSlot >= 236 || IsStorageMovePending || !_inventoryItems.ContainsKey(fromSlot)) return false;
+                _pendingPlayerShopPrice = new ShopPrice(fromSlot, toSlot, price);
                 return true;
             }
         }
 
         public bool CompletePlayerShopPrice(byte sourceSlot, bool success)
         {
-            (byte From, byte To, uint Price) pending;
+            ShopPrice pending;
             lock (_playerShopMoveLock)
             {
-                if (!_pendingPlayerShopPrice.HasValue || _pendingPlayerShopPrice.Value.From != sourceSlot) return false;
-                pending = _pendingPlayerShopPrice.Value;
+                pending = _pendingPlayerShopPrice;
+                if (pending == null || pending.From != sourceSlot) return false;
                 _pendingPlayerShopPrice = null;
             }
             PlayerShopPriceResult?.Invoke(pending.From, pending.To, pending.Price, success);
             return true;
         }
 
-        public bool IsPlayerShopMovePending
-        {
-            get { lock (_playerShopMoveLock) return _pendingPlayerShopMove.HasValue; }
-        }
+        public bool IsPlayerShopMovePending => _pendingMove?.IsShop == true;
 
         public bool TryBeginPlayerShopMove(byte fromSlot, byte toSlot)
-        {
-            lock (_playerShopMoveLock)
-            {
-                if (IsPlayerShopOpen || _pendingPlayerShopMove.HasValue || _pendingPlayerShopPrice.HasValue || _pendingMoveFromSlot.HasValue ||
-                    _pendingVaultMoveFrom.HasValue || _pendingChaosMachineMoveFrom.HasValue) return false;
-                _pendingPlayerShopMove = (fromSlot, toSlot);
-                return true;
-            }
-        }
+            => fromSlot >= 12 && toSlot >= 12 && (fromSlot >= 204 || toSlot >= 204) &&
+                TryBeginStorageMove(fromSlot >= 204 ? ItemStorageKind.PlayerShop : ItemStorageKind.Inventory, fromSlot,
+                toSlot >= 204 ? ItemStorageKind.PlayerShop : ItemStorageKind.Inventory, toSlot);
 
         public bool TryFinishPlayerShopMove(byte? targetSlot, out byte fromSlot)
         {
             lock (_playerShopMoveLock)
             {
-                if (!_pendingPlayerShopMove.HasValue ||
-                    (targetSlot.HasValue && _pendingPlayerShopMove.Value.To != targetSlot.Value))
+                if (_pendingMove is not { IsShop: true } move || (targetSlot.HasValue && move.To != targetSlot.Value))
                 {
                     fromSlot = 0;
                     return false;
                 }
-                fromSlot = _pendingPlayerShopMove.Value.From;
-                _pendingPlayerShopMove = null;
+                fromSlot = move.From;
+                _pendingMove = null;
                 return true;
             }
+        }
+
+        public bool TryBeginStorageMove(ItemStorageKind source, byte from, ItemStorageKind target, byte to)
+        {
+            lock (_playerShopMoveLock)
+            {
+                if (IsStorageMovePending || !IsStorageSlot(source, from) || !IsStorageSlot(target, to) ||
+                    (source != target && source != ItemStorageKind.Inventory && target != ItemStorageKind.Inventory) ||
+                    !GetMoveStorage(source).ContainsKey(from) ||
+                    (IsPlayerShopOpen && (source == ItemStorageKind.PlayerShop || target == ItemStorageKind.PlayerShop)))
+                    return false;
+
+                _pendingMove = new StorageMove(source, from, target, to);
+                return true;
+            }
+        }
+
+        private static bool IsStorageSlot(ItemStorageKind storage, byte slot) => storage switch
+        {
+            ItemStorageKind.Inventory => slot < 204,
+            ItemStorageKind.PlayerShop => slot is >= 204 and < 236,
+            ItemStorageKind.Vault => slot < 240, // two 8 x 15 grids on an extended account
+            _ => System.Enum.IsDefined(storage) && slot < 32 // trade and crafting share an 8 x 4 grid
+        };
+
+        private ConcurrentDictionary<byte, byte[]> GetMoveStorage(ItemStorageKind storage) => storage switch
+        {
+            ItemStorageKind.Inventory or ItemStorageKind.PlayerShop => _inventoryItems,
+            ItemStorageKind.Vault => _vaultItems,
+            ItemStorageKind.Trade => _myTradeItems,
+            _ => _chaosMachineItems
+        };
+
+        internal bool TryFinishStorageMove(ItemStorageKind? target, byte slot, byte[] data, out StorageMove move,
+            StorageMove expected = null)
+        {
+            bool inventoryChanged = false, equipmentChanged = false;
+            lock (_playerShopMoveLock)
+            {
+                move = _pendingMove;
+                if (move == null || (expected != null && !ReferenceEquals(move, expected))) return false;
+
+                // OpenMU reports a personal shop destination as an absolute inventory slot.
+                if (target.HasValue && (move.To != slot || (move.Target != target.Value &&
+                    !(move.Target == ItemStorageKind.PlayerShop && target.Value == ItemStorageKind.Inventory))))
+                    return false;
+
+                if (target.HasValue)
+                {
+                    // Commit both sides before releasing the request or notifying any view.
+                    var source = GetMoveStorage(move.Source);
+                    var destination = GetMoveStorage(move.Target);
+                    if (!source.TryGetValue(move.From, out var item) ||
+                        (ItemDatabase.TryGetItemGroupAndNumber(item, out var group, out var number) &&
+                         ItemDatabase.TryGetItemGroupAndNumber(data, out var receivedGroup, out var receivedNumber) &&
+                         (group != receivedGroup || number != receivedNumber)))
+                        return false;
+
+                    if (source != destination || move.From != move.To)
+                        source.TryRemove(move.From, out _);
+                    destination[move.To] = data;
+                    if (source == _inventoryItems && _itemExpirations.TryRemove(move.From, out var expiration) &&
+                        destination == _inventoryItems)
+                        _itemExpirations[move.To] = expiration;
+                    if (move.IsMix) _craftingPreview = null;
+                    inventoryChanged = source == _inventoryItems || destination == _inventoryItems;
+                    equipmentChanged = (source == _inventoryItems && move.From < 12) ||
+                                       (destination == _inventoryItems && move.To < 12);
+                }
+                _pendingMove = null;
+            }
+
+            if (equipmentChanged)
+            {
+                RecalculateAttackSpeedsFromEquipment();
+                EquipmentChanged?.Invoke();
+            }
+            if (inventoryChanged || !target.HasValue) InventoryChanged?.Invoke();
+            if (move.Source == ItemStorageKind.Trade || move.Target == ItemStorageKind.Trade) TradeItemsChanged?.Invoke();
+            if (move.Source == ItemStorageKind.Vault || move.Target == ItemStorageKind.Vault) RaiseVaultItemsChanged();
+            if (move.IsMix) RaiseChaosMachineItemsChanged();
+            if (move.IsShop) NotifyPlayerShopMoveResult(move.From, move.To, target.HasValue);
+            return true;
+        }
+
+        private void InvalidateExternalMove(ItemStorageKind storage)
+        {
+            if (_pendingMove?.ExternalStorage != storage) return;
+            _invalidInventory = true;
+            _pendingMove = null;
+        }
+
+        internal void ResetInventoryMoves()
+        {
+            lock (_playerShopMoveLock)
+            {
+                _pendingMove = null;
+                _pendingPlayerShopPrice = null;
+                _invalidInventory = false;
+                _pendingSellSlot = null;
+                _pendingPickedItem = null;
+                PendingPickupRawId = null;
+                _inventoryItems = new();
+                ClearItemExpirations();
+                _shopItems.Clear();
+                _vaultItems.Clear();
+                _chaosMachineItems.Clear();
+                _craftingPreview = null;
+                ClearTradeState();
+            }
+            SetPlayerShopOpen(false);
         }
 
         /// <summary>
@@ -626,75 +739,17 @@ namespace Client.Main.Core.Client
         public void ResetAfterDisconnect()
         {
             IsInGame = false;
-            ClearItemExpirations();
-            lock (_playerShopMoveLock)
-            {
-                _pendingPlayerShopMove = null;
-                _pendingPlayerShopPrice = null;
-            }
-            _pendingMoveFromSlot = null;
-            _pendingMoveToSlot = null;
-            _pendingVaultMoveFrom = null;
-            _pendingVaultMoveTo = null;
-            _pendingChaosMachineMoveFrom = null;
-            _pendingChaosMachineMoveTo = null;
-            PendingPickupRawId = null;
-            SetPlayerShopOpen(false);
+            ResetInventoryMoves();
             PlayerShopTitles.Clear();
             _petInfos.Clear();
             _petInfoRequests.Clear();
             SummonHealthPercent = null;
             ServerKeyConfiguration = null;
-            _craftingPreview = null;
             _logger.LogDebug("Transient session state reset after disconnect.");
         }
 
-        public void StashPendingInventoryMove(byte fromSlot, byte toSlot)
-        {
-            _pendingMoveFromSlot = fromSlot;
-            _pendingMoveToSlot = toSlot;
-            _logger.LogTrace("Stashed pending inventory move: {From} -> {To}", fromSlot, toSlot);
-        }
-
-        /// <summary>
-        /// Tries to consume the stashed inventory move. Returns true if there was one.
-        /// </summary>
-        public bool TryConsumePendingInventoryMove(out byte fromSlot, out byte toSlot)
-        {
-            if (_pendingMoveFromSlot.HasValue && _pendingMoveToSlot.HasValue)
-            {
-                fromSlot = _pendingMoveFromSlot.Value;
-                toSlot = _pendingMoveToSlot.Value;
-                _pendingMoveFromSlot = null;
-                _pendingMoveToSlot = null;
-                _logger.LogTrace("Consumed pending inventory move: {From} -> {To}", fromSlot, toSlot);
-                return true;
-            }
-
-            fromSlot = 0;
-            toSlot = 0;
-            return false;
-        }
-
-        /// <summary>
-        /// Returns true if a pending inventory move matches the provided slots.
-        /// </summary>
-        public bool IsInventoryMovePending(byte fromSlot, byte toSlot)
-            => _pendingMoveFromSlot.HasValue && _pendingMoveToSlot.HasValue &&
-               _pendingMoveFromSlot.Value == fromSlot && _pendingMoveToSlot.Value == toSlot;
-
-        /// <summary>
-        /// Clears any pending inventory move state. Useful when reopening UI to remove stale hides.
-        /// </summary>
-        public void ClearPendingInventoryMove()
-        {
-            if (_pendingMoveFromSlot.HasValue || _pendingMoveToSlot.HasValue)
-            {
-                _pendingMoveFromSlot = null;
-                _pendingMoveToSlot = null;
-                _logger.LogTrace("Cleared pending inventory move state.");
-            }
-        }
+        public bool StashPendingInventoryMove(byte fromSlot, byte toSlot)
+            => TryBeginStorageMove(ItemStorageKind.Inventory, fromSlot, ItemStorageKind.Inventory, toSlot);
 
         /// <summary>
         /// Triggers the InventoryChanged event without modifying items.
@@ -741,78 +796,24 @@ namespace Client.Main.Core.Client
         }
 
         /// <summary>
-        /// Stashes a pending vault move (from->to). 'to' may be 0xFF when moving out to inventory.
-        /// </summary>
-        public void StashPendingVaultMove(byte fromSlot, byte toSlot)
-        {
-            _pendingVaultMoveFrom = fromSlot;
-            _pendingVaultMoveTo = toSlot;
-            _logger.LogTrace("Stashed pending vault move: {From} -> {To}", fromSlot, toSlot);
-        }
-
-        public bool TryConsumePendingVaultMove(out byte fromSlot, out byte toSlot)
-        {
-            if (_pendingVaultMoveFrom.HasValue)
-            {
-                fromSlot = _pendingVaultMoveFrom.Value;
-                toSlot = _pendingVaultMoveTo ?? (byte)0xFF;
-                _pendingVaultMoveFrom = null;
-                _pendingVaultMoveTo = null;
-                _logger.LogTrace("Consumed pending vault move: {From} -> {To}", fromSlot, toSlot);
-                return true;
-            }
-            fromSlot = 0; toSlot = 0xFF;
-            return false;
-        }
-
-        /// <summary>
-        /// Returns true if a pending vault move matches the provided slots.
-        /// </summary>
-        public bool IsVaultMovePending(byte fromSlot, byte toSlot)
-            => _pendingVaultMoveFrom.HasValue &&
-               _pendingVaultMoveFrom.Value == fromSlot &&
-               ((_pendingVaultMoveTo.HasValue ? _pendingVaultMoveTo.Value : (byte)0xFF) == toSlot);
-
-        /// <summary>
-        /// Stashes a pending chaos machine move (from-&gt;to). 'to' may be 0xFF when moving out to inventory.
-        /// </summary>
-        public void StashPendingChaosMachineMove(byte fromSlot, byte toSlot)
-        {
-            _pendingChaosMachineMoveFrom = fromSlot;
-            _pendingChaosMachineMoveTo = toSlot;
-            _logger.LogTrace("Stashed pending chaos machine move: {From} -> {To}", fromSlot, toSlot);
-        }
-
-        public bool TryConsumePendingChaosMachineMove(out byte fromSlot, out byte toSlot)
-        {
-            if (_pendingChaosMachineMoveFrom.HasValue)
-            {
-                fromSlot = _pendingChaosMachineMoveFrom.Value;
-                toSlot = _pendingChaosMachineMoveTo ?? (byte)0xFF;
-                _pendingChaosMachineMoveFrom = null;
-                _pendingChaosMachineMoveTo = null;
-                _logger.LogTrace("Consumed pending chaos machine move: {From} -> {To}", fromSlot, toSlot);
-                return true;
-            }
-
-            fromSlot = 0;
-            toSlot = 0xFF;
-            return false;
-        }
-
-        public bool IsChaosMachineMovePending(byte fromSlot, byte toSlot)
-            => _pendingChaosMachineMoveFrom.HasValue &&
-               _pendingChaosMachineMoveFrom.Value == fromSlot &&
-               ((_pendingChaosMachineMoveTo.HasValue ? _pendingChaosMachineMoveTo.Value : (byte)0xFF) == toSlot);
-
-        /// <summary>
         /// Clears the current NPC shop items and notifies listeners.
         /// </summary>
         public void ClearShopItems()
         {
-            _shopItems.Clear();
+            lock (_playerShopMoveLock)
+                _shopItems.Clear();
             ShopItemsChanged?.Invoke();
             _logger.LogTrace("ShopItemsChanged raised after ClearShopItems.");
+        }
+
+        internal void ReplaceShopItems(IReadOnlyList<(byte Slot, byte[] Data)> items)
+        {
+            lock (_playerShopMoveLock)
+            {
+                _shopItems.Clear();
+                foreach (var (slot, data) in items) _shopItems[slot] = data;
+            }
+            RaiseShopItemsChanged();
         }
 
         /// <summary>
@@ -820,7 +821,8 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void AddOrUpdateShopItem(byte slot, byte[] itemData)
         {
-            _shopItems[slot] = itemData;
+            lock (_playerShopMoveLock)
+                _shopItems[slot] = itemData;
         }
 
         /// <summary>
@@ -837,7 +839,8 @@ namespace Client.Main.Core.Client
         /// </summary>
         public IReadOnlyDictionary<byte, byte[]> GetShopItems()
         {
-            return new ReadOnlyDictionary<byte, byte[]>(_shopItems.ToDictionary(k => k.Key, v => v.Value));
+            lock (_playerShopMoveLock)
+                return new ReadOnlyDictionary<byte, byte[]>(_shopItems.ToDictionary(k => k.Key, v => v.Value));
         }
 
         /// <summary>
@@ -845,19 +848,37 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void ClearVaultItems()
         {
-            _vaultItems.Clear();
+            lock (_playerShopMoveLock)
+            {
+                InvalidateExternalMove(ItemStorageKind.Vault);
+                _vaultItems.Clear();
+            }
             VaultItemsChanged?.Invoke();
             _logger.LogTrace("VaultItemsChanged raised after ClearVaultItems.");
         }
 
+        internal bool ReplaceVaultItems(IReadOnlyList<(byte Slot, byte[] Data)> items)
+        {
+            lock (_playerShopMoveLock)
+            {
+                if (_pendingMove?.ExternalStorage == ItemStorageKind.Vault) return false;
+                _vaultItems.Clear();
+                foreach (var (slot, data) in items) _vaultItems[slot] = data;
+            }
+            RaiseVaultItemsChanged();
+            return true;
+        }
+
         public void AddOrUpdateVaultItem(byte slot, byte[] itemData)
         {
-            _vaultItems[slot] = itemData;
+            lock (_playerShopMoveLock)
+                _vaultItems[slot] = itemData;
         }
 
         public void RemoveVaultItem(byte slot)
         {
-            _vaultItems.TryRemove(slot, out _);
+            lock (_playerShopMoveLock)
+                _vaultItems.TryRemove(slot, out _);
         }
 
         public void RaiseVaultItemsChanged()
@@ -868,7 +889,8 @@ namespace Client.Main.Core.Client
 
         public IReadOnlyDictionary<byte, byte[]> GetVaultItems()
         {
-            return new ReadOnlyDictionary<byte, byte[]>(_vaultItems.ToDictionary(k => k.Key, v => v.Value));
+            lock (_playerShopMoveLock)
+                return new ReadOnlyDictionary<byte, byte[]>(_vaultItems.ToDictionary(k => k.Key, v => v.Value));
         }
 
         /// <summary>
@@ -876,22 +898,46 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void ClearChaosMachineItems()
         {
-            _craftingPreview = null;
-            _chaosMachineItems.Clear();
+            lock (_playerShopMoveLock)
+            {
+                if (_pendingMove is { IsMix: true } move)
+                    InvalidateExternalMove(move.ExternalStorage);
+                _craftingPreview = null;
+                _chaosMachineItems.Clear();
+            }
             ChaosMachineItemsChanged?.Invoke();
             _logger.LogTrace("ChaosMachineItemsChanged raised after ClearChaosMachineItems.");
         }
 
+        internal bool ReplaceChaosMachineItems(IReadOnlyList<(byte Slot, byte[] Data)> items)
+        {
+            lock (_playerShopMoveLock)
+            {
+                if (_pendingMove?.IsMix == true) return false;
+                _craftingPreview = null;
+                _chaosMachineItems.Clear();
+                foreach (var (slot, data) in items) _chaosMachineItems[slot] = data;
+            }
+            RaiseChaosMachineItemsChanged();
+            return true;
+        }
+
         public void AddOrUpdateChaosMachineItem(byte slot, byte[] itemData)
         {
-            _craftingPreview = null;
-            _chaosMachineItems[slot] = itemData;
+            lock (_playerShopMoveLock)
+            {
+                _craftingPreview = null;
+                _chaosMachineItems[slot] = itemData;
+            }
         }
 
         public void RemoveChaosMachineItem(byte slot)
         {
-            _craftingPreview = null;
-            _chaosMachineItems.TryRemove(slot, out _);
+            lock (_playerShopMoveLock)
+            {
+                _craftingPreview = null;
+                _chaosMachineItems.TryRemove(slot, out _);
+            }
         }
 
         public void UpdateCraftingPreview(byte mixType, byte successRate, uint price)
@@ -908,7 +954,8 @@ namespace Client.Main.Core.Client
 
         public IReadOnlyDictionary<byte, byte[]> GetChaosMachineItems()
         {
-            return new ReadOnlyDictionary<byte, byte[]>(_chaosMachineItems.ToDictionary(k => k.Key, v => v.Value));
+            lock (_playerShopMoveLock)
+                return new ReadOnlyDictionary<byte, byte[]>(_chaosMachineItems.ToDictionary(k => k.Key, v => v.Value));
         }
 
         /// <summary>
@@ -943,6 +990,17 @@ namespace Client.Main.Core.Client
 
         public void EndTrade(TradeFinished.TradeResult result)
         {
+            lock (_playerShopMoveLock)
+            {
+                InvalidateExternalMove(ItemStorageKind.Trade);
+                ClearTradeState();
+            }
+            _logger.LogInformation("Trade ended with result: {Result}", result);
+            TradeFinished?.Invoke(result);
+        }
+
+        private void ClearTradeState()
+        {
             _isTradeActive = false;
             _tradePartnerId = 0;
             _tradePartnerName = string.Empty;
@@ -954,8 +1012,6 @@ namespace Client.Main.Core.Client
             _myTradeMoney = 0;
             _myButtonState = MUnique.OpenMU.Network.Packets.ServerToClient.TradeButtonStateChanged.TradeButtonState.Unchecked;
             _partnerButtonState = MUnique.OpenMU.Network.Packets.ServerToClient.TradeButtonStateChanged.TradeButtonState.Unchecked;
-            _logger.LogInformation("Trade ended with result: {Result}", result);
-            TradeFinished?.Invoke(result);
         }
 
         public void AddOrUpdatePartnerTradeItem(byte slot, byte[] itemData)
@@ -972,13 +1028,15 @@ namespace Client.Main.Core.Client
 
         public void AddOrUpdateMyTradeItem(byte slot, byte[] itemData)
         {
-            _myTradeItems[slot] = itemData;
+            lock (_playerShopMoveLock)
+                _myTradeItems[slot] = itemData;
             TradeItemsChanged?.Invoke();
         }
 
         public void RemoveMyTradeItem(byte slot)
         {
-            _myTradeItems.TryRemove(slot, out _);
+            lock (_playerShopMoveLock)
+                _myTradeItems.TryRemove(slot, out _);
             TradeItemsChanged?.Invoke();
         }
 
@@ -1013,7 +1071,8 @@ namespace Client.Main.Core.Client
 
         public IReadOnlyDictionary<byte, byte[]> GetMyTradeItems()
         {
-            return new ReadOnlyDictionary<byte, byte[]>(_myTradeItems.ToDictionary(k => k.Key, v => v.Value));
+            lock (_playerShopMoveLock)
+                return new ReadOnlyDictionary<byte, byte[]>(_myTradeItems.ToDictionary(k => k.Key, v => v.Value));
         }
 
         /// <summary>
@@ -1688,16 +1747,62 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void ClearInventory()
         {
+            TryReplaceInventory(new ConcurrentDictionary<byte, byte[]>(), clear: true);
+        }
+
+        internal bool TryReplaceInventory(ConcurrentDictionary<byte, byte[]> items, bool clear = false)
+        {
+            bool equipmentChanged = false;
+            bool shopMoveConfirmed = false;
+            StorageMove pending;
+            ShopPrice price;
             lock (_playerShopMoveLock)
             {
-                _pendingPlayerShopMove = null;
+                pending = clear ? null : _pendingMove;
+                // F3/10 does not describe the partner offer, vault or crafting box. An
+                // unsolicited list can also predate an unacknowledged inventory move.
+                if (pending != null && (pending.IsExternal || !InventoryRefreshRequired))
+                {
+                    _invalidInventory = true;
+                    return false;
+                }
+
+                for (byte slot = 0; slot < 12; slot++)
+                {
+                    _inventoryItems.TryGetValue(slot, out var before);
+                    items.TryGetValue(slot, out var after);
+                    if (!before.AsSpan().SequenceEqual(after))
+                    {
+                        equipmentChanged = true;
+                        break;
+                    }
+                }
+
+                // A full inventory contains no prices or shop open/close result.
+                if (pending?.IsShop == true && !items.ContainsKey(pending.From) &&
+                    _inventoryItems.TryGetValue(pending.From, out var original) &&
+                    items.TryGetValue(pending.To, out var destination))
+                    shopMoveConfirmed = original.AsSpan().SequenceEqual(destination);
+
+                price = clear ? null : _pendingPlayerShopPrice;
                 _pendingPlayerShopPrice = null;
+                _inventoryItems = items;
+                ClearItemExpirations();
+                _pendingMove = null;
+                _invalidInventory = false;
             }
-            SetPlayerShopOpen(false);
-            _inventoryItems.Clear();
-            ClearItemExpirations();
+            if (clear) SetPlayerShopOpen(false);
+            if (equipmentChanged)
+            {
+                RecalculateAttackSpeedsFromEquipment();
+                EquipmentChanged?.Invoke();
+            }
             InventoryChanged?.Invoke();
-            _logger.LogDebug("Inventory cleared.");
+            if (price != null)
+                PlayerShopPriceResult?.Invoke(price.From, price.To, price.Price, false);
+            if (pending?.IsShop == true)
+                NotifyPlayerShopMoveResult(pending.From, pending.To, shopMoveConfirmed);
+            return true;
         }
 
         /// <summary>
@@ -1705,7 +1810,8 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void AddOrUpdateInventoryItem(byte slot, byte[] itemData)
         {
-            _inventoryItems[slot] = itemData;
+            lock (_playerShopMoveLock)
+                _inventoryItems[slot] = itemData;
             InventoryChanged?.Invoke();
             if (slot < 12) // equipment slots 0..11
             {
@@ -1718,8 +1824,8 @@ namespace Client.Main.Core.Client
                     RecalculateAttackSpeedsFromEquipment();
                 }
             }
-            string itemName = ItemDatabase.GetItemName(itemData) ?? "Unknown Item";
-            _logger.LogDebug("Inventory item added/updated at slot {Slot}: {ItemName}", slot, itemName);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Inventory item added/updated at slot {Slot}: {ItemName}", slot, ItemDatabase.GetItemName(itemData) ?? "Unknown Item");
         }
 
         /// <summary>
@@ -1727,8 +1833,12 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void RemoveInventoryItem(byte slot)
         {
-            bool removed = _inventoryItems.TryRemove(slot, out _);
-            _itemExpirations.TryRemove(slot, out _);
+            bool removed;
+            lock (_playerShopMoveLock)
+            {
+                removed = _inventoryItems.TryRemove(slot, out _);
+                _itemExpirations.TryRemove(slot, out _);
+            }
             if (removed)
             {
                 InventoryChanged?.Invoke();
@@ -1867,6 +1977,20 @@ namespace Client.Main.Core.Client
             }
         }
 
+        /// <summary>Looks up a helper skill without sorting the skill list, including equipped Dark Raven commands.</summary>
+        public SkillEntryState FindSkill(int skillId)
+        {
+            if (skillId <= 0 || skillId > ushort.MaxValue)
+                return null;
+
+            if (_skillList.TryGetValue((ushort)skillId, out var skill))
+                return skill;
+
+            return _darkRavenEquipped && skillId is >= 120 and <= 123
+                ? new SkillEntryState { SkillId = (ushort)skillId, SkillLevel = 1 }
+                : null;
+        }
+
         /// <summary>
         /// Gets all skills in the skill list as an enumerable collection, ordered by skill ID.
         /// </summary>
@@ -1910,6 +2034,7 @@ namespace Client.Main.Core.Client
         public void ActivateBuff(byte effectId, ushort playerId)
             => ActivateBuff(effectId, playerId, null, null);
 
+#nullable enable annotations
         /// <summary>
         /// Adds or activates a buff/effect with a server-provided duration (e.g. item effects, 0x2D / 0x29)
         /// and an optional display name for effects unknown to the buff registry.
@@ -1940,6 +2065,7 @@ namespace Client.Main.Core.Client
             ActiveBuffsChanged?.Invoke();
             _logger.LogDebug("Buff activated. Effect ID: {EffectId}, Player ID: {PlayerId} (masked {MaskedId})", effectId, playerId, maskedId);
         }
+#nullable restore annotations
 
         /// <summary>
         /// Removes/deactivates a buff/effect.
@@ -2130,8 +2256,8 @@ namespace Client.Main.Core.Client
         /// </summary>
         public IReadOnlyDictionary<byte, byte[]> GetInventoryItems()
         {
-            // Return a copy or read-only view for thread safety
-            return new ReadOnlyDictionary<byte, byte[]>(_inventoryItems.ToDictionary(kv => kv.Key, kv => kv.Value));
+            lock (_playerShopMoveLock)
+                return new ReadOnlyDictionary<byte, byte[]>(_inventoryItems.ToDictionary(kv => kv.Key, kv => kv.Value));
         }
 
         /// <summary>

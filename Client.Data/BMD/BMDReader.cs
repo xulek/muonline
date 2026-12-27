@@ -1,4 +1,5 @@
 ﻿using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Client.Data.BMD
@@ -100,6 +101,24 @@ namespace Client.Data.BMD
             return meshes;
         }
 
+        private static Vector3[] ReadVectors(BinaryReader br, int count)
+        {
+            // BMD stores consecutive little-endian X, Y, Z floats without padding.
+            var vectors = new Vector3[count];
+            var bytes = MemoryMarshal.AsBytes(vectors.AsSpan());
+            if (BitConverter.IsLittleEndian && bytes.Length == count * 3 * sizeof(float))
+            {
+                br.BaseStream.ReadExactly(bytes);
+            }
+            else
+            {
+                for (int i = 0; i < count; i++)
+                    vectors[i] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
+            }
+
+            return vectors;
+        }
+
         private BMDTextureAction[] ReadActions(BinaryReader br, int actionCount)
         {
             var actions = new BMDTextureAction[actionCount];
@@ -114,7 +133,7 @@ namespace Client.Data.BMD
 
                 if (actions[i].LockPositions)
                 {
-                    actions[i].Positions = br.ReadStructArray<Vector3>(actions[i].NumAnimationKeys);
+                    actions[i].Positions = ReadVectors(br, actions[i].NumAnimationKeys);
                 }
             }
 
@@ -144,8 +163,8 @@ namespace Client.Data.BMD
                     {
                         var matrix = new BMDBoneMatrix
                         {
-                            Position = br.ReadStructArray<Vector3>(actions[m].NumAnimationKeys),
-                            Rotation = br.ReadStructArray<Vector3>(actions[m].NumAnimationKeys),
+                            Position = ReadVectors(br, actions[m].NumAnimationKeys),
+                            Rotation = ReadVectors(br, actions[m].NumAnimationKeys),
                             Quaternion = new Quaternion[actions[m].NumAnimationKeys]
                         };
 

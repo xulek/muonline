@@ -219,7 +219,9 @@ namespace Client.Main.Controls
 
         /// <summary>False for worlds that apply their own scene grade (menu scenes).</summary>
         protected virtual bool UsesWorldGlow => true;
-        internal bool WorldGlowEnabled => UsesWorldGlow && Constants.ENABLE_WORLD_BLOOM && Graphics.SceneBloom.IsAvailable;
+        private static float CinematicStrength => Constants.ENABLE_CINEMATIC ? Constants.CINEMATIC_STRENGTH : 0f;
+        internal bool WorldGlowEnabled => UsesWorldGlow && (Constants.ENABLE_WORLD_BLOOM || CinematicStrength > 0f) &&
+                                          Graphics.SceneBloom.IsAvailable;
 
         /// <summary>Glow and grade used for this world (gameplay preset; worlds may tune it in <see cref="ConfigureWorldGlow"/>).</summary>
         internal Graphics.SceneBloom WorldGlow
@@ -232,7 +234,6 @@ namespace Client.Main.Controls
                     {
                         Threshold = 0.72f,
                         Knee = 0.3f,
-                        Intensity = 0.55f,
                         Sharpen = 0.25f,
                     };
                     ApplyWorldGrade(_worldGlow);
@@ -274,11 +275,13 @@ namespace Client.Main.Controls
 
         private Graphics.ScreenSpaceAO _ssao;
 
-        /// <summary>Depth pre-pass + occlusion before the glow target is bound (applied in the glow's combine pass).</summary>
-        private void PrepareAmbientOcclusion(Graphics.SceneBloom glow)
+        /// <summary>Focus and occlusion share the same camera depth before the glow target is bound.</summary>
+        private void PrepareSceneDepth(Graphics.SceneBloom glow)
         {
             glow.AmbientOcclusion = null;
-            if (!Constants.ENABLE_SSAO || Constants.SSAO_STRENGTH <= 0f)
+            glow.CameraDepth = null;
+            bool occlusion = Constants.ENABLE_SSAO && Constants.SSAO_STRENGTH > 0f;
+            if (!occlusion && glow.CinematicStrength <= 0f)
                 return;
 
             int width, height;
@@ -297,15 +300,24 @@ namespace Client.Main.Controls
             _ssao ??= new Graphics.ScreenSpaceAO();
             try
             {
-                if (_ssao.Render(this, width, height))
+                if (_ssao.Render(this, width, height, occlusion))
                 {
                     glow.AmbientOcclusion = _ssao.Texture;
                     glow.AmbientOcclusionStrength = _ssao.EffectiveStrength;
+                    if (glow.CinematicStrength > 0f)
+                    {
+                        // Measure defocus in half-frame heights at the hero, so zooming keeps the subject sharp.
+                        var camera = Camera.Instance;
+                        float focus = Vector3.Distance(camera.Position, camera.Target);
+                        float halfHeight = MathF.Max(320f, focus / camera.Projection.M22);
+                        glow.CameraDepth = _ssao.Depth;
+                        glow.DepthFocus = new Vector2(_ssao.DepthRange, -focus) / halfHeight;
+                    }
                 }
             }
             catch (Exception ex)
             {
-                RecordRenderFailure(null, "Draw.Ssao", ex);
+                RecordRenderFailure(null, occlusion ? "Draw.Ssao" : "Draw.SceneDepth", ex);
                 RestoreSafeWorldRenderState();
             }
         }
@@ -319,8 +331,10 @@ namespace Client.Main.Controls
                 return;
 
             var glow = WorldGlow;
+            glow.CinematicStrength = CinematicStrength;
+            glow.Intensity = Constants.ENABLE_WORLD_BLOOM ? 0.55f : 0f;
             ApplyWorldGrade(glow);
-            PrepareAmbientOcclusion(glow);
+            PrepareSceneDepth(glow);
             _worldGlowActive = glow.Begin(GraphicsDevice, SceneClearColor, Constants.MSAA_SAMPLES);
         }
 
@@ -346,6 +360,8 @@ namespace Client.Main.Controls
         private bool _visibleObjectsNeedCompaction;
         private readonly HashSet<WorldObject> _positionDirtyObjects = [];
         private readonly HashSet<WorldObject> _spatialDirtyObjects = [];
+        private readonly ConcurrentQueue<WorldObject> _pendingObjectChanges = new();
+        private readonly HashSet<WorldObject> _indexedRoots = [];
         private WorldObject[] _dirtyVisibilityScratch = Array.Empty<WorldObject>();
         private byte[] _visibilityResultScratch = Array.Empty<byte>();
         private byte[] _dirtyVisibilityResultScratch = Array.Empty<byte>();
@@ -384,7 +400,7 @@ namespace Client.Main.Controls
         private readonly Dictionary<WorldObject, int> _spatialObjectSectors = [];
         private readonly List<WorldObject> _spatialCandidates = [];
 
-        public Dictionary<ushort, WalkerObject> WalkerObjectsById { get; } = [];
+        public ConcurrentDictionary<ushort, WalkerObject> WalkerObjectsById { get; } = new();
 
         private ILogger _logger = ModelObject.AppLoggerFactory?.CreateLogger<WorldControl>();
 
@@ -477,6 +493,13 @@ namespace Client.Main.Controls
         {
             if (sender is WorldObject obj)
             {
+                if (!MuGame.IsMainThread)
+                {
+                    if (obj.Status == GameControlStatus.Ready)
+                        _pendingObjectChanges.Enqueue(obj);
+                    return;
+                }
+
                 // Position can change several times while a modular actor updates its root,
                 // equipment and helper transforms. Defer spatial-bucket maintenance so each
                 // root is re-registered at most once before the next culling/query phase.
@@ -496,8 +519,13 @@ namespace Client.Main.Controls
             // Rotation, scale and recomputed local bounds change what the frustum test sees without moving the
             // object; re-test it in the next culling pass. Bounds can be computed while content loads on a worker
             // thread: that case is covered by the Ready status change, the culling sets are main-thread only.
-            if (sender is WorldObject obj && MuGame.IsMainThread)
+            if (sender is not WorldObject obj)
+                return;
+
+            if (MuGame.IsMainThread)
                 _positionDirtyObjects.Add(obj);
+            else if (obj.Status == GameControlStatus.Ready)
+                _pendingObjectChanges.Enqueue(obj);
         }
 
         private int _worldGeometryVersion;
@@ -524,23 +552,73 @@ namespace Client.Main.Controls
 
         private void Object_StatusChanged(object sender, EventArgs e)
         {
-            if (sender is not WorldObject obj)
+            if (sender is WorldObject obj)
+                OnWorldObjectStatusChanged(obj);
+        }
+
+        public void OnWorldObjectStatusChanged(WorldObject obj)
+        {
+            if (obj == null || obj.Status == GameControlStatus.Initializing)
                 return;
 
-            if (obj.Status == GameControlStatus.Ready)
+            // A load may finish on a worker. Also defer removal until the setter
+            // and any in-progress iteration of the scene have returned.
+            if (!MuGame.IsMainThread || obj.Status is GameControlStatus.Error or GameControlStatus.Disposed)
             {
-                _positionDirtyObjects.Add(obj);
-                _spatialDirtyObjects.Add(obj);
-                MarkWorldGeometryChanged();
+                _pendingObjectChanges.Enqueue(obj);
                 return;
             }
 
-            if (obj.Status == GameControlStatus.Disposed || obj.Status == GameControlStatus.Error)
+            ApplyObjectChange(obj);
+        }
+
+        private void FlushPendingObjectChanges()
+        {
+            while (_pendingObjectChanges.TryDequeue(out var obj))
+                ApplyObjectChange(obj);
+        }
+
+        private void ApplyObjectChange(WorldObject obj)
+        {
+            // A worker can add a secondary effect during Load, or remove it again
+            // before the next update. Reconcile against current membership once.
+            if (!Objects.Contains(obj))
             {
-                RemoveVisibleObject(obj);
-                _positionDirtyObjects.Remove(obj);
-                _spatialDirtyObjects.Remove(obj);
-                UnregisterSpatialObject(obj);
+                if (_indexedRoots.Contains(obj) || _spatialObjectSectors.ContainsKey(obj))
+                    UnregisterObject(obj);
+                return;
+            }
+
+            // Dispose clears World, but a root disposed directly can still be registered.
+            if (obj.Status == GameControlStatus.Disposed)
+            {
+                if (obj.World == null || ReferenceEquals(obj.World, this))
+                    Objects.Remove(obj);
+                return;
+            }
+
+            if (obj.Parent != null || !ReferenceEquals(obj.World, this))
+                return;
+
+            if (obj.Status == GameControlStatus.Error)
+            {
+                // Manual Load calls do not have a queued initializer to clean up on failure.
+                if (!_initializationHiddenStates.ContainsKey(obj))
+                    RemoveFailedObject(obj);
+                return;
+            }
+
+            if (!_indexedRoots.Contains(obj))
+                RegisterObject(obj);
+
+            if (obj.Status == GameControlStatus.NonInitialized)
+                EnqueueObjectInitialization(obj);
+            else if (obj.Status == GameControlStatus.Ready)
+            {
+                if (obj.Hidden)
+                    RemoveVisibleObject(obj);
+                _positionDirtyObjects.Add(obj);
+                _spatialDirtyObjects.Add(obj);
                 MarkWorldGeometryChanged();
             }
         }
@@ -568,7 +646,7 @@ namespace Client.Main.Controls
                 aspectRatio: viewportAspectRatio);
             bool cameraFileLoaded = false;
 
-            var capPath = Path.Combine(dataPath, worldFolder, "Camera_Angle_Position.bmd");
+            var capPath = Utils.GetActualPath(Path.Combine(dataPath, worldFolder, "Camera_Angle_Position.bmd"));
             if (File.Exists(capPath))
             {
                 var capReader = new CAPReader();
@@ -585,14 +663,22 @@ namespace Client.Main.Controls
             if (DeferCameraActivation)
                 _deferredCameraState = cameraState;
             else if (cameraFileLoaded)
+            {
+                if (!MuGame.IsMainThread && MuGame.Instance != null && MuGame.FrameIndex > 0)
+                    await MuGame.YieldToNextFrameAsync("World.ApplyCamera");
+                if (Status == GameControlStatus.Disposed)
+                    return;
                 Camera.Instance.ApplyState(cameraState);
+            }
 
             // Load terrain OBJ
-            var objPath = Path.Combine(dataPath, worldFolder, $"EncTerrain{WorldIndex}.obj");
+            var objPath = Utils.GetActualPath(Path.Combine(dataPath, worldFolder, $"EncTerrain{WorldIndex}.obj"));
             if (File.Exists(objPath))
             {
                 var reader = new OBJReader();
                 OBJ obj = await reader.Load(objPath);
+                if (Status == GameControlStatus.Disposed)
+                    return;
                 foreach (var mapObj in obj.Objects)
                 {
                     var instance = WorldObjectFactory.CreateMapTileObject(this, mapObj);
@@ -602,6 +688,8 @@ namespace Client.Main.Controls
 
             // tasks.Add(Container.Load());
             await Task.WhenAll(tasks);
+            if (Status == GameControlStatus.Disposed)
+                return;
 
             // Maps without their own audio fall back to the per-map defaults. Worlds without
             // WorldInfo (login, character select) keep MapId 0 and must not pick up Lorencia's.
@@ -687,6 +775,8 @@ namespace Client.Main.Controls
             Graphics.WorldFog.DistanceColor = ClearColor.ToVector3();
 
             long worldBaseStarted = UpdatePassProfiler.Start();
+            // Expire lights before the terrain samples them, even if no effect calls Set this frame.
+            EffectLights.SyncFrame();
             base.Update(time);
             UpdatePassProfiler.AddWorldBase(worldBaseStarted);
 
@@ -698,6 +788,7 @@ namespace Client.Main.Controls
             LastCullWasRebuild = false;
 
             long initializationStarted = UpdatePassProfiler.Start();
+            FlushPendingObjectChanges();
             if (_objectsToInitialize.Count > 0)
             {
                 int availableSlots = Math.Max(0, MaxConcurrentObjectInitializations - Volatile.Read(ref _activeObjectInitializations));
@@ -729,6 +820,19 @@ namespace Client.Main.Controls
             if (_positionDirtyObjects.Count > 0 && !_dirtyVisibleObjects)
             {
                 RefreshDirtyVisibleObjects();
+            }
+
+            // Both paths use the same visibility snapshot. A walker entering the
+            // frustum here becomes visible during the recull after both steps.
+            if (this is WalkableWorldControl walkable)
+            {
+                for (int i = _walkers.Count - 1; i >= 0; i--)
+                {
+                    var walker = _walkers[i];
+                    if (walker != walkable.Walker && walker.Visible &&
+                        ReferenceEquals(walker.World, this) && !_visibleObjectIndices.ContainsKey(walker))
+                        walker.UpdateOutsideView(time);
+                }
             }
 
             UpdateVisibleObjects(time);
@@ -766,6 +870,14 @@ namespace Client.Main.Controls
             if (Status != GameControlStatus.Ready)
                 return;
 
+            if (!MuGame.IsMainThread && MuGame.Instance != null && MuGame.FrameIndex > 0)
+            {
+                MuGame.ScheduleOnMainThread(PrepareInitialVisibilitySnapshot, MainThreadDispatcher.WorkPriority.High);
+                return;
+            }
+
+            FlushPendingObjectChanges();
+            FlushSpatialUpdates();
             var camera = Camera.Instance;
             RebuildVisibleObjects();
             _dirtyVisibleObjects = false;
@@ -817,6 +929,12 @@ namespace Client.Main.Controls
 
         internal async Task PrepareInitialRenderResourcesAsync(string phaseName)
         {
+            if (!MuGame.IsMainThread && MuGame.Instance != null && MuGame.FrameIndex > 0)
+                await MuGame.YieldToNextFrameAsync($"{phaseName}.Visibility");
+
+            if (Status == GameControlStatus.Disposed)
+                return;
+
             PrepareInitialVisibilitySnapshot();
             if (Terrain != null)
             {
@@ -824,6 +942,8 @@ namespace Client.Main.Controls
                 await MuGame.YieldToNextFrameAsync(
                     $"{phaseName}.Models",
                     MainThreadDispatcher.WorkPriority.High);
+                if (Status == GameControlStatus.Disposed)
+                    return;
             }
 
             long sliceStarted = Stopwatch.GetTimestamp();
@@ -864,6 +984,8 @@ namespace Client.Main.Controls
                 await MuGame.YieldToNextFrameAsync(
                     $"{phaseName}.{preparedTotal}",
                     MainThreadDispatcher.WorkPriority.High);
+                if (Status == GameControlStatus.Disposed)
+                    return;
                 sliceStarted = Stopwatch.GetTimestamp();
             }
         }
@@ -901,10 +1023,8 @@ namespace Client.Main.Controls
 
         private void EnqueueObjectInitialization(WorldObject obj)
         {
-            // Status changes are also raised by child models and by roots which are assigned
-            // a World before they are published in World.Objects. Only registered root objects
-            // may use the world's asynchronous initialization pipeline; otherwise PlayerObject
-            // body parts and character-selection actors can be loaded twice concurrently.
+            // Only registered roots may use this pipeline. Equipment and manually
+            // preloaded selection actors must not be loaded twice concurrently.
             if (!IsRegisteredRootObject(obj) || obj.Status != GameControlStatus.NonInitialized)
                 return;
 
@@ -926,9 +1046,6 @@ namespace Client.Main.Controls
             try
             {
                 await obj.Load().ConfigureAwait(false);
-                if (obj is ModelObject model)
-                    await model.PrepareGpuTexturesForFirstFrameAsync().ConfigureAwait(false);
-
                 if (obj.Status != GameControlStatus.Ready)
                 {
                     // WorldObject.Load() reports content failures through Status=Error and does
@@ -945,16 +1062,24 @@ namespace Client.Main.Controls
                     return;
                 }
 
+                if (obj is ModelObject model)
+                    await model.PrepareGpuTexturesForFirstFrameAsync().ConfigureAwait(false);
+
                 var publishCompletion = new TaskCompletionSource<bool>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 MuGame.ScheduleOnMainThread(() =>
                 {
                     try
                     {
-                        if (!ReferenceEquals(obj.World, this) ||
-                            obj.Status == GameControlStatus.Disposed ||
-                            !Objects.Contains(obj))
+                        if (!IsRegisteredRootObject(obj) || !_initializationHiddenStates.ContainsKey(obj))
                         {
+                            publishCompletion.TrySetResult(false);
+                            return;
+                        }
+
+                        if (obj.Status != GameControlStatus.Ready)
+                        {
+                            RemoveFailedObject(obj);
                             publishCompletion.TrySetResult(false);
                             return;
                         }
@@ -1003,18 +1128,20 @@ namespace Client.Main.Controls
 
         private void ScheduleFailedObjectRemoval(WorldObject obj)
         {
+            var failedStatus = obj.Status;
             MuGame.ScheduleOnMainThread(() =>
             {
-                _initializationHiddenStates.TryRemove(obj, out _);
-                _queuedForInitialization.Remove(obj);
-
-                if (ReferenceEquals(obj.World, this) && Objects.Contains(obj))
-                    RemoveObject(obj);
-
-                if (obj.Status != GameControlStatus.Disposed)
-                    obj.Dispose();
+                if (obj.Status == failedStatus && _initializationHiddenStates.ContainsKey(obj))
+                    RemoveFailedObject(obj);
             }, MainThreadDispatcher.WorkPriority.High,
                $"WorldObject.RemoveFailed.{obj.GetType().Name}.{obj.NetworkId:X4}");
+        }
+
+        private void RemoveFailedObject(WorldObject obj)
+        {
+            if (IsRegisteredRootObject(obj) && Objects.Remove(obj) &&
+                ReferenceEquals(obj.World, this) && obj.Status != GameControlStatus.Disposed)
+                obj.Dispose();
         }
 
         private int _preparedShadowFrame = int.MinValue;
@@ -1156,6 +1283,11 @@ namespace Client.Main.Controls
 
         private void OnObjectAdded(WorldObject worldObject)
         {
+            if (worldObject.Status == GameControlStatus.Disposed)
+            {
+                _pendingObjectChanges.Enqueue(worldObject);
+                return;
+            }
 
             // NPC roots are world-local. A stale asynchronous spawn or a retained scene
             // reference must never attach an NPC created for another WorldControl instance
@@ -1191,6 +1323,22 @@ namespace Client.Main.Controls
             worldObject.WorldBoundsChanged += Object_WorldBoundsChanged;
             worldObject.StatusChanged += Object_StatusChanged;
 
+            // Assign World immediately so the caller can start Load. Only the game
+            // thread owns the lists used by culling, lookups and initialization.
+            if (!MuGame.IsMainThread || worldObject.Status is GameControlStatus.Error or GameControlStatus.Disposed)
+            {
+                _pendingObjectChanges.Enqueue(worldObject);
+                return;
+            }
+
+            RegisterObject(worldObject);
+        }
+
+        private void RegisterObject(WorldObject worldObject)
+        {
+            if (!_indexedRoots.Add(worldObject))
+                return;
+
             TrackObjectType(worldObject);
             if (worldObject is WalkerObject walker &&
                 walker.NetworkId != 0 &&
@@ -1198,15 +1346,15 @@ namespace Client.Main.Controls
             {
                 if (WalkerObjectsById.TryGetValue(walker.NetworkId, out var existing))
                 {
-                    if (!ReferenceEquals(existing, walker))
+                    if (!ReferenceEquals(existing, walker) && existing.NetworkId == walker.NetworkId)
                     {
                         _logger?.LogWarning("Replacing WalkerObject ID {Id:X4} - old: {OldType}, new: {NewType}",
                                            walker.NetworkId, existing.GetType().Name, walker.GetType().Name);
 
                         // Disposing without removing leaves a stale entry in Objects/_walkers.
                         // A later lookup can then suppress publication of the replacement.
-                        RemoveObject(existing);
-                        if (existing.Status != GameControlStatus.Disposed)
+                        if (RemoveObject(existing) && ReferenceEquals(existing.World, this) &&
+                            existing.Status != GameControlStatus.Disposed)
                             existing.Dispose();
                     }
                 }
@@ -1226,6 +1374,13 @@ namespace Client.Main.Controls
             if (obj == null)
                 return;
 
+            if (!MuGame.IsMainThread)
+            {
+                if (obj.Status == GameControlStatus.Ready)
+                    _pendingObjectChanges.Enqueue(obj);
+                return;
+            }
+
             if (obj.Hidden)
                 RemoveVisibleObject(obj);
             else
@@ -1236,6 +1391,26 @@ namespace Client.Main.Controls
 
         private void OnObjectRemoved(WorldObject worldObject)
         {
+            worldObject.HiddenChanged -= Object_HiddenChanged;
+            worldObject.PositionChanged -= Object_PositionChanged;
+            worldObject.WorldBoundsChanged -= Object_WorldBoundsChanged;
+            worldObject.StatusChanged -= Object_StatusChanged;
+
+            if (!MuGame.IsMainThread)
+            {
+                _pendingObjectChanges.Enqueue(worldObject);
+                return;
+            }
+
+            // ChildrenCollection permits duplicate entries. The index represents
+            // the object once and remains valid until its last entry is removed.
+            if (Objects.Count == 0 || !Objects.Contains(worldObject))
+                UnregisterObject(worldObject);
+        }
+
+        private void UnregisterObject(WorldObject worldObject)
+        {
+            _indexedRoots.Remove(worldObject);
             UntrackObjectType(worldObject);
             if (worldObject is WalkerObject walker &&
                 walker.NetworkId != 0 &&
@@ -1246,7 +1421,7 @@ namespace Client.Main.Controls
                     // Only remove if it's the same object reference
                     if (ReferenceEquals(storedWalker, walker))
                     {
-                        WalkerObjectsById.Remove(walker.NetworkId);
+                        WalkerObjectsById.TryRemove(walker.NetworkId, out _);
                         _logger?.LogTrace("Removed walker {Id:X4} from dictionary.", walker.NetworkId);
                     }
                     else
@@ -1255,11 +1430,6 @@ namespace Client.Main.Controls
                     }
                 }
             }
-
-            worldObject.HiddenChanged -= Object_HiddenChanged;
-            worldObject.PositionChanged -= Object_PositionChanged;
-            worldObject.WorldBoundsChanged -= Object_WorldBoundsChanged;
-            worldObject.StatusChanged -= Object_StatusChanged;
 
             RemoveVisibleObject(worldObject);
             _positionDirtyObjects.Remove(worldObject);
@@ -1326,7 +1496,7 @@ namespace Client.Main.Controls
 
         /// <summary>
         /// Attempts to retrieve a walker by its network ID.
-        /// Checks local player first, then dictionary, then full Objects search as fallback.
+        /// Checks the local player and published index. Only the game thread repairs the index.
         /// </summary>
         public virtual bool TryGetWalkerById(ushort networkId, out WalkerObject walker)
         {
@@ -1337,23 +1507,28 @@ namespace Client.Main.Controls
                 world.Objects.Contains(candidate);
 
             // First check: local player in WalkableWorldControl.
-            if (this is WalkableWorldControl walkable &&
-                walkable.Walker?.NetworkId == networkId &&
-                IsUsable(this, walkable.Walker))
+            if (this is WalkableWorldControl { Walker: { } local } &&
+                local.NetworkId == networkId && IsUsable(this, local))
             {
-                walker = walkable.Walker;
+                walker = local;
                 return true;
             }
 
             // Second check: dictionary, but never return a disposed/stale instance.
             if (WalkerObjectsById.TryGetValue(networkId, out walker))
             {
-                if (IsUsable(this, walker))
+                if (IsUsable(this, walker) && walker.NetworkId == networkId)
                     return true;
 
-                WalkerObjectsById.Remove(networkId);
+                if (MuGame.IsMainThread)
+                    WalkerObjectsById.TryRemove(networkId, out _);
                 walker = null;
             }
+
+            // Projectile loads can resolve targets on a worker. Leave repairs to
+            // the game thread without copying or traversing all the map placements.
+            if (!MuGame.IsMainThread)
+                return false;
 
             // Third check: fallback search in tracked walkers list.
             for (int i = _walkers.Count - 1; i >= 0; i--)
@@ -1420,17 +1595,7 @@ namespace Client.Main.Controls
         /// <summary>
         /// Removes an object from the scene and dictionary if applicable.
         /// </summary>
-        public bool RemoveObject(WorldObject obj)
-        {
-            bool removed = Objects.Remove(obj);
-            if (removed && obj is WalkerObject walker &&
-                walker.NetworkId != 0 &&
-                walker.NetworkId != 0xFFFF)
-            {
-                WalkerObjectsById.Remove(walker.NetworkId);
-            }
-            return removed;
-        }
+        public bool RemoveObject(WorldObject obj) => Objects.Remove(obj);
 
         // --- Rendering Helpers ---
 
@@ -2530,8 +2695,12 @@ namespace Client.Main.Controls
             if (obj == null)
                 return;
 
-            if (!_visibleObjectIndices.TryGetValue(obj, out int index) ||
-                (uint)index >= (uint)_visibleObjects.Count)
+            // Off-screen movement and bulk disposal frequently remove objects
+            // outside the snapshot. A linear search on every miss is quadratic.
+            if (!_visibleObjectIndices.TryGetValue(obj, out int index))
+                return;
+
+            if ((uint)index >= (uint)_visibleObjects.Count)
             {
                 index = _visibleObjects.IndexOf(obj);
                 if (index < 0)
@@ -3263,37 +3432,44 @@ namespace Client.Main.Controls
             // their sources' updates; once this world stops updating nothing would silence them.
             SoundController.Instance.StopAllManagedLoops();
 
-            // Dispose and remove all objects except the local player
-            foreach (var obj in Objects.ToArray())
-            {
-                if (this is WalkableWorldControl wc &&
-                    obj is PlayerObject player &&
-                    wc.Walker == player)
-                    continue;
-
-                RemoveObject(obj);
-                obj.Dispose();
-            }
-
-            Objects.Clear();
-            WalkerObjectsById.Clear();
+            // Avoid a linear search/shift per root in the type lists and spatial buckets.
+            // ClearAndGetRemoved still fires ControlRemoved once per entry to detach events.
             _walkers.Clear();
             _players.Clear();
             _monsters.Clear();
             _droppedItems.Clear();
+            _spatialObjectSectors.Clear();
+            var localPlayer = (this as WalkableWorldControl)?.Walker as PlayerObject;
+            foreach (var obj in Objects.ClearAndGetRemoved())
+            {
+                if (ReferenceEquals(obj, localPlayer) || obj.Status == GameControlStatus.Disposed ||
+                    (obj.World != null && !ReferenceEquals(obj.World, this)))
+                    continue;
+
+                if (obj is DroppedItemObject drop)
+                    drop.Recycle();
+                else
+                    obj.Dispose();
+            }
+
+            WalkerObjectsById.Clear();
             _dedicatedStaticMapObjects.Clear();
             _queuedDedicatedStaticMapObjects.Clear();
             _solidBehind.Clear();
             _transparentObjects.Clear();
             _objectsToInitialize.Clear();
             _queuedForInitialization.Clear();
+            _initializationHiddenStates.Clear();
+            _pendingObjectChanges.Clear();
+            _indexedRoots.Clear();
+            _renderFaults.Clear();
+            _visibleObjects.Clear();
             _visibleObjectIndices.Clear();
             VisibleModelSignature = 0;
             _visibleObjectsNeedCompaction = false;
             _isUpdatingVisibleObjects = false;
             _positionDirtyObjects.Clear();
             _spatialDirtyObjects.Clear();
-            _spatialObjectSectors.Clear();
             _spatialOffGridObjects.Clear();
             _forceVisibleCandidates.Clear();
             _spatialCandidates.Clear();
@@ -3312,34 +3488,5 @@ namespace Client.Main.Controls
             _logger?.LogDebug($"Dispose WorldControl {WorldIndex} - Objects: {elapsedObjects}ms, Base: {elapsedBase}ms");
         }
 
-        public void OnWorldObjectStatusChanged(WorldObject worldObject)
-        {
-            // WorldObject propagates status notifications through its World reference even
-            // before publication and for every child model. The world owns lifecycle only for
-            // roots present in Objects; manually preloaded selection actors and equipment must
-            // not be requeued here.
-            if (!IsRegisteredRootObject(worldObject))
-                return;
-
-            if (worldObject.Status == GameControlStatus.NonInitialized)
-            {
-                EnqueueObjectInitialization(worldObject);
-                return;
-            }
-
-            if (worldObject.Status == GameControlStatus.Ready)
-            {
-                _positionDirtyObjects.Add(worldObject);
-                UpdateSpatialRegistration(worldObject);
-                return;
-            }
-
-            if (worldObject.Status == GameControlStatus.Disposed || worldObject.Status == GameControlStatus.Error)
-            {
-                RemoveVisibleObject(worldObject);
-                _positionDirtyObjects.Remove(worldObject);
-                UnregisterSpatialObject(worldObject);
-            }
-        }
     }
 }

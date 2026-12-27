@@ -1,5 +1,7 @@
 #nullable enable
 using System;
+using System.Buffers;
+using System.Threading;
 using Client.Main.Controllers;
 using Client.Main.Graphics;
 using Microsoft.Xna.Framework;
@@ -35,7 +37,7 @@ namespace Client.Main.Objects.Effects.Joints
             Both = One | Two
         }
 
-        private readonly VertexPositionColorTexture[] _vertices;
+        private VertexPositionColorTexture[] _vertices;
         private readonly short[] _indices;
         private readonly int _maxQuads;
         private BasicEffect? _effect;
@@ -51,19 +53,20 @@ namespace Client.Main.Objects.Effects.Joints
         public SourceQuadBatch(int maxQuads)
         {
             _maxQuads = Math.Max(1, maxQuads);
-            _vertices = new VertexPositionColorTexture[_maxQuads * 4];
             _indices = QuadIndexCache.Get(_maxQuads);
+            // Each AddQuad writes all four vertices. Flush uses only the written prefix,
+            // even when the pool returns a larger buffer than the index capacity.
+            _vertices = ArrayPool<VertexPositionColorTexture>.Shared.Rent(_maxQuads * 4);
         }
 
         public bool IsReady => _effect != null;
 
         public void Initialize(GraphicsDevice device)
         {
-            if (_effect != null || device == null)
+            if (_effect != null || device == null || _vertices.Length == 0)
                 return;
 
-            _device = device;
-            _effect = new BasicEffect(device)
+            var effect = new BasicEffect(device)
             {
                 TextureEnabled = true,
                 VertexColorEnabled = true,
@@ -71,6 +74,16 @@ namespace Client.Main.Objects.Effects.Joints
                 FogEnabled = false,
                 World = Matrix.Identity
             };
+            _device = device;
+            if (Interlocked.CompareExchange(ref _effect, effect, null) != null)
+                effect.Dispose();
+
+            // Dispose can return the vertices while the graphics effect is being constructed.
+            if (Volatile.Read(ref _vertices).Length == 0)
+            {
+                Interlocked.Exchange(ref _effect, null)?.Dispose();
+                _device = null;
+            }
         }
 
         public bool Begin(Texture2D? texture, BlendState blend, DepthStencilState depth, SamplerState sampler)
@@ -578,8 +591,14 @@ namespace Client.Main.Objects.Effects.Joints
 
         public void Dispose()
         {
-            _effect?.Dispose();
-            _effect = null;
+            var vertices = Interlocked.Exchange(ref _vertices, Array.Empty<VertexPositionColorTexture>());
+            if (vertices.Length == 0)
+                return;
+
+            _begun = false;
+            _quadCount = 0;
+            ArrayPool<VertexPositionColorTexture>.Shared.Return(vertices);
+            Interlocked.Exchange(ref _effect, null)?.Dispose();
             _device = null;
             _texture = null;
         }

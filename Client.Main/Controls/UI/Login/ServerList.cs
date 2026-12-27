@@ -16,7 +16,7 @@ namespace Client.Main.Controls.UI.Login
 {
     public class ServerSelectEventArgs : EventArgs
     {
-        public byte Index { get; set; }
+        public ushort Index { get; set; }
         public string Name { get; set; }
     }
 
@@ -26,15 +26,12 @@ namespace Client.Main.Controls.UI.Login
 
         public event EventHandler<ServerSelectEventArgs> ServerClick;
 
-        public void AddServer(byte index, string name, byte gauge)
+        public void AddServer(ushort index, string name, byte gauge)
         {
-            bool season6 = !LoginUiTheme.UseModernLayout;
             var button = new ServerButton
             {
                 Index = index,
                 Name = name,
-                X = season6 ? 16 : 0,
-                Y = season6 ? 36 + _serverButtons.Count * 38 : index * 26,
                 Gauge = gauge
             };
             button.Click += (s, e) => ServerClick?.Invoke(this, new ServerSelectEventArgs { Index = index, Name = name });
@@ -45,8 +42,10 @@ namespace Client.Main.Controls.UI.Login
 
         public void Clear()
         {
-            _serverButtons.Clear();
             Controls.Clear();
+            foreach (var button in _serverButtons)
+                button.Dispose();
+            _serverButtons.Clear();
             ApplyThemeLayout();
         }
 
@@ -62,7 +61,7 @@ namespace Client.Main.Controls.UI.Login
             {
                 var server = servers[i];
                 byte gauge = server.LoadPercentage;
-                AddServer((byte)server.ServerId, server.ServerName ?? $"Server {server.ServerId}", gauge);
+                AddServer(server.ServerId, server.ServerName ?? $"Server {server.ServerId}", gauge);
             }
         }
 
@@ -88,7 +87,7 @@ namespace Client.Main.Controls.UI.Login
             {
                 ServerButton button = _serverButtons[i];
                 button.X = season6 ? 16 : 0;
-                button.Y = season6 ? 36 + i * 38 : button.Index * 26;
+                button.Y = season6 ? 36 + i * 38 : i * 26;
                 button.ViewSize = season6 ? new Point(288, 32) : new Point(192, 26);
             }
 

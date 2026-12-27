@@ -1,6 +1,8 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 
 namespace Client.Main.Core.Client
@@ -95,7 +97,7 @@ namespace Client.Main.Core.Client
     public class BuffManager
     {
         private readonly ILogger<BuffManager> _logger;
-        private readonly Dictionary<(ushort PlayerId, BuffEffectId EffectId), ActiveBuffState> _states = new();
+        private ConcurrentDictionary<(ushort PlayerId, BuffEffectId EffectId), ActiveBuffState> _states = new();
         private readonly List<(ushort PlayerId, BuffEffectId EffectId)> _expiredScratch = new(8);
         private long _nextExpirationUtcTicks = long.MaxValue;
 
@@ -111,17 +113,18 @@ namespace Client.Main.Core.Client
             playerId = (ushort)(playerId & 0x7FFF);
             var typedEffectId = (BuffEffectId)effectId;
             var key = (playerId, typedEffectId);
+            var states = Volatile.Read(ref _states);
 
             if (isActive)
             {
-                bool wasActive = _states.TryGetValue(key, out var state) && state.IsActive;
+                bool wasActive = states.TryGetValue(key, out var state) && state.IsActive;
                 var definition = BuffDefinitionRegistry.Get(typedEffectId);
                 var activatedAt = DateTime.UtcNow;
 
                 // MagicEffectStatus has no time and the duration depends on the caster's energy: never end the
                 // visual effect on a guess, the server sends the deactivation.
                 DateTime? expiresAt = null;
-                _states[key] = new ActiveBuffState
+                states[key] = new ActiveBuffState
                 {
                     IsActive = true,
                     ActivatedAt = activatedAt,
@@ -141,7 +144,7 @@ namespace Client.Main.Core.Client
                 return;
             }
 
-            if (_states.TryGetValue(key, out var existing) && existing.IsActive)
+            if (states.TryGetValue(key, out var existing) && existing.IsActive)
             {
                 existing.IsActive = false;
                 if (existing.ExpiresAt.HasValue && existing.ExpiresAt.Value.Ticks <= _nextExpirationUtcTicks)
@@ -240,13 +243,15 @@ namespace Client.Main.Core.Client
 
         public void Clear()
         {
-            foreach (var entry in _states)
+            // The game thread may still be reading effects during logout. Publish the
+            // empty registry before removal callbacks can query or update it.
+            var previous = Interlocked.Exchange(ref _states, new());
+            _nextExpirationUtcTicks = long.MaxValue;
+            foreach (var entry in previous)
             {
                 if (entry.Value.IsActive)
                     RaiseBuffChanged(entry.Key.PlayerId, entry.Key.EffectId, isActive: false);
             }
-            _states.Clear();
-            _nextExpirationUtcTicks = long.MaxValue;
         }
 
         public static string GetBuffName(BuffEffectId effectId) => BuffDefinitionRegistry.GetName(effectId);
@@ -263,7 +268,7 @@ namespace Client.Main.Core.Client
 
         private sealed class ActiveBuffState
         {
-            public bool IsActive;
+            public volatile bool IsActive;
             public DateTime ActivatedAt;
             public byte RawEffectId;
             public BuffDefinition Definition = BuffDefinitionRegistry.Get(0);

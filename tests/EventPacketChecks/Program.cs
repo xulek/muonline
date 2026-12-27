@@ -1,5 +1,7 @@
 // Offline checks for the event packets (Chaos Castle, mini game opening state and scores): packets built from the ServerPackets specification are routed
 // through the real PacketRouter (so code/sub-code registration is covered) and the resulting client state is checked.
+// MU_DATA_PATH points at the game's Data folder. Set MU_TEST_REQUIRE_DATA=1 to fail on missing fixtures.
+// Playback additionally requires MU_TEST_AUDIO_PLAYBACK=1 and an audio device.
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Reflection;
@@ -36,11 +38,28 @@ var router = (PacketRouter)typeof(NetworkManager).GetField("_packetRouter", Bind
 var dispatcher = (MainThreadDispatcher)typeof(MuGame).GetField("_mainThreadDispatcher", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
 router.SetRoutingMode(false);
 
-int failures = 0;
+var dataPath = Environment.GetEnvironmentVariable("MU_DATA_PATH") ?? string.Empty;
+bool requireData = Environment.GetEnvironmentVariable("MU_TEST_REQUIRE_DATA") == "1";
+int executed = 0, failures = 0, skipped = 0;
 void Check(bool ok, string name, string detail = "")
 {
+    executed++;
     if (!ok) failures++;
     Console.WriteLine($"[{(ok ? "PASS" : "FAIL")}] {name}{(detail.Length > 0 ? " - " + detail : "")}");
+}
+
+void SkipDataCheck(string reason)
+{
+    skipped++;
+    Console.WriteLine($"[SKIP] {reason}");
+}
+
+bool TryGetDataFile(string relativePath, out string path)
+{
+    path = string.IsNullOrWhiteSpace(dataPath) ? string.Empty : Path.Combine(dataPath, relativePath);
+    if (File.Exists(path)) return true;
+    SkipDataCheck(path.Length == 0 ? $"{relativePath} requires MU_DATA_PATH" : $"Game file unavailable: {path}");
+    return false;
 }
 
 async Task Route(byte[] packet)
@@ -616,16 +635,16 @@ Check(nearbySources.Count == 2 && ReferenceEquals(nearbySources[9], nearSource)
       && ReferenceEquals(nearbySources[31], otherSource),
       "Object ambience selects the nearest source independently for each sound type");
 
+await DataReaderChecks.RunAsync(Check);
+
 // The Season 20 Chaos Castle height map (World19) has no BMP header: it must load as a flat 256 x 256 map.
-var ccHeight = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", "World19", "TerrainHeight.OZB");
-if (File.Exists(ccHeight))
+if (TryGetDataFile("World19/TerrainHeight.OZB", out var ccHeight))
 {
     var ozb = await new Client.Data.OZB.OZBReader().Load(ccHeight);
     Check(ozb.Width == 256 && ozb.Height == 256 && ozb.Data.Length == 65536, "Chaos Castle height map (World19) loads without a BMP header", $"{ozb.Width}x{ozb.Height}");
 }
 
-var nightmareModelPath = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", "Monster", "Monster122.bmd");
-if (File.Exists(nightmareModelPath))
+if (TryGetDataFile("Monster/Monster122.bmd", out var nightmareModelPath))
 {
     var nightmareModel = await new Client.Data.BMD.BMDReader().Load(nightmareModelPath);
     Check(nightmareModel.Meshes.Length > 0 && nightmareModel.Bones.Length > 0
@@ -646,17 +665,11 @@ if (File.Exists(nightmareModelPath))
               $"Nightmare {action} starts and returns to idle using model duration");
     }
 }
-else
-    Console.WriteLine("[SKIP] Nightmare model: game file not available");
 
 foreach (string handFile in new[] { "Monster119.bmd", "Monster120.bmd" })
 {
-    string path = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", "Monster", handFile);
-    if (!File.Exists(path))
-    {
-        Console.WriteLine($"[SKIP] Maya hand model {handFile}: game file not available");
+    if (!TryGetDataFile($"Monster/{handFile}", out var path))
         continue;
-    }
     var model = await new Client.Data.BMD.BMDReader().Load(path);
     Check(model.Meshes.Length > 0 && model.Actions.Length > (int)MonsterActionType.Attack2
           && model.Actions[(int)MonsterActionType.Attack1]?.NumAnimationKeys > 0
@@ -684,20 +697,15 @@ var imperialModels = new (string File, MonsterActionType[] Actions)[]
 };
 foreach (var (file, expectedActions) in imperialModels)
 {
-    string path = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", "Monster", file);
-    if (!File.Exists(path))
-    {
-        Console.WriteLine($"[SKIP] Imperial model {file}: game file not available");
+    if (!TryGetDataFile($"Monster/{file}", out var path))
         continue;
-    }
     var model = await new Client.Data.BMD.BMDReader().Load(path);
     Check(expectedActions.All(action => (int)action < model.Actions.Length && model.Actions[(int)action]?.NumAnimationKeys > 0),
           $"Imperial model {file} has mapped skill animations",
           string.Join(", ", expectedActions.Select(action => $"{action}={((int)action < model.Actions.Length ? model.Actions[(int)action]?.NumAnimationKeys : null)}")));
 }
 
-var monsterSkillPath = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", "Local", "monsterskill.bmd");
-if (File.Exists(monsterSkillPath))
+if (TryGetDataFile("Local/monsterskill.bmd", out var monsterSkillPath))
 {
     byte[] skillFile = await File.ReadAllBytesAsync(monsterSkillPath);
     const int skillRecordSize = 48; // monster ID, ten skill IDs, slot; all int32
@@ -731,18 +739,12 @@ if (File.Exists(monsterSkillPath))
         Check(foundHands.SetEquals(new[] { 362, 363 }), "Both Maya hands exist in supplied MonsterSkill script");
     }
 }
-else
-    Console.WriteLine("[SKIP] MonsterSkill script: game file not available");
 
 // Exercise the client's actual PCM decoders on supplied game data without an audio device.
 void CheckDecoder(string methodName, string relativePath)
 {
-    string path = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", relativePath);
-    if (!File.Exists(path))
-    {
-        Console.WriteLine($"[SKIP] {methodName}: game file not available");
+    if (!TryGetDataFile(relativePath, out var path))
         return;
-    }
     var decoder = typeof(SoundController).GetMethod(methodName, BindingFlags.Instance | BindingFlags.NonPublic)!;
     object?[] arguments = [path, 0, 0];
     var pcm = (byte[]?)decoder.Invoke(SoundController.Instance, arguments);
@@ -752,18 +754,21 @@ void CheckDecoder(string methodName, string relativePath)
         && pcm.Length % (channels * sizeof(short)) == 0 && pcm.Any(b => b != 0);
     Check(valid, $"{methodName} decodes game audio to non-silent PCM", $"rate={rate}, channels={channels}, bytes={pcm?.Length ?? 0}");
 }
-CheckDecoder("LoadOggPcmData", "Music/crywolf_ready-02.ogg");
-CheckDecoder("LoadMp3PcmData", "Music/KanturuMayaBattle.mp3");
+const string first = "Music/crywolf_ready-02.ogg";
+const string second = "Music/KanturuMayaBattle.mp3";
+CheckDecoder("LoadOggPcmData", first);
+CheckDecoder("LoadMp3PcmData", second);
 
 if (Environment.GetEnvironmentVariable("MU_TEST_AUDIO_PLAYBACK") == "1")
 {
+    await CheckPreloadChannels();
     var loadSound = typeof(SoundController).GetMethod("LoadSoundEffectData", BindingFlags.Instance | BindingFlags.NonPublic)!;
-    foreach (string relativePath in new[] { "Sound/aChaosEnd.wav", "Music/crywolf_ready-02.ogg", "Music/KanturuMayaBattle.mp3" })
+    bool haveBothTracks = true;
+    foreach (string relativePath in new[] { "Sound/aChaosEnd.wav", first, second })
     {
-        string path = Path.Combine(@"C:\Games\MU_Red_1_20_61_Full\Data", relativePath);
-        if (!File.Exists(path))
+        if (!TryGetDataFile(relativePath, out var path))
         {
-            Console.WriteLine($"[SKIP] Playback {relativePath}: game file not available");
+            if (relativePath == first || relativePath == second) haveBothTracks = false;
             continue;
         }
         try
@@ -786,10 +791,57 @@ if (Environment.GetEnvironmentVariable("MU_TEST_AUDIO_PLAYBACK") == "1")
         }
     }
 
+    if (haveBothTracks)
+        await CheckMusicTransition();
+    else
+        SkipDataCheck("Background music crossfade requires both music files");
+}
+
+async Task CheckPreloadChannels()
+{
+    // Missing files record an attempted read without needing a decoder or a large PCM buffer.
+    var controller = SoundController.Instance;
+    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+    var cacheLock = typeof(SoundController).GetField("_soundCacheLock", flags)!.GetValue(controller)!;
+    var loads = (Dictionary<string, Task<SoundEffect>>)typeof(SoundController).GetField("_soundEffectLoadTasks", flags)!.GetValue(controller)!;
+    var failed = (HashSet<string>)typeof(SoundController).GetField("_failedPaths", flags)!.GetValue(controller)!;
+    var previous = (Constants.DataPath, Constants.BACKGROUND_MUSIC, Constants.SOUND_EFFECTS);
+    try
+    {
+        Constants.DataPath = dataPath;
+        foreach (bool music in new[] { false, true })
+        foreach (bool effects in new[] { false, true })
+        {
+            Constants.BACKGROUND_MUSIC = music;
+            Constants.SOUND_EFFECTS = effects;
+            string track = $"missing-music-{music}-{effects}.ogg";
+            string sound = $"missing-sfx-{music}-{effects}.wav";
+            controller.PreloadBackgroundMusic(track);
+            await controller.PreloadSoundAsync(sound);
+            Task[] pending;
+            lock (cacheLock)
+                pending = loads.Values.ToArray();
+            await Task.WhenAll(pending);
+            lock (cacheLock)
+            {
+                Check(failed.Contains(Path.Combine(dataPath, track).ToLowerInvariant()) == music &&
+                      failed.Contains(Path.Combine(dataPath, sound).ToLowerInvariant()) == effects,
+                      $"Preload only reads enabled channels (music={music}, effects={effects})");
+            }
+        }
+    }
+    finally
+    {
+        (Constants.DataPath, Constants.BACKGROUND_MUSIC, Constants.SOUND_EFFECTS) = previous;
+    }
+}
+
+async Task CheckMusicTransition()
+{
     string previousDataPath = Constants.DataPath;
     bool previousMusicEnabled = Constants.BACKGROUND_MUSIC;
     var previousMusicVolume = Constants.BACKGROUND_MUSIC_VOLUME;
-    Constants.DataPath = @"C:\Games\MU_Red_1_20_61_Full\Data";
+    Constants.DataPath = dataPath;
     Constants.BACKGROUND_MUSIC = true;
     Constants.BACKGROUND_MUSIC_VOLUME = 0;
     var controller = SoundController.Instance;
@@ -797,6 +849,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_AUDIO_PLAYBACK") == "1")
     var activeMusicField = typeof(SoundController).GetField("_activeBackgroundMusicInstance", BindingFlags.Instance | BindingFlags.NonPublic)!;
     var fadingMusicField = typeof(SoundController).GetField("_fadingOutBackgroundMusicInstance", BindingFlags.Instance | BindingFlags.NonPublic)!;
     var fadeField = typeof(SoundController).GetField("_backgroundMusicFade", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var musicCache = (Dictionary<string, SoundEffect>)typeof(SoundController).GetField("_musicCache", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(controller)!;
     async Task<bool> WaitForMusic(Func<bool> predicate)
     {
         var deadline = DateTime.UtcNow.AddSeconds(20);
@@ -811,23 +864,36 @@ if (Environment.GetEnvironmentVariable("MU_TEST_AUDIO_PLAYBACK") == "1")
     }
     try
     {
-        const string first = "Music/crywolf_ready-02.ogg";
-        const string second = "Music/KanturuMayaBattle.mp3";
         controller.PlayBackgroundMusic(first);
         bool started = await WaitForMusic(() => (string?)currentPathField.GetValue(controller) == first);
         Check(started, "SoundController starts requested background music");
         bool fadedIn = started && await WaitForMusic(() => (float)fadeField.GetValue(controller)! >= 0.99f);
         Check(fadedIn, "SoundController completes background music fade-in");
         var firstInstance = activeMusicField.GetValue(controller);
+        musicCache.TryGetValue(first, out var firstBuffer);
         controller.PlayBackgroundMusic(first);
         Check(started && ReferenceEquals(firstInstance, activeMusicField.GetValue(controller)),
               "SoundController retains the instance when the same track is requested");
+        controller.PlayBackgroundMusic("missing-replacement.ogg", loop: false);
+        var loopField = typeof(SoundController).GetField("_backgroundMusicLooped", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Check((bool)loopField.GetValue(controller)! && ReferenceEquals(firstInstance, activeMusicField.GetValue(controller)),
+              "A failed replacement cannot change the active track's end-event policy");
         controller.PlayBackgroundMusic(second);
         bool switched = await WaitForMusic(() => (string?)currentPathField.GetValue(controller) == second);
         Check(switched && ReferenceEquals(firstInstance, fadingMusicField.GetValue(controller)),
               "SoundController starts crossfade to another track");
         Check(switched && await WaitForMusic(() => fadingMusicField.GetValue(controller) == null),
               "SoundController disposes the old track after crossfade");
+        Check(firstBuffer is { IsDisposed: true } && !musicCache.ContainsKey(first) &&
+              musicCache.TryGetValue(second, out var currentBuffer) && !currentBuffer.IsDisposed,
+              "Crossfade releases the retired PCM buffer and retains the current track");
+        var secondInstance = activeMusicField.GetValue(controller);
+        controller.StopBackgroundMusic();
+        controller.StopBackgroundMusic();
+        Check(secondInstance != null && ReferenceEquals(secondInstance, fadingMusicField.GetValue(controller)),
+              "Repeated stop requests preserve the pending fade-out");
+        Check(await WaitForMusic(() => fadingMusicField.GetValue(controller) == null && !musicCache.ContainsKey(second)),
+              "The last PCM buffer is released after stopping");
     }
     finally
     {
@@ -1129,7 +1195,12 @@ Check(crownPath is { Count: > 0 } && Vector2.Distance(crownPath[^1], objectiveTi
 
 var unhandled = router.GetUnhandledPacketCounts();
 Check(unhandled.Count == 0, "All event packets were routed to a handler", string.Join(", ", unhandled.Select(u => $"{u.Key.Code:X2}-{u.Key.SubCode:X2}")));
-Console.WriteLine(failures == 0 ? "Event packet checks passed." : $"Event packet checks: {failures} failure(s).");
+Console.WriteLine($"Event packet checks: {executed} assertions executed, {executed - failures} passed, {failures} failed, {skipped} data checks skipped.");
+if (requireData && skipped > 0)
+{
+    Console.Error.WriteLine("MU_TEST_REQUIRE_DATA=1 requires all selected game files. Check MU_DATA_PATH.");
+    return 2;
+}
 return failures == 0 ? 0 : 1;
 
 sealed class RecordingSkillMonster : MonsterObject

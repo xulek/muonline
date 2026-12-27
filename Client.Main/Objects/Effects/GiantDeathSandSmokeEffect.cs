@@ -65,7 +65,7 @@ namespace Client.Main.Objects.Effects
             _legacyAccumulator -= legacyTicks;
 
             Vector3 ownerPosition = giant.WorldPosition.Translation;
-            for (int tick = 0; tick < legacyTicks; tick++)
+            if (legacyTicks > 0)
             {
                 // SourceMain5.2 loops 20 times and calls rand_fps_check(1) for each particle.
                 for (int i = 0; i < 20; i++)
@@ -81,7 +81,6 @@ namespace Client.Main.Objects.Effects
                 }
 
                 _hasEmitted = true;
-                break;
             }
         }
 

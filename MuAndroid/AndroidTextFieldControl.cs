@@ -1,44 +1,90 @@
 ﻿using Client.Main.Controls.UI;
-using Microsoft.CodeAnalysis;
+using Client.Main;
+using Client.Main.Controls;
+using Client.Main.Models;
 using Microsoft.Xna.Framework.Input;
 using System;
-using System.Collections.Generic;
-using System.Text;
 using System.Threading.Tasks;
 
 namespace MuAndroid
 {
     public class AndroidTextFieldControl : TextFieldControl
     {
+        private bool _keyboardOpen;
+        private int _focusVersion;
+
         public override void OnFocus()
         {
             base.OnFocus();
+            // A tap gives focus on press. Wait for the click so the same tap cannot reopen the dialog.
+            if (!IsMousePressed)
+                OpenKeyboard();
+        }
 
-            Task.Run(async () =>
+        public override bool OnClick()
+        {
+            bool handled = base.OnClick();
+            // A second tap after cancel or confirmation does not change the scene's focus.
+            if (!IsFocused || !HasFocus)
+                return handled;
+
+            OpenKeyboard();
+            return true;
+        }
+
+        private void OpenKeyboard()
+        {
+            if (_keyboardOpen || KeyboardInput.IsVisible)
+                return;
+
+            _keyboardOpen = true;
+            _ = EditAsync(_focusVersion);
+        }
+
+        private async Task EditAsync(int focusVersion)
+        {
+            string result = null;
+            try
             {
-                var result = await KeyboardInput.Show(
+                result = await KeyboardInput.Show(
                     title: Label,
                     description: Placeholder,
                     defaultText: Value,
                     usePasswordMode: MaskValue
-                );
+                ).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // The user dismissed the keyboard.
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("MuAndroid", $"Keyboard input failed: {ex}");
+            }
 
-                if (result != null)
-                    Value = result;
-            }).ConfigureAwait(false);
+            MuGame.ScheduleOnMainThread(() =>
+            {
+                _keyboardOpen = false;
+                if (result == null || focusVersion != _focusVersion || !IsFocused || !HasFocus ||
+                    Scene != MuGame.Instance?.ActiveScene)
+                    return;
 
+                for (GameControl control = this; control != null; control = control.Parent)
+                    if (!control.Visible || control.Status != GameControlStatus.Ready)
+                        return;
 
-            //// Subscribe to Android text input event (Critical for soft keyboard and scrcpy)
-            //AndroidKeyboard.TextInput += OnTextInput;
-            //AndroidKeyboard.Show();
+                if (Value == result)
+                    return;
+
+                Value = result;
+                OnValueChanged();
+            });
         }
 
         public override void OnBlur()
         {
+            _focusVersion++;
             base.OnBlur();
-
-            //AndroidKeyboard.TextInput -= OnTextInput;
-            //AndroidKeyboard.Hide();
         }
 
         private void OnTextInput(object sender, TextInputEventArgs e)

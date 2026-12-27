@@ -34,6 +34,20 @@ public sealed class TelemetryAnalysisService
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
+            // ExportCsv escapes quotes in pairs. An odd count means a field spans lines.
+            if (line.Contains('"') && line.Count(c => c == '"') % 2 != 0)
+            {
+                var record = new StringBuilder(line);
+                do
+                {
+                    line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                    if (line is null) break;
+                    record.Append('\n').Append(line);
+                } while (line.Count(c => c == '"') % 2 == 0);
+                if (line is null) break;
+                line = record.ToString();
+            }
+
             var values = ParseCsvLine(line).ToArray();
             var row = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < headers.Length; i++)
@@ -65,9 +79,13 @@ public sealed class TelemetryAnalysisService
         {
             sb.AppendLine($"- Scene: `{primary.Scene}`; world `{primary.WorldIndex?.ToString() ?? "—"}`; map `{primary.MapId?.ToString() ?? "—"}`");
             sb.AppendLine($"- FPS median / 5th percentile: **{primary.FpsMedian:F1} / {primary.FpsP05:F1}**");
-            sb.AppendLine($"- CPU frame median / p95 / p99: **{primary.CpuFrameMedianMs:F2} / {primary.CpuFrameP95Ms:F2} / {primary.CpuFrameP99Ms:F2} ms**");
-            sb.AppendLine($"- Full frame interval median / p95 / p99: **{primary.FrameIntervalMedianMs:F2} / {primary.FrameIntervalP95Ms:F2} / {primary.FrameIntervalP99Ms:F2} ms**");
-            sb.AppendLine($"- Unaccounted interval time median: **{primary.UnaccountedMedianMs:F2} ms**");
+            if (primary.CpuFrameP95Ms > 0)
+                sb.AppendLine($"- CPU frame median / p95 / p99: **{primary.CpuFrameMedianMs:F2} / {primary.CpuFrameP95Ms:F2} / {primary.CpuFrameP99Ms:F2} ms**");
+            if (primary.FrameIntervalP95Ms > 0)
+            {
+                sb.AppendLine($"- Full frame interval median / p95 / p99: **{primary.FrameIntervalMedianMs:F2} / {primary.FrameIntervalP95Ms:F2} / {primary.FrameIntervalP99Ms:F2} ms**");
+                sb.AppendLine($"- Unaccounted interval time median: **{primary.UnaccountedMedianMs:F2} ms**");
+            }
             sb.AppendLine($"- Update / Draw median: **{primary.UpdateMedianMs:F2} / {primary.DrawMedianMs:F2} ms**");
             sb.AppendLine($"- Draw share: **{primary.DrawSharePercent:F0}%**");
             sb.AppendLine($"- Allocations: **{primary.AllocatedKbMedian:F1} KB/frame**, approximately **{primary.AllocationMbPerSecond:F1} MB/s**");
@@ -86,7 +104,7 @@ public sealed class TelemetryAnalysisService
         sb.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var segment in report.Segments)
         {
-            sb.AppendLine($"| {segment.Scene} | {segment.WorldIndex?.ToString() ?? "—"} | {segment.DurationSeconds:F1}s | {segment.FpsMedian:F1} | {segment.CpuFrameP95Ms:F2}ms | {segment.DrawMedianMs:F2}ms | {segment.VisibleObjectsMedian:F0} | {segment.WorkingSetSlopeMbPerMinute:F1} MB/min |");
+            sb.AppendLine($"| {segment.Scene} | {segment.WorldIndex?.ToString() ?? "—"} | {segment.DurationSeconds:F1}s | {segment.FpsMedian:F1} | {FrameTime(segment.CpuFrameP95Ms)} | {segment.DrawMedianMs:F2}ms | {segment.VisibleObjectsMedian:F0} | {segment.WorkingSetSlopeMbPerMinute:F1} MB/min |");
         }
         return sb.ToString();
     }
@@ -96,21 +114,20 @@ public sealed class TelemetryAnalysisService
         if (samples.Count == 0)
             return TelemetryAnalysisReport.Empty(sourceName);
 
-        var segments = BuildSegments(samples);
+        // Two clients can publish in alternating order. Split each session independently,
+        // then sort by end time so selection still prefers the most recent steady segment.
+        var sessions = samples.ToLookup(x => x.SessionId, StringComparer.Ordinal);
+        var slices = sessions.SelectMany(SplitSession).OrderBy(slice => slice[^1].TimestampUtc).ToArray();
+        var segments = slices.Select((slice, index) => AnalyzeSegment(index + 1, slice)).ToArray();
         var primary = segments.LastOrDefault(x => string.Equals(x.Scene, "GameScene", StringComparison.OrdinalIgnoreCase) && x.SteadySampleCount >= 10)
-            ?? segments.LastOrDefault();
+            ?? segments[^1];
 
-        var primarySamples = primary is null
-            ? Array.Empty<AnalysisSample>()
-            : GetSegmentSamples(samples, primary.SegmentId, steadyOnly: true);
+        var primarySamples = slices[primary.SegmentId - 1][^primary.SteadySampleCount..];
         var spikes = DetectSpikes(primarySamples);
         string bottleneck = DetermineBottleneck(primary, spikes);
         var recommendations = BuildRecommendations(primary, spikes, samples);
-        var quality = BuildDataQuality(samples, segments);
-
-        string summary = primary is null
-            ? "No stable segment was available for analysis."
-            : BuildSummary(primary, bottleneck);
+        var quality = BuildDataQuality(samples, segments, sessions);
+        string summary = BuildSummary(primary, bottleneck);
 
         return new TelemetryAnalysisReport
         {
@@ -128,25 +145,23 @@ public sealed class TelemetryAnalysisService
         };
     }
 
-    private static List<SegmentAnalysis> BuildSegments(IReadOnlyList<AnalysisSample> samples)
+    private static IEnumerable<AnalysisSample[]> SplitSession(IEnumerable<AnalysisSample> session)
     {
-        var result = new List<SegmentAnalysis>();
-        int segmentId = 0;
+        var samples = session.ToArray();
         int start = 0;
-        for (int i = 1; i <= samples.Count; i++)
+        for (int i = 1; i < samples.Length; i++)
         {
-            bool boundary = i == samples.Count ||
-                !SameContext(samples[i - 1], samples[i]) ||
-                (samples[i].TimestampUtc - samples[i - 1].TimestampUtc).TotalSeconds > SegmentGapSeconds;
-            if (!boundary)
+            var previous = samples[i - 1];
+            var current = samples[i];
+            if (SameContext(previous, current) &&
+                (current.TimestampUtc - previous.TimestampUtc).TotalSeconds <= SegmentGapSeconds &&
+                !(current.FrameIndex > 0 && current.FrameIndex < previous.FrameIndex))
                 continue;
 
-            segmentId++;
-            var slice = samples.Skip(start).Take(i - start).ToArray();
-            result.Add(AnalyzeSegment(segmentId, slice));
+            yield return samples[start..i];
             start = i;
         }
-        return result;
+        yield return start == 0 ? samples : samples[start..];
     }
 
     private static bool SameContext(AnalysisSample a, AnalysisSample b) =>
@@ -165,10 +180,8 @@ public sealed class TelemetryAnalysisService
         if (steady.Length < Math.Min(5, raw.Length))
             steady = raw;
 
-        double[] cpuFrames = steady.Select(x => x.CpuFrameMs).ToArray();
+        double[] cpuFrames = steady.Select(x => x.CpuFrameMs).Where(IsFinitePositive).ToArray();
         double[] frameIntervals = steady.Select(x => x.FrameIntervalMs).Where(IsFinitePositive).ToArray();
-        if (frameIntervals.Length == 0)
-            frameIntervals = cpuFrames;
         double[] fps = steady.Select(x => x.Fps).Where(IsFinitePositive).ToArray();
         double[] allocationsPerSecond = steady
             .Where(x => IsFinitePositive(x.Fps))
@@ -195,7 +208,7 @@ public sealed class TelemetryAnalysisService
             FrameIntervalMedianMs = Median(frameIntervals),
             FrameIntervalP95Ms = Percentile(frameIntervals, 0.95),
             FrameIntervalP99Ms = Percentile(frameIntervals, 0.99),
-            UnaccountedMedianMs = Median(steady.Select(x => x.FrameIntervalUnaccountedMs)),
+            UnaccountedMedianMs = Median(steady.Where(x => IsFinitePositive(x.FrameIntervalMs)).Select(x => x.FrameIntervalUnaccountedMs)),
             InactiveSamplePercent = 100d * SafeDivide(steady.Count(x => !x.IsActive), steady.Length),
             UpdateMedianMs = Median(steady.Select(x => x.UpdateMs)),
             DrawMedianMs = Median(steady.Select(x => x.DrawMs)),
@@ -225,61 +238,93 @@ public sealed class TelemetryAnalysisService
         };
     }
 
-    private static AnalysisSample[] GetSegmentSamples(IReadOnlyList<AnalysisSample> samples, int segmentId, bool steadyOnly)
-    {
-        int current = 0;
-        int start = 0;
-        for (int i = 1; i <= samples.Count; i++)
-        {
-            bool boundary = i == samples.Count || !SameContext(samples[i - 1], samples[i]) ||
-                (samples[i].TimestampUtc - samples[i - 1].TimestampUtc).TotalSeconds > SegmentGapSeconds;
-            if (!boundary)
-                continue;
-            current++;
-            if (current == segmentId)
-            {
-                var slice = samples.Skip(start).Take(i - start).ToArray();
-                if (!steadyOnly)
-                    return slice;
-                double warmup = string.Equals(slice[0].Scene, "GameScene", StringComparison.OrdinalIgnoreCase) ? GameWarmupSeconds : 1d;
-                var steady = slice.Where(x => (x.TimestampUtc - slice[0].TimestampUtc).TotalSeconds >= warmup).ToArray();
-                return steady.Length >= Math.Min(5, slice.Length) ? steady : slice;
-            }
-            start = i;
-        }
-        return Array.Empty<AnalysisSample>();
-    }
-
     private static List<SpikeAnalysis> DetectSpikes(IReadOnlyList<AnalysisSample> samples)
     {
         if (samples.Count < 5)
             return new List<SpikeAnalysis>();
-        double median = Median(samples.Select(x => x.EffectiveFrameMs));
-        double mad = Median(samples.Select(x => Math.Abs(x.EffectiveFrameMs - median)));
-        double threshold = Math.Max(16.667, median + Math.Max(6d, mad * 4d));
-        return samples
-            .Where(x => x.EffectiveFrameMs >= threshold)
-            .OrderByDescending(x => x.EffectiveFrameMs)
-            .Take(20)
-            .Select(x => new SpikeAnalysis
-            {
-                TimestampUtc = x.TimestampUtc,
-                FrameMs = x.EffectiveFrameMs,
-                UpdateMs = x.UpdateMs,
-                DrawMs = x.DrawMs,
-                MainThreadMs = x.MainThreadMs,
-                AllocatedKb = x.AllocatedKb,
-                VisibleObjects = x.VisibleObjects,
-                GpuSkinnedMeshes = x.GpuSkinnedMeshes,
-                Category = ClassifySpike(x),
-                DominantPass = DominantPass(x)
-            })
-            .ToList();
+
+        double cpuThreshold = SpikeThreshold(samples.Select(x => x.CpuFrameMs));
+        if (double.IsPositiveInfinity(cpuThreshold))
+            cpuThreshold = SpikeThreshold(samples.Select(x => x.FrameIntervalCpuMs));
+        double intervalThreshold = SpikeThreshold(samples.Select(x => x.FrameIntervalMs));
+        var spikes = new List<SpikeAnalysis>();
+        var intervals = new Dictionary<(string SessionId, long FrameIndex), AnalysisSample>();
+        // A downsampled recording can contain the CPU time of the preceding frame
+        // only in the interval fields. Never borrow render passes from the next frame.
+        void AddUnmatchedInterval(AnalysisSample sample)
+        {
+            bool cpuSpike = IsFinitePositive(sample.FrameIntervalCpuMs) && sample.FrameIntervalCpuMs >= cpuThreshold;
+            if (cpuSpike || sample.FrameIntervalMs >= intervalThreshold)
+                spikes.Add(CreateSpike(null, sample, cpuSpike));
+        }
+
+        foreach (var sample in samples)
+        {
+            if (!IsFinitePositive(sample.FrameIntervalMs))
+                continue;
+            if (sample.FrameIntervalFrameIndex > 0)
+                intervals[(sample.SessionId, sample.FrameIntervalFrameIndex)] = sample;
+            else
+                AddUnmatchedInterval(sample);
+        }
+
+        foreach (var sample in samples)
+        {
+            if (!IsFinitePositive(sample.CpuFrameMs))
+                continue;
+            intervals.Remove((sample.SessionId, sample.FrameIndex), out var interval);
+            bool cpuSpike = sample.CpuFrameMs >= cpuThreshold;
+            if (cpuSpike || interval?.FrameIntervalMs >= intervalThreshold)
+                spikes.Add(CreateSpike(sample, interval, cpuSpike));
+        }
+        foreach (var interval in intervals.Values)
+            AddUnmatchedInterval(interval);
+
+        return spikes.OrderByDescending(x => x.FrameMs).Take(20).ToList();
+    }
+
+    private static double SpikeThreshold(IEnumerable<double> values)
+    {
+        double[] measurements = values.Where(IsFinitePositive).ToArray();
+        if (measurements.Length < 5)
+            return double.PositiveInfinity;
+        double median = Median(measurements);
+        double mad = Median(measurements.Select(x => Math.Abs(x - median)));
+        return Math.Max(16.667, median + Math.Max(6d, mad * 4d));
+    }
+
+    private static SpikeAnalysis CreateSpike(AnalysisSample? cpu, AnalysisSample? interval, bool cpuSpike = false)
+    {
+        var source = cpu ?? interval!;
+        long index = cpu?.FrameIndex ?? source.FrameIntervalFrameIndex;
+        double? cpuMs = cpu?.CpuFrameMs;
+        if (cpuMs is null && IsFinitePositive(source.FrameIntervalCpuMs))
+            cpuMs = source.FrameIntervalCpuMs;
+        string category = cpuSpike ? (cpu is null ? "cpu-frame" : ClassifySpike(cpu)) : "frame-interval";
+        if (!cpuSpike && interval is not null && cpuMs.HasValue &&
+            interval.FrameIntervalUnaccountedMs >= Math.Max(5d, cpuMs.Value))
+            category = cpu?.IsActive == false ? "inactive-window" : "external-wait";
+
+        return new SpikeAnalysis
+        {
+            TimestampUtc = source.TimestampUtc,
+            FrameIndex = index > 0 ? index : null,
+            FrameMs = Math.Max(cpuMs ?? 0d, interval?.FrameIntervalMs ?? 0d),
+            CpuFrameMs = cpuMs,
+            FrameIntervalMs = interval?.FrameIntervalMs,
+            UpdateMs = cpu?.UpdateMs,
+            DrawMs = cpu?.DrawMs,
+            MainThreadMs = cpu?.MainThreadMs,
+            AllocatedKb = cpu?.AllocatedKb,
+            VisibleObjects = cpu?.VisibleObjects,
+            GpuSkinnedMeshes = cpu?.GpuSkinnedMeshes,
+            Category = category,
+            DominantPass = cpu is null ? "not available" : DominantPass(cpu)
+        };
     }
 
     private static string ClassifySpike(AnalysisSample x)
     {
-        if (x.HasSignificantExternalWait) return x.IsActive ? "external-wait" : "inactive-window";
         if (x.MainThreadLongestActionMs >= 3d || x.MainThreadMs >= Math.Max(3, Math.Max(x.UpdateMs, x.DrawMs))) return "main-thread";
         if (x.PreviewMs >= 2) return "ui-preview";
         if (x.ShadowMs >= 2) return "shadow";
@@ -367,14 +412,18 @@ public sealed class TelemetryAnalysisService
         return result;
     }
 
-    private static DataQualityAnalysis BuildDataQuality(IReadOnlyList<AnalysisSample> samples, IReadOnlyList<SegmentAnalysis> segments)
+    private static DataQualityAnalysis BuildDataQuality(
+        IReadOnlyList<AnalysisSample> samples,
+        IReadOnlyList<SegmentAnalysis> segments,
+        ILookup<string, AnalysisSample> sessions)
     {
-        double[] intervals = samples.Zip(samples.Skip(1), (a, b) => (b.TimestampUtc - a.TimestampUtc).TotalSeconds)
+        double[] intervals = sessions.SelectMany(session =>
+                session.Zip(session.Skip(1), (a, b) => (b.TimestampUtc - a.TimestampUtc).TotalSeconds))
             .Where(x => x > 0 && x < 10).ToArray();
         return new DataQualityAnalysis
         {
             MedianSampleIntervalMs = Median(intervals) * 1000d,
-            SceneTransitionCount = Math.Max(0, segments.Count - 1),
+            SceneTransitionCount = segments.Count - sessions.Count,
             HasRenderPassBreakdown = samples.Any(x => x.SceneDrawMs > 0 || x.WorldObjectsMs > 0 || x.TerrainOpaqueMs > 0),
             HasMultiPoseRejectionCounters = samples.Any(x => x.MultiPoseAttempts > 0),
             Note = samples.Any(x => x.FrameIntervalMs > 0)
@@ -385,11 +434,13 @@ public sealed class TelemetryAnalysisService
         };
     }
 
+    private static string FrameTime(double value) => IsFinitePositive(value) ? $"{value:F2} ms" : "not recorded";
+
     private static string BuildSummary(SegmentAnalysis primary, string bottleneck)
     {
         return $"The primary steady-state segment is {primary.Scene} / world {primary.WorldIndex?.ToString() ?? "—"}. " +
-               $"Median FPS was {primary.FpsMedian:F1}, CPU frame p95 was {primary.CpuFrameP95Ms:F2} ms, " +
-               $"full frame interval p95 was {primary.FrameIntervalP95Ms:F2} ms, and Draw represented {primary.DrawSharePercent:F0}% " +
+               $"Median FPS was {primary.FpsMedian:F1}, CPU frame p95 was {FrameTime(primary.CpuFrameP95Ms)}, " +
+               $"full frame interval p95 was {FrameTime(primary.FrameIntervalP95Ms)}, and Draw represented {primary.DrawSharePercent:F0}% " +
                $"of Update+Draw time. The current classification is {bottleneck}.";
     }
 
@@ -537,13 +588,16 @@ public sealed record SegmentAnalysis
 public sealed record SpikeAnalysis
 {
     public DateTimeOffset TimestampUtc { get; init; }
+    public long? FrameIndex { get; init; }
     public double FrameMs { get; init; }
-    public double UpdateMs { get; init; }
-    public double DrawMs { get; init; }
-    public double MainThreadMs { get; init; }
-    public double AllocatedKb { get; init; }
-    public int VisibleObjects { get; init; }
-    public int GpuSkinnedMeshes { get; init; }
+    public double? CpuFrameMs { get; init; }
+    public double? FrameIntervalMs { get; init; }
+    public double? UpdateMs { get; init; }
+    public double? DrawMs { get; init; }
+    public double? MainThreadMs { get; init; }
+    public double? AllocatedKb { get; init; }
+    public int? VisibleObjects { get; init; }
+    public int? GpuSkinnedMeshes { get; init; }
     public required string Category { get; init; }
     public required string DominantPass { get; init; }
 }
@@ -563,6 +617,8 @@ internal sealed record AnalysisSample
 {
     public DateTimeOffset TimestampUtc { get; init; }
     public required string SessionId { get; init; }
+    public long FrameIndex { get; init; }
+    public long FrameIntervalFrameIndex { get; init; }
     public required string Scene { get; init; }
     public int? WorldIndex { get; init; }
     public int? MapId { get; init; }
@@ -601,11 +657,6 @@ internal sealed record AnalysisSample
     public double TerrainAfterMs { get; init; }
     public double PreviewMs { get; init; }
     public double CpuFrameMs => ExplicitCpuFrameMs > 0d ? ExplicitCpuFrameMs : UpdateMs + DrawMs;
-    public double EffectiveIntervalCpuMs => FrameIntervalCpuMs > 0d ? FrameIntervalCpuMs : CpuFrameMs;
-    public bool HasSignificantExternalWait =>
-        FrameIntervalMs > 0d &&
-        FrameIntervalUnaccountedMs >= Math.Max(5d, EffectiveIntervalCpuMs);
-    public double EffectiveFrameMs => HasSignificantExternalWait ? FrameIntervalMs : CpuFrameMs;
 
     public static AnalysisSample FromEnvelope(TelemetryEnvelope envelope)
     {
@@ -614,6 +665,8 @@ internal sealed record AnalysisSample
         {
             TimestampUtc = envelope.TimestampUtc,
             SessionId = envelope.SessionId,
+            FrameIndex = s.Frame.FrameIndex,
+            FrameIntervalFrameIndex = s.Frame.FrameIntervalFrameIndex,
             Scene = s.Session.Scene,
             WorldIndex = s.Session.WorldIndex,
             MapId = s.Session.MapId,
@@ -664,6 +717,8 @@ internal sealed record AnalysisSample
         {
             TimestampUtc = timestamp,
             SessionId = Get(row, "sessionId") ?? "csv-session",
+            FrameIndex = LongInteger(row, "frameIndex"),
+            FrameIntervalFrameIndex = LongInteger(row, "frameIntervalFrameIndex"),
             Scene = Get(row, "scene") ?? "Unknown",
             WorldIndex = NullableInt(row, "worldIndex"),
             MapId = NullableInt(row, "mapId"),
@@ -706,8 +761,10 @@ internal sealed record AnalysisSample
     }
 
     private static string? Get(IReadOnlyDictionary<string, string> row, string key) => row.TryGetValue(key, out var value) ? value : null;
-    private static double Number(IReadOnlyDictionary<string, string> row, string key) => double.TryParse(Get(row, key), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : 0;
+    private static double Number(IReadOnlyDictionary<string, string> row, string key) =>
+        double.TryParse(Get(row, key), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) ? value : 0;
     private static int Integer(IReadOnlyDictionary<string, string> row, string key) => int.TryParse(Get(row, key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : 0;
+    private static long LongInteger(IReadOnlyDictionary<string, string> row, string key) => long.TryParse(Get(row, key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : 0;
     private static bool Boolean(IReadOnlyDictionary<string, string> row, string key, bool defaultValue = false) => bool.TryParse(Get(row, key), out var value) ? value : defaultValue;
     private static int? NullableInt(IReadOnlyDictionary<string, string> row, string key) => int.TryParse(Get(row, key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
 }

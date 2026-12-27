@@ -2,17 +2,67 @@ name: Build and Publish
 
 on:
   workflow_dispatch:
+  pull_request:
   push:
     branches:
       - main
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 jobs:
+  offline-checks:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+      NUGET_XMLDOC_MODE: skip
+      NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: .nuget/packages
+          key: offline-nuget-${{ runner.os }}-${{ hashFiles('global.json', 'Directory.Build.props', 'tests/**/*.csproj', 'Client.Main/**/*.csproj', 'Client.Data/**/*.csproj', 'Client.Telemetry/**/*.csproj') }}
+          restore-keys: |
+            offline-nuget-${{ runner.os }}-
+
+      - name: Run offline checks
+        shell: pwsh
+        run: |
+          # Share one DesktopGL build. Live checks and GameplayPacketChecks (TCP listener) need separate runs.
+          $checks = @(
+            'PlayerShopProtocolChecks'
+            'PlayerShopIntegrationChecks'
+            'MuHelperChecks'
+            'CastleSiegePacketChecks'
+            'GuildWarPacketChecks'
+            'QuestPacketChecks'
+            'EventPacketChecks'
+            'ItemTooltipChecks'
+            'RenderPerformanceChecks'
+            'SkillEffectsChecks'
+            'TelemetryChecks'
+          )
+          foreach ($check in $checks) {
+            Write-Host "Running $check"
+            dotnet run --project "tests/$check/$check.csproj" -c Release -p:PerformanceRelease=false
+            if ($LASTEXITCODE -ne 0) { throw "$check failed with exit code $LASTEXITCODE." }
+          }
+          Write-Host "Completed $($checks.Count) offline check programs."
+
   build-windows:
+    needs: offline-checks
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
@@ -75,6 +125,8 @@ jobs:
           if-no-files-found: error
 
   build-android:
+    needs: offline-checks
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -146,6 +198,8 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    needs: offline-checks
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
 
     steps:
@@ -173,6 +227,8 @@ jobs:
           path: muonline-linux.zip
 
   build-macos:
+    needs: offline-checks
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
 
     steps:
@@ -200,6 +256,8 @@ jobs:
           path: muonline-macos.zip
 
   build-ios:
+    needs: offline-checks
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
 
     steps:
@@ -230,7 +288,12 @@ jobs:
           path: muonline-ios.zip
 
   pages:
-    needs: [build-windows, build-android, build-linux, build-macos, build-ios]
+    needs: [offline-checks, build-windows, build-android, build-linux, build-macos, build-ios]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     environment:
       name: github-pages

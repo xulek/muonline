@@ -95,7 +95,6 @@ namespace Client.Main.Objects.Effects.Joints
                 ScaleValue = scale,
                 MaxTails = 10,
                 JointTexturePath = "Effect/JointSpirit01.jpg",
-                _originProvider = originProvider,
                 LightTint = whiteSpirit ? Vector3.One : new Vector3(1f, 0.5f, 0.1f)
             };
             return WithLight(joint);
@@ -142,7 +141,6 @@ namespace Client.Main.Objects.Effects.Joints
             });
         }
 
-        private Func<Vector3>? _originProvider;
         private Vector3 _angle = new(0f, 0f, 0f);
         private float _ageFrames;
 
@@ -359,7 +357,7 @@ namespace Client.Main.Objects.Effects.Joints
 
         public override void DrawAfter(GameTime gameTime)
         {
-            if (Hidden || Status != GameControlStatus.Ready || _texture == null || _ringCount < 2)
+            if (Hidden || Status != GameControlStatus.Ready || _texture is not { } texture || _ringCount < 2)
                 return;
 
             var spriteBatch = GraphicsManager.Instance.Sprite;
@@ -367,15 +365,15 @@ namespace Client.Main.Objects.Effects.Joints
             if (ownBatch)
             {
                 using (new SpriteBatchScope(spriteBatch, SpriteSortMode.Deferred, BlendState.Additive, SamplerState.LinearClamp, DepthStencilState.DepthRead, RasterizerState.CullNone))
-                    DrawRibbon(gameTime, spriteBatch);
+                    DrawRibbon(gameTime, spriteBatch, texture);
             }
             else
-                DrawRibbon(gameTime, spriteBatch);
+                DrawRibbon(gameTime, spriteBatch, texture);
 
             base.DrawAfter(gameTime);
         }
 
-        private void DrawRibbon(GameTime gameTime, SpriteBatch spriteBatch)
+        private void DrawRibbon(GameTime gameTime, SpriteBatch spriteBatch, Texture2D texture)
         {
             var camera = Camera.Instance;
             var viewport = GraphicsDevice.Viewport;
@@ -393,7 +391,7 @@ namespace Client.Main.Objects.Effects.Joints
                 int idx = (oldest + j) % MaxRingCapacity;
                 Vector3 center = (_rings[idx][0] + _rings[idx][1]) * 0.5f;
 
-                DrawSegment(spriteBatch, viewport, camera, prevCenter, center,
+                DrawSegment(spriteBatch, texture, viewport, camera, prevCenter, center,
                     v0: (j - 1) / (float)Math.Max(MaxTails - 1, 1),
                     v1: j / (float)Math.Max(MaxTails - 1, 1),
                     scroll: scroll,
@@ -409,12 +407,12 @@ namespace Client.Main.Objects.Effects.Joints
                 {
                     float scale = 4f * ScreenScale(Position) * _luminosityBoost;
                     spriteBatch.Draw(
-                        _texture,
+                        texture,
                         sp,
                         null,
                         Color.White * 0.7f * fade,
                         MuGame.Random.Next(360) * MathHelper.Pi / 180f,
-                        new Vector2(_texture.Width * 0.5f, _texture.Height * 0.5f),
+                        new Vector2(texture.Width * 0.5f, texture.Height * 0.5f),
                         scale,
                         SpriteEffects.None,
                         0.45f);
@@ -422,7 +420,7 @@ namespace Client.Main.Objects.Effects.Joints
             }
         }
 
-        private void DrawSegment(SpriteBatch spriteBatch, Viewport viewport, Camera camera,
+        private void DrawSegment(SpriteBatch spriteBatch, Texture2D texture, Viewport viewport, Camera camera,
             Vector3 from, Vector3 to, float v0, float v1, float scroll, float fade)
         {
             Vector3 midpoint = (from + to) * 0.5f;
@@ -453,13 +451,13 @@ namespace Client.Main.Objects.Effects.Joints
                 fade);
 
             spriteBatch.Draw(
-                _texture,
+                texture,
                 screen,
                 null,
                 tint,
                 angle,
-                new Vector2(0f, _texture.Height * 0.5f),
-                new Vector2(lengthPx / _texture.Width, widthPx / _texture.Height),
+                new Vector2(0f, texture.Height * 0.5f),
+                new Vector2(lengthPx / texture.Width, widthPx / texture.Height),
                 SpriteEffects.None,
                 0.45f);
         }

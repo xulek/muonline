@@ -11,12 +11,17 @@ public sealed class TelemetryStore
     private readonly List<TelemetryEnvelope> _events;
     private readonly int _maxSnapshots;
     private readonly int _maxEvents;
-    private TelemetryEnvelope? _latest;
-    private TelemetryClientInfo? _client;
-    private string? _activeSessionId;
-    private DateTimeOffset? _connectedAtUtc;
+    private readonly List<Connection> _connections = new();
     private DateTimeOffset? _lastReceivedUtc;
-    private bool _pipeConnected;
+
+    internal sealed class Connection(TelemetryEnvelope hello)
+    {
+        public string SessionId { get; } = hello.SessionId;
+        public TelemetryClientInfo? Client { get; } = hello.Client;
+        public DateTimeOffset ConnectedAtUtc { get; } = DateTimeOffset.UtcNow;
+        public DateTimeOffset LastReceivedUtc { get; set; } = hello.TimestampUtc;
+        public TelemetryEnvelope? Latest { get; set; }
+    }
 
     public TelemetryStore(DiagnosticsServerOptions options)
     {
@@ -26,37 +31,39 @@ public sealed class TelemetryStore
         _events = new List<TelemetryEnvelope>(Math.Min(_maxEvents, 2_000));
     }
 
-    public void SetConnected(TelemetryEnvelope hello)
+    internal Connection SetConnected(TelemetryEnvelope hello)
     {
         lock (_gate)
         {
-            _pipeConnected = true;
-            _activeSessionId = hello.SessionId;
-            _client = hello.Client;
-            _connectedAtUtc = DateTimeOffset.UtcNow;
+            var connection = new Connection(hello);
+            // A replaced pipe must not become active again if the new one closes first.
+            _connections.RemoveAll(c => c.SessionId == connection.SessionId);
+            _connections.Add(connection);
             _lastReceivedUtc = hello.TimestampUtc;
+            return connection;
         }
     }
 
-    public void SetDisconnected(string? sessionId)
+    internal void SetDisconnected(Connection connection)
     {
+        // A reconnect can reuse the session ID before the old pipe has finished closing.
         lock (_gate)
-        {
-            if (sessionId is null || string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
-                _pipeConnected = false;
-        }
+            _connections.Remove(connection);
     }
 
-    public void Add(TelemetryEnvelope envelope)
+    internal bool Add(Connection connection, TelemetryEnvelope envelope)
     {
         lock (_gate)
         {
-            _activeSessionId = envelope.SessionId;
+            if (!_connections.Contains(connection) || envelope.SessionId != connection.SessionId)
+                return false;
+
             _lastReceivedUtc = envelope.TimestampUtc;
+            connection.LastReceivedUtc = envelope.TimestampUtc;
 
             if (envelope.Kind == TelemetryMessageKind.Snapshot && envelope.Snapshot is not null)
             {
-                _latest = envelope;
+                connection.Latest = envelope;
                 _snapshots.Add(envelope);
                 TrimList(_snapshots, _maxSnapshots);
             }
@@ -65,6 +72,7 @@ public sealed class TelemetryStore
                 _events.Add(envelope);
                 TrimList(_events, _maxEvents);
             }
+            return true;
         }
     }
 
@@ -72,25 +80,31 @@ public sealed class TelemetryStore
     {
         lock (_gate)
         {
+            var active = _connections.LastOrDefault();
             return new TelemetryStatus
             {
-                PipeConnected = _pipeConnected,
-                ActiveSessionId = _activeSessionId,
-                ConnectedAtUtc = _connectedAtUtc,
-                LastReceivedUtc = _lastReceivedUtc,
-                Client = _client,
-                Latest = _latest,
+                PipeConnected = active is not null,
+                ActiveSessionId = active?.SessionId,
+                ConnectedAtUtc = active?.ConnectedAtUtc,
+                LastReceivedUtc = active?.LastReceivedUtc ?? _lastReceivedUtc,
+                Client = active?.Client,
+                Latest = active is null ? _snapshots.LastOrDefault() : active.Latest,
                 SnapshotCount = _snapshots.Count,
                 EventCount = _events.Count
             };
         }
     }
 
-    public IReadOnlyList<TelemetryEnvelope> GetHistory(TimeSpan duration)
+    public IReadOnlyList<TelemetryEnvelope> GetHistory(TimeSpan duration, bool activeSessionOnly = false)
     {
         DateTimeOffset cutoff = DateTimeOffset.UtcNow - duration;
         lock (_gate)
-            return _snapshots.Where(x => x.TimestampUtc >= cutoff).ToArray();
+        {
+            string? session = activeSessionOnly
+                ? _connections.LastOrDefault()?.SessionId ?? _snapshots.LastOrDefault()?.SessionId
+                : null;
+            return _snapshots.Where(x => x.TimestampUtc >= cutoff && (session == null || x.SessionId == session)).ToArray();
+        }
     }
 
     public IReadOnlyList<TelemetryEnvelope> GetEvents(int limit)
@@ -108,7 +122,9 @@ public sealed class TelemetryStore
         {
             _snapshots.Clear();
             _events.Clear();
-            _latest = null;
+            _lastReceivedUtc = null;
+            foreach (var connection in _connections)
+                connection.Latest = null;
         }
     }
 

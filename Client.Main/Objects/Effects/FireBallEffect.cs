@@ -174,14 +174,12 @@ namespace Client.Main.Objects.Effects
                         for (int j = 0; j < 6; j++)
                             if (FpsCheck(1, factor))
                                 SpawnStone(_ballPosition, _ballAngle);
-                        if (FpsCheck(1, factor))
-                        {
-                            _explosionLive = true;
-                            _explosionLifeTime = 20f;
-                            _explosionPosition = _ballPosition + new Vector3(0f, 0f, 80f);
-                            Client.Main.Controllers.SoundController.Instance.PlayBuffer(ExplosionSound);
-                        }
+                        // Impact happens only once. Only the debris above is rate-limited.
                         _ballLive = false;
+                        _explosionLive = true;
+                        _explosionLifeTime = 20f;
+                        _explosionPosition = _ballPosition + new Vector3(0f, 0f, 80f);
+                        Client.Main.Controllers.SoundController.Instance.PlayBuffer(ExplosionSound);
                         goto particles;
                     }
                     _ballBlendMeshLight = (MuGame.Random.Next(4) + 4) * 0.1f;

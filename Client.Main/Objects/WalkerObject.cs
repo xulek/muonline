@@ -27,7 +27,12 @@ namespace Client.Main.Objects
         private bool _targetPositionDirty = true;
         private bool _pendingTerrainSnap;
         protected Queue<Vector2> _currentPath;   // FIFO – cheaper removal than List.RemoveAt(0)
+        private const int ServerWalkStepLimit = 15;
+        private List<Vector2> _remainingPath;
+        private int _nextSegmentOffset;
+        private bool _awaitingPath;
         private uint _moveRequestVersion;
+        internal uint MoveRequestVersion => _moveRequestVersion;
         private CancellationTokenSource _pathRequestCancellation;
 
         public static int LastPathLength { get; private set; }
@@ -90,7 +95,13 @@ namespace Client.Main.Objects
         public Vector2 Location
         {
             get => _location;
-            set => OnLocationChanged(_location, value);
+            set
+            {
+                // An absolute position update (ObjectMoved) supersedes a queued walk.
+                if (_movementIntent || value != _location)
+                    CancelMovement();
+                OnLocationChanged(_location, value);
+            }
         }
 
         public float ExtraHeight { get; set; }
@@ -125,6 +136,16 @@ namespace Client.Main.Objects
         }
 
         public Vector3 MoveTargetPosition { get; set; }
+
+        // A server relocation is not a walk onto a gate in the current world.
+        internal void SetServerLocation(Vector2 location, Direction direction)
+        {
+            CancelMovement();
+            _location = location;
+            Direction = direction;
+            SnapFacingToDirection();
+            InvalidateTerrainTarget();
+        }
 
         /// <summary>
         /// Invalidates the cached world-space target. The cache depends on the current
@@ -204,6 +225,7 @@ namespace Client.Main.Objects
             return distanceSq > 8f * 8f * tileSq ? 4 : 2;
         }
         public new ushort NetworkId { get; set; }
+        internal Client.Main.Core.Models.ScopeObject ScopeEntry { get; set; }
 
         public ushort idanim = 0;
 
@@ -247,10 +269,9 @@ namespace Client.Main.Objects
 
         public void Reset()
         {
-            _currentPath = null;
+            CancelMovement();
             MoveTargetPosition = Vector3.Zero;
             _walkDirection = Vector2.Zero;
-            _movementIntent = false;
             _targetPositionDirty = true;
             _nextDebuffTintCheckMs = 0d;
 
@@ -267,18 +288,19 @@ namespace Client.Main.Objects
         /// </summary>
         public void StopMovement()
         {
-            _currentPath?.Clear();
-            _currentPath = null;
+            CancelMovement();
 
-            // Freeze the object at its current rendered position
-            MoveTargetPosition = Position;
+            // Both movement targets must agree, even when stopped between tile centres.
+            float heightOffset = ExtraHeight + (World is WalkableWorldControl world ? world.ExtraHeight : 0f);
+            MoveTargetPosition = Position - Vector3.UnitZ * heightOffset;
+            _cachedTargetPosition = MoveTargetPosition;
+            _targetPositionDirty = false;
             _walkDirection = Vector2.Zero;
 
             // Update the logical tile position without invoking OnLocationChanged
             _location = new Vector2(
                 (int)(Position.X / Constants.TERRAIN_SCALE),
                 (int)(Position.Y / Constants.TERRAIN_SCALE));
-            _targetPositionDirty = true;
 
             // Align target angle with current rotation to prevent snapping
             _targetAngle = Angle;
@@ -347,16 +369,7 @@ namespace Client.Main.Objects
             if (IsMainWalker)
                 HandleMouseInput();
 
-            BeforeUpdatePosition(gameTime);
-            UpdatePosition(gameTime);
-
-            // Animation handled centrally to preserve cross-action blending
-
-            if (_currentPath != null && _currentPath.Count > 0 && !IsMoving)
-            {
-                var next = _currentPath.Dequeue();
-                MoveTowards(next, gameTime);
-            }
+            AdvanceMovement(gameTime);
 
             if (CurrentAction != _previousActionForSound)
             {
@@ -366,6 +379,24 @@ namespace Client.Main.Objects
                 }
                 _previousActionForSound = CurrentAction;
             }
+        }
+
+        internal virtual void UpdateOutsideView(GameTime gameTime)
+        {
+            if (_pendingTerrainSnap && World?.Terrain?.Status == GameControlStatus.Ready)
+                SnapToTerrainHeight(updateCamera: false);
+
+            if (_currentPath is { Count: > 0 } || IsMoving)
+                AdvanceMovement(gameTime);
+        }
+
+        private void AdvanceMovement(GameTime gameTime)
+        {
+            BeforeUpdatePosition(gameTime);
+            UpdatePosition(gameTime);
+
+            if (_currentPath is { Count: > 0 } && !IsMoving)
+                MoveTowards(_currentPath.Dequeue(), gameTime);
         }
 
         /// <summary>
@@ -380,6 +411,9 @@ namespace Client.Main.Objects
         {
             if (!_animationController.TryPlayAnimation(actionIndex, fromServer))
                 return false;
+
+            if (this is PlayerObject { IsDead: true } && (_movementIntent || IsMoving))
+                StopMovement();
 
             // If we re-trigger a one-shot while already in the same action, restart it.
             // This avoids "stuck" or jittery attacks/skills at low FPS / packet bursts.
@@ -402,15 +436,23 @@ namespace Client.Main.Objects
             PlayAction(actionIndex, false);
         }
 
+        protected bool CanMove => !IsDisposeRequested && this.IsAlive() &&
+            this is not PlayerObject { IsDead: true } && this is not MonsterObject { IsDead: true } &&
+            (!IsMainWalker || MuGame.Network?.GetCharacterState()?.IsTeleporting != true);
+
         public virtual void MoveTo(Vector2 targetLocation, bool sendToServer = true, bool usePathfinding = true)
         {
-            if (World == null || targetLocation == Location || !this.IsAlive())
+            if (World == null || !CanMove)
                 return;
 
-            if (IsMainWalker && MuGame.Network?.GetCharacterState()?.IsTeleporting == true)
+            if (targetLocation == Location)
+            {
+                if (sendToServer || _movementIntent)
+                    CancelMovement();
                 return;
+            }
 
-            _movementIntent = true;
+            uint requestVersion = BeginMovement();
             UpdateFacingFromVector(targetLocation - Location);
 
             if (this is PlayerObject player)
@@ -418,9 +460,6 @@ namespace Client.Main.Objects
 
             Vector2 startPos = new((int)Location.X, (int)Location.Y);
             WorldControl currentWorld = World;
-            uint requestVersion = unchecked(++_moveRequestVersion);
-
-            CancelPendingPathRequest();
 
             if (!usePathfinding)
             {
@@ -453,7 +492,7 @@ namespace Client.Main.Objects
         /// </summary>
         public void MoveFromServerWalk(Vector2 target, Vector2? source = null)
         {
-            if (World == null || !this.IsAlive())
+            if (World == null || !CanMove)
                 return;
 
             if (source.HasValue)
@@ -465,12 +504,13 @@ namespace Client.Main.Objects
             }
 
             if (target == Location)
+            {
+                CancelMovement();
                 return;
+            }
 
-            _movementIntent = true;
+            uint requestVersion = BeginMovement();
             Vector2 startPos = new((int)Location.X, (int)Location.Y);
-            uint requestVersion = unchecked(++_moveRequestVersion);
-            CancelPendingPathRequest();
 
             List<Vector2> path = Pathfinding.IsDirectPathWalkable(startPos, target, World)
                 ? Pathfinding.BuildDirectPath(startPos, target)
@@ -530,6 +570,8 @@ namespace Client.Main.Objects
             catch (Exception ex)
             {
                 Debug.WriteLine($"[WalkerObject] Pathfinding failed: {ex}");
+                MuGame.ScheduleOnMainThread(() =>
+                    ApplyPathOnMainThread(null, sendToServer, expectedWorld, startPos, requestVersion));
             }
             finally
             {
@@ -544,8 +586,29 @@ namespace Client.Main.Objects
             }
         }
 
-        private void CancelPendingPathRequest()
+        protected uint BeginMovement()
         {
+            CancelMovement();
+            _awaitingPath = true;
+            _movementIntent = true;
+            return _moveRequestVersion;
+        }
+
+        internal void CancelApproach(uint requestVersion)
+        {
+            // Finish the current tile, but never cancel a newer order.
+            if (_movementIntent && _moveRequestVersion == requestVersion)
+                CancelMovement();
+        }
+
+        protected virtual void CancelMovement()
+        {
+            // A completed worker can already have released its token and posted a main-thread callback.
+            unchecked { _moveRequestVersion++; }
+            _currentPath?.Clear();
+            _remainingPath = null;
+            _awaitingPath = false;
+            _movementIntent = false;
             var previous = Interlocked.Exchange(ref _pathRequestCancellation, null);
             if (previous == null)
                 return;
@@ -564,56 +627,58 @@ namespace Client.Main.Objects
             List<Vector2> path,
             bool sendToServer,
             WorldControl expectedWorld,
-            Vector2? pathStart = null,
-            uint requestVersion = 0,
-            byte[] preparedDirections = null)
+            Vector2 pathStart,
+            uint requestVersion,
+            byte[] preparedDirections = null,
+            int offset = 0)
         {
-            if (MuGame.Instance.ActiveScene?.World != expectedWorld || Status == GameControlStatus.Disposed)
+            if (requestVersion != _moveRequestVersion || Status == GameControlStatus.Disposed ||
+                World != expectedWorld)
                 return;
 
-            if (requestVersion != 0 && requestVersion != _moveRequestVersion)
+            _awaitingPath = false;
+            if (expectedWorld == null || MuGame.Instance?.ActiveScene?.World != expectedWorld ||
+                !CanMove || path == null || offset >= path.Count || Location != pathStart)
             {
-                // Ignore stale async path results from older movement requests.
-                return;
-            }
-
-            if (path == null || path.Count == 0)
-            {
-                _currentPath?.Clear();
-                _movementIntent = false;
+                CancelMovement();
                 return;
             }
 
             long applyStarted = Stopwatch.GetTimestamp();
             long queueStarted = applyStarted;
-            _currentPath ??= new Queue<Vector2>(Math.Max(16, path.Count));
+            bool publish = sendToServer && IsMainWalker;
+            int end = publish ? Math.Min(path.Count, offset + ServerWalkStepLimit) : path.Count;
+            _remainingPath = end < path.Count ? path : null;
+            _nextSegmentOffset = end;
+            _currentPath ??= new Queue<Vector2>(Math.Max(16, end - offset));
             _currentPath.Clear();
-            _currentPath.EnsureCapacity(path.Count);
-            for (int i = 0; i < path.Count; i++)
+            _currentPath.EnsureCapacity(end - offset);
+            for (int i = offset; i < end; i++)
                 _currentPath.Enqueue(path[i]);
             LastPathQueueMs = Stopwatch.GetElapsedTime(queueStarted).TotalMilliseconds;
 
             long facingStarted = Stopwatch.GetTimestamp();
-            UpdateFacingFromVector(path[0] - Location);
+            UpdateFacingFromVector(path[offset] - Location);
             LastPathFacingMs = Stopwatch.GetElapsedTime(facingStarted).TotalMilliseconds;
 
             LastPathBuildDirectionsMs = 0d;
             LastPathSendScheduleMs = 0d;
-            if (sendToServer && IsMainWalker)
+            if (publish)
             {
-                var start = pathStart ?? new Vector2((int)Location.X, (int)Location.Y);
                 long directionsStarted = Stopwatch.GetTimestamp();
-                preparedDirections ??= BuildServerDirections(path, start);
+                preparedDirections ??= BuildServerDirections(path, pathStart, offset);
                 LastPathBuildDirectionsMs = Stopwatch.GetElapsedTime(directionsStarted).TotalMilliseconds;
 
-                if (preparedDirections.Length > 0)
+                if (preparedDirections.Length != end - offset)
                 {
-                    // Packet construction and socket synchronization may run before the first
-                    // await. Defer the complete send so path publication remains a small mutation.
-                    long sendScheduleStarted = Stopwatch.GetTimestamp();
-                    _ = Task.Run(() => SendWalkDirectionsToServerSafelyAsync(preparedDirections, start));
-                    LastPathSendScheduleMs = Stopwatch.GetElapsedTime(sendScheduleStarted).TotalMilliseconds;
+                    CancelMovement();
+                    return;
                 }
+
+                // Submit in movement order before a new command can replace this segment.
+                long sendScheduleStarted = Stopwatch.GetTimestamp();
+                _ = SendWalkDirectionsToServerSafelyAsync(preparedDirections, pathStart, expectedWorld, requestVersion);
+                LastPathSendScheduleMs = Stopwatch.GetElapsedTime(sendScheduleStarted).TotalMilliseconds;
             }
 
             LastPathLength = path.Count;
@@ -646,7 +711,7 @@ namespace Client.Main.Objects
             SetFacingAngleZ(angle.Z, immediate: true);
         }
 
-        private static byte[] BuildServerDirections(List<Vector2> path, Vector2 startPos)
+        private static byte[] BuildServerDirections(List<Vector2> path, Vector2 startPos, int offset = 0)
         {
             if (path == null || path.Count == 0)
                 return Array.Empty<byte>();
@@ -669,7 +734,7 @@ namespace Client.Main.Objects
                 };
             }
 
-            int count = Math.Min(path.Count, 15);
+            int count = Math.Min(path.Count - offset, ServerWalkStepLimit);
             var result = new byte[count];
             var directionMap = MuGame.Network?.GetDirectionMap();
             Vector2 current = startPos;
@@ -677,7 +742,7 @@ namespace Client.Main.Objects
 
             for (int i = 0; i < count; i++)
             {
-                Vector2 step = path[i];
+                Vector2 step = path[offset + i];
                 byte clientDirection = GetClientDirectionCode(current, step);
                 if (clientDirection > 7)
                     break;
@@ -698,23 +763,28 @@ namespace Client.Main.Objects
             return result;
         }
 
-        private async Task SendWalkDirectionsToServerSafelyAsync(byte[] directions, Vector2 startPos)
+        private async Task SendWalkDirectionsToServerSafelyAsync(
+            byte[] directions, Vector2 startPos, WorldControl expectedWorld, uint requestVersion)
         {
-            try
-            {
-                var network = MuGame.Network;
-                if (network == null || directions == null || directions.Length == 0)
-                    return;
+            var network = MuGame.Network;
+            if (network == null || network.CurrentState == Core.Client.ClientConnectionState.Initial)
+                return;
 
-                await network.SendWalkRequestAsync(
-                    (byte)startPos.X,
-                    (byte)startPos.Y,
-                    directions).ConfigureAwait(false);
-            }
-            catch (Exception ex)
+            if (await network.SendWalkRequestAsync((byte)startPos.X, (byte)startPos.Y, directions).ConfigureAwait(false))
+                return;
+
+            // Failure of an older segment must never cancel a newer order or a different world.
+            void StopFailedWalk()
             {
-                Debug.WriteLine($"[WalkerObject] Failed to send walk path: {ex}");
+                if (requestVersion == _moveRequestVersion && World == expectedWorld && IsMainWalker &&
+                    Status != GameControlStatus.Disposed && ReferenceEquals(network, MuGame.Network))
+                    StopMovement();
             }
+
+            if (MuGame.IsMainThread)
+                StopFailedWalk();
+            else
+                MuGame.ScheduleOnMainThread(StopFailedWalk, MainThreadDispatcher.WorkPriority.High);
         }
 
         // Private Methods
@@ -739,6 +809,13 @@ namespace Client.Main.Objects
                 return;
 
             UpdateMoveTargetPosition(gameTime);
+
+            // Wait for the last tile centre before publishing the next packet from that tile.
+            if (_remainingPath != null && _currentPath.Count == 0 && !IsMoving)
+            {
+                ApplyPathOnMainThread(_remainingPath, true, walkableWorld, _remainingPath[_nextSegmentOffset - 1],
+                    _moveRequestVersion, offset: _nextSegmentOffset);
+            }
 
             float worldExtraHeight = walkableWorld.ExtraHeight;
             float deltaTime = (float)gameTime.ElapsedGameTime.TotalSeconds;
@@ -820,7 +897,7 @@ namespace Client.Main.Objects
                 if (!hasNext && distance <= step)
                 {
                     position = target;
-                    if (_currentPath == null || _currentPath.Count == 0)
+                    if (!_awaitingPath && _remainingPath == null && (_currentPath == null || _currentPath.Count == 0))
                         _movementIntent = false;
                     break;
                 }
@@ -939,7 +1016,8 @@ namespace Client.Main.Objects
 
         private void MoveTowards(Vector2 target, GameTime gameTime)
         {
-            Location = target;
+            // Advance the current walk without invalidating the rest of its steps.
+            OnLocationChanged(_location, target);
 
             if (this is MonsterObject monster)
             {
@@ -1018,7 +1096,7 @@ namespace Client.Main.Objects
 
         public override void Dispose()
         {
-            CancelPendingPathRequest();
+            CancelMovement();
             base.Dispose();
         }
 
@@ -1035,7 +1113,7 @@ namespace Client.Main.Objects
         {
             if (!ReferenceEquals(newWorld, prevWorld))
             {
-                CancelPendingPathRequest();
+                CancelMovement();
                 _targetPositionDirty = true;
                 _pendingTerrainSnap = newWorld is WalkableWorldControl;
                 MoveTargetPosition = Vector3.Zero;

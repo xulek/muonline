@@ -70,8 +70,7 @@ namespace Client.Main.Scenes
                     FocusControl?.OnFocus();
                 }
 
-                Cursor?.BringToFront();
-                DebugPanel?.BringToFront();
+                EnsureOverlayOrder();
             }
         }
 
@@ -101,23 +100,10 @@ namespace Client.Main.Scenes
 
             _logger?.LogInformation("ServerConfigScene: host={Host}, port={Port}", host, port);
 
-            MuGame.AppSettings.ConnectServerHost = host;
-            MuGame.AppSettings.ConnectServerPort = port;
+            MuGame.Network?.UpdateConnectServerSettings(host, port);
             MuGame.PersistConnectSettings(host, port);
 
-            var network = MuGame.Network;
-            if (network != null)
-            {
-                network.UpdateConnectServerSettings(host, port);
-                _ = network.ForceReconnectToConnectServerAsync().ContinueWith(t =>
-                {
-                    if (t.Exception != null)
-                    {
-                        _logger?.LogWarning(t.Exception, "Failed to reconnect with updated server settings; continuing to LoginScene.");
-                    }
-                });
-            }
-
+            // LoginScene initiates the first connection with the confirmed Android settings.
             MuGame.Instance.ChangeScene(new LoginScene());
         }
 

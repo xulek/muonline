@@ -39,6 +39,7 @@ namespace Client.Main.Scenes
         private bool _initialLoadComplete = false;
         private int _currentCharacterIndex = -1;
         private bool _isSelectionInProgress = false;
+        private int _selectionAttempt;
         private Texture2D _backgroundTexture;
         private LoadingScreenView _loadingView;
         private bool _previousDayNightEnabled;
@@ -85,6 +86,14 @@ namespace Client.Main.Scenes
 
             SubscribeToNetworkEvents();
             ApplyUiThemeVisibility();
+        }
+
+        public override void OnActivated()
+        {
+            base.OnActivated();
+            // A disconnect during initialization arrived while the previous scene was active.
+            if (Status == GameControlStatus.Ready && _networkManager.CurrentState == ClientConnectionState.Disconnected)
+                RequestReturnToLogin();
         }
 
         private void DisableDayNightCycleForScene()
@@ -390,8 +399,7 @@ namespace Client.Main.Scenes
                         _roster?.BringToFront();
                         _enterGameButton?.BringToFront();
                         _backButton?.BringToFront();
-                        Cursor?.BringToFront();
-                        DebugPanel?.BringToFront();
+                        EnsureOverlayOrder();
                     }
                 });
             }
@@ -419,7 +427,7 @@ namespace Client.Main.Scenes
 
         public void CharacterSelected(string characterName)
         {
-            if (_loadingScreen != null && _loadingScreen.Visible)
+            if (_isSelectionInProgress || (_loadingScreen != null && _loadingScreen.Visible))
             {
                 _logger.LogInformation("Character selection attempted while loading screen is visible. Ignoring.");
                 return;
@@ -447,12 +455,9 @@ namespace Client.Main.Scenes
             _characterController?.SetActiveCharacter(_currentCharacterIndex);
 
             ClientConnectionState currentState = _networkManager.CurrentState;
-            bool canSelect = currentState == ClientConnectionState.ConnectedToGameServer ||
-                             currentState == ClientConnectionState.SelectingCharacter;
-
-            if (!canSelect)
+            if (currentState != ClientConnectionState.ConnectedToGameServer)
             {
-                _logger.LogWarning("Character selection attempted but NetworkManager state is not ConnectedToGameServer or SelectingCharacter. State: {State}", currentState);
+                _logger.LogWarning("Cannot select a character in state {State}.", currentState);
                 MessageWindow.Show($"Cannot select character. Invalid network state: {currentState}");
                 _selectedCharacterInfo = null;
                 return;
@@ -461,8 +466,7 @@ namespace Client.Main.Scenes
             _logger.LogInformation("Character '{CharacterName}' (Class: {Class}) selected in scene. Sending request...",
                                    _selectedCharacterInfo.Value.Name, _selectedCharacterInfo.Value.Class);
 
-            DisableInteractionDuringSelection(characterName);
-            _ = _networkManager.SendSelectCharacterRequestAsync(characterName);
+            _ = RequestCharacterSelectionAsync(characterName);
         }
 
         public override void Dispose()
@@ -531,13 +535,24 @@ namespace Client.Main.Scenes
         private void HandleLogoutResponseReceived(object sender, LogOutType logoutType)
         {
             _logger.LogInformation("SelectCharacterScene.HandleLogoutResponseReceived: Type={Type}", logoutType);
-            // Intentional logout handling is now done in HandleConnectionStateChange
-            // which reacts to the Disconnected state after logout
+            // An explicit return to the roster ends the selection before its timeout can fire.
+            if (logoutType == LogOutType.BackToCharacterSelection && MuGame.Instance.ActiveScene == this &&
+                _networkManager.CurrentState == ClientConnectionState.ConnectedToGameServer &&
+                (_selectedCharacterInfo.HasValue || _isIntentionalLogout))
+            {
+                ++_selectionAttempt;
+                _isIntentionalLogout = false;
+                EnableInteractionAfterSelection();
+            }
         }
 
         private void HandleCharacterListReceived(object sender,
             List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> characters)
         {
+            if (_selectedCharacterInfo.HasValue || _isIntentionalLogout ||
+                _networkManager.CurrentState != ClientConnectionState.ConnectedToGameServer)
+                return;
+
             var snapshot = characters?.ToList()
                 ?? new List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)>();
             _logger.LogInformation(
@@ -563,16 +578,20 @@ namespace Client.Main.Scenes
             CancellationToken cancellationToken)
         {
             await _characterRefreshLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            bool refreshing = false;
             try
             {
                 await MuGame.YieldToNextFrameAsync(
                     "CharacterSelection.Refresh.Begin",
                     MainThreadDispatcher.WorkPriority.High);
 
-                if (MuGame.Instance.ActiveScene != this || _characterController == null || _selectWorld == null)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (MuGame.Instance.ActiveScene != this || _characterController == null || _selectWorld == null ||
+                    _isSelectionInProgress || _networkManager.CurrentState != ClientConnectionState.ConnectedToGameServer)
                     return;
 
                 string selectedName = _currentlySelectedCharacterName;
+                refreshing = true;
                 _isSelectionInProgress = true;
                 RefreshSelectionUi();
 
@@ -588,7 +607,7 @@ namespace Client.Main.Scenes
                     cancellationToken);
 
                 cancellationToken.ThrowIfCancellationRequested();
-                if (MuGame.Instance.ActiveScene != this)
+                if (MuGame.Instance.ActiveScene != this || _networkManager.CurrentState != ClientConnectionState.ConnectedToGameServer)
                     return;
 
                 int selectedIndex = -1;
@@ -624,9 +643,12 @@ namespace Client.Main.Scenes
             }
             finally
             {
-                _isSelectionInProgress = false;
-                if (MuGame.Instance.ActiveScene == this)
-                    RefreshSelectionUi();
+                if (refreshing)
+                {
+                    _isSelectionInProgress = false;
+                    if (MuGame.Instance.ActiveScene == this)
+                        RefreshSelectionUi();
+                }
                 _characterRefreshLock.Release();
             }
         }
@@ -658,7 +680,9 @@ namespace Client.Main.Scenes
             MuGame.ScheduleOnMainThread(() =>
             {
                 _logger.LogInformation("--- SelectCharacterScene.HandleEnteredGame (UI Thread): Executing scheduled scene change...");
-                if (MuGame.Instance.ActiveScene == this)
+                if (MuGame.Instance.ActiveScene == this && !_returnToLoginRequested &&
+                    _networkManager.CurrentState == ClientConnectionState.InGame &&
+                    _selectedCharacterInfo?.Name == characterInfo.Name)
                 {
                     try
                     {
@@ -682,10 +706,12 @@ namespace Client.Main.Scenes
         {
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (MuGame.Instance.ActiveScene != this || _returnToLoginRequested)
+                    return;
                 _logger.LogError("SelectCharacterScene received NetworkError: {Error}", errorMessage);
                 MessageWindow.Show($"Network Error: {errorMessage}");
-                EnableInteractionAfterSelection();
-                RequestReturnToLogin();
+                if (_networkManager.CurrentState == ClientConnectionState.Disconnected)
+                    RequestReturnToLogin();
             });
         }
 
@@ -694,7 +720,8 @@ namespace Client.Main.Scenes
             MuGame.ScheduleOnMainThread(() =>
             {
                 _logger.LogDebug("SelectCharacterScene received ConnectionStateChanged: {NewState}", newState);
-                if (newState == ClientConnectionState.Disconnected)
+                if (newState == ClientConnectionState.Disconnected && !_returnToLoginRequested &&
+                    MuGame.Instance.ActiveScene == this && _networkManager.CurrentState == newState)
                 {
                     if (_isIntentionalLogout)
                     {
@@ -718,6 +745,25 @@ namespace Client.Main.Scenes
 
             _returnToLoginRequested = true;
             MuGame.Instance.ChangeScene<LoginScene>();
+        }
+
+        private async Task RequestCharacterSelectionAsync(string characterName)
+        {
+            int attempt = ++_selectionAttempt;
+            DisableInteractionDuringSelection(characterName);
+            if (await _networkManager.SendSelectCharacterRequestAsync(characterName))
+                return;
+
+            MuGame.ScheduleOnMainThread(() =>
+            {
+                if (MuGame.Instance.ActiveScene != this || attempt != _selectionAttempt ||
+                    _isIntentionalLogout || _selectedCharacterInfo?.Name != characterName ||
+                    _networkManager.CurrentState != ClientConnectionState.ConnectedToGameServer)
+                    return;
+
+                EnableInteractionAfterSelection();
+                MessageWindow.Show("Could not select the character. Please try again.");
+            });
         }
 
         private void DisableInteractionDuringSelection(string characterName)
@@ -916,6 +962,10 @@ namespace Client.Main.Scenes
         {
             // Wait for server to process creation
             await Task.Delay(2000);
+            await MuGame.YieldToNextFrameAsync("CharacterSelection.RefreshAfterCreation");
+            if (MuGame.Instance?.ActiveScene != this || _isSelectionInProgress ||
+                _networkManager.CurrentState != ClientConnectionState.ConnectedToGameServer)
+                return;
 
             _logger.LogInformation("Requesting updated character list after creation...");
             var characterService = _networkManager?.GetCharacterService();
@@ -1142,29 +1192,11 @@ namespace Client.Main.Scenes
             base.Draw(gameTime);
         }
 
-        protected override void DrawInterface(GameTime gameTime)
-        {
-            base.DrawInterface(gameTime);
-            // Cursor and debug panel on top of the 3D world and the interface
-            DrawCursorOverlay(gameTime);
-        }
-
-        private void DrawCursorOverlay(GameTime gameTime)
-        {
-            // Draw cursor and debug panel on top of everything
-            using (var scope = new SpriteBatchScope(
-                GraphicsManager.Instance.Sprite, SpriteSortMode.Deferred,
-                BlendState.AlphaBlend, SamplerState.LinearClamp,
-                DepthStencilState.None, RasterizerState.CullNone,
-                null, UiScaler.SpriteTransform))
-            {
-                Cursor?.Draw(gameTime);
-                DebugPanel?.Draw(gameTime);
-            }
-        }
-
         private void OnEnterGameButtonClick(object sender, EventArgs e)
         {
+            if (_isSelectionInProgress)
+                return;
+
             if (string.IsNullOrEmpty(_currentlySelectedCharacterName))
             {
                 MessageWindow.Show("Please select a character first.");
@@ -1185,12 +1217,9 @@ namespace Client.Main.Scenes
             _characterController?.SetActiveCharacter(_currentCharacterIndex);
 
             ClientConnectionState currentState = _networkManager.CurrentState;
-            bool canSelect = currentState == ClientConnectionState.ConnectedToGameServer ||
-                             currentState == ClientConnectionState.SelectingCharacter;
-
-            if (!canSelect)
+            if (currentState != ClientConnectionState.ConnectedToGameServer)
             {
-                _logger.LogWarning("Character selection attempted but NetworkManager state is not ConnectedToGameServer or SelectingCharacter. State: {State}", currentState);
+                _logger.LogWarning("Cannot select a character in state {State}.", currentState);
                 MessageWindow.Show($"Cannot select character. Invalid network state: {currentState}");
                 _selectedCharacterInfo = null;
                 return;
@@ -1199,13 +1228,12 @@ namespace Client.Main.Scenes
             _logger.LogInformation("Character '{CharacterName}' (Class: {Class}) selected in scene. Sending request...",
                                    _selectedCharacterInfo.Value.Name, _selectedCharacterInfo.Value.Class);
 
-            DisableInteractionDuringSelection(_currentlySelectedCharacterName);
-            _ = _networkManager.SendSelectCharacterRequestAsync(_currentlySelectedCharacterName);
+            _ = RequestCharacterSelectionAsync(_selectedCharacterInfo.Value.Name);
         }
 
         private void OnExitButtonClick(object sender, EventArgs e)
         {
-            if (_isIntentionalLogout)
+            if (_isIntentionalLogout || _isSelectionInProgress)
                 return;
 
             _logger.LogInformation("Exit button clicked - returning to login.");

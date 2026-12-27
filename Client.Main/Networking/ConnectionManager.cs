@@ -27,6 +27,8 @@ namespace Client.Main.Networking
         private readonly SimpleModulusKeys _decryptKeys; // Decryption keys for SimpleModulus
 
         // --- State Fields ---
+        private readonly object _connectionSync = new();
+        private long _connectionGeneration;
         // These are volatile during the connect/disconnect cycle
         private SocketConnection _socketConnection;    // Underlying socket connection
         private IConnection _connection;               // Abstraction for network connection (potentially encrypted)
@@ -89,16 +91,21 @@ namespace Client.Main.Networking
         /// <returns>True if the connection infrastructure was successfully established; otherwise, false.</returns>
         public async Task<bool> ConnectAsync(string host, int port, bool useEncryption, CancellationToken cancellationToken = default)
         {
-            if (IsConnected)
+            long generation;
+            Task cleanup;
+            lock (_connectionSync)
             {
-                _logger.LogWarning("🔌 Already connected. Disconnect first before connecting to {Host}:{Port}.", host, port);
-                return false;
+                if (IsConnected || cancellationToken.IsCancellationRequested)
+                    return false;
+
+                generation = ++_connectionGeneration;
+                cleanup = CleanupCurrentConnectionAsync();
             }
 
             _logger.LogInformation("🔌 Attempting connection infrastructure setup for {Host}:{Port} (Encryption: {UseEncryption})...", host, port, useEncryption);
 
             // --- STEP 1: Ensure previous connection state is fully cleaned up ---
-            await CleanupCurrentConnectionAsync();
+            await cleanup;
             _logger.LogDebug("Pre-connection cleanup completed.");
 
             // --- STEP 2: Create NEW resources using LOCAL variables ---
@@ -146,12 +153,21 @@ namespace Client.Main.Networking
                 _logger.LogDebug("Created new CTS HashCode {CtsHash} for Connection HashCode {ConnHash}", newReceiveCts.GetHashCode(), newConnection.GetHashCode());
 
                 // --- STEP 3: Assign NEW resources to class fields ONLY AFTER success ---
-                _socketConnection = newSocketConn;
-                _connection = newConnection;
-                _receiveCts = newReceiveCts;
+                lock (_connectionSync)
+                {
+                    if (generation == _connectionGeneration && !cancellationToken.IsCancellationRequested)
+                    {
+                        _socketConnection = newSocketConn;
+                        _connection = newConnection;
+                        _receiveCts = newReceiveCts;
+                        _logger.LogInformation("✅ Connection infrastructure established, ready to start listening.");
+                        return true;
+                    }
+                }
 
-                _logger.LogInformation("✅ Connection infrastructure established, ready to start listening.");
-                return true;
+                // A newer attempt or disconnect won while DNS or the socket was pending.
+                await CleanupTemporaryResourcesAsync(newSocketConn, newConnection, newReceiveCts);
+                return false;
             }
             catch (SocketException ex)
             {
@@ -183,13 +199,13 @@ namespace Client.Main.Networking
         /// Starts the background packet receiving loop for the established connection.
         /// Should only be called after ConnectAsync returns true.
         /// </summary>
-        /// <param name="externalCancellationToken">Optional external cancellation token to link with the internal CTS.</param>
+        /// <param name="externalCancellationToken">Prevents startup if the owning manager has been cancelled.</param>
         public void StartReceiving(CancellationToken externalCancellationToken = default)
         {
             var currentConnection = _connection;
             var currentCts = _receiveCts;
 
-            if (currentConnection == null || currentCts == null || currentCts.IsCancellationRequested)
+            if (currentConnection == null || currentCts == null || currentCts.IsCancellationRequested || externalCancellationToken.IsCancellationRequested)
             {
                 _logger.LogError("Cannot start receiving: Connection (IsNull={ConnNull}) or CTS (IsNull={CtsNull}, IsCancelled={CtsCancelled}) is not valid.",
                     currentConnection == null, currentCts == null, currentCts?.IsCancellationRequested);
@@ -198,8 +214,7 @@ namespace Client.Main.Networking
 
             try
             {
-                var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(currentCts.Token, externalCancellationToken);
-                _logger.LogDebug("Explicitly starting BeginReceiveAsync for Connection HashCode {HashCode} with linked CTS (Internal CTS HashCode: {CtsHash}).",
+                _logger.LogDebug("Explicitly starting BeginReceiveAsync for Connection HashCode {HashCode} (Internal CTS HashCode: {CtsHash}).",
                     currentConnection.GetHashCode(), currentCts.GetHashCode());
                 _ = currentConnection.BeginReceiveAsync();
                 _logger.LogInformation("👂 Started listening for packets on connection (Connection HashCode: {ConnHash}).", currentConnection.GetHashCode());
@@ -219,9 +234,20 @@ namespace Client.Main.Networking
         /// </summary>
         public async Task DisconnectAsync()
         {
-            var connectionToDisconnect = _connection;
-            var socketToDisconnect = _socketConnection;
-            var ctsToCancel = _receiveCts;
+            IConnection connectionToDisconnect;
+            SocketConnection socketToDisconnect;
+            CancellationTokenSource ctsToCancel;
+            lock (_connectionSync)
+            {
+                ++_connectionGeneration;
+                connectionToDisconnect = _connection;
+                socketToDisconnect = _socketConnection;
+                ctsToCancel = _receiveCts;
+                // A retry can start while the old pipe is still draining. Only this call owns it.
+                _connection = null;
+                _socketConnection = null;
+                _receiveCts = null;
+            }
 
             if (connectionToDisconnect != null && connectionToDisconnect.Connected)
             {
@@ -263,13 +289,13 @@ namespace Client.Main.Networking
                 _logger.LogInformation("🔌 No active connection found to disconnect, or already disconnected.");
             }
 
-            await CleanupCurrentConnectionAsync();
+            await CleanupConnectionAsync(connectionToDisconnect, socketToDisconnect, ctsToCancel);
         }
 
         /// <summary>
         /// Cleans up resources associated with the CURRENT connection fields.
         /// </summary>
-        private async Task CleanupCurrentConnectionAsync()
+        private Task CleanupCurrentConnectionAsync()
         {
             _logger.LogDebug("CleanupCurrentConnectionAsync started...");
 
@@ -280,7 +306,11 @@ namespace Client.Main.Networking
             _connection = null;
             _socketConnection = null;
             _receiveCts = null;
+            return CleanupConnectionAsync(connectionToClean, socketToClean, ctsToClean);
+        }
 
+        private async Task CleanupConnectionAsync(IConnection connectionToClean, SocketConnection socketToClean, CancellationTokenSource ctsToClean)
+        {
             if (ctsToClean != null)
             {
                 if (!ctsToClean.IsCancellationRequested)

@@ -229,15 +229,20 @@ namespace Client.Main.Helpers
             ControlRemoved?.Invoke(control);
         }
 
-        public void Clear()
+        public void Clear() => ClearAndGetRemoved();
+
+        // Return exactly the entries detached under the lock. Removal callbacks may
+        // add controls again, so the caller cannot reconstruct this list afterwards.
+        internal T[] ClearAndGetRemoved()
         {
             T[] controls;
             lock (_lock)
             {
-                controls = _controls.ToArray();
+                controls = _snapshotDirty ? _controls.ToArray() : _snapshot;
                 _controls.Clear();
                 _membership?.Clear();
-                InvalidateSnapshot();
+                _snapshot = Array.Empty<T>();
+                _snapshotDirty = false;
                 Volatile.Write(ref _count, 0);
             }
 
@@ -246,6 +251,8 @@ namespace Client.Main.Helpers
                 control.Parent = null;
                 ControlRemoved?.Invoke(control);
             }
+
+            return controls;
         }
 
         bool ICollection<T>.Remove(T control)

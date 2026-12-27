@@ -276,6 +276,7 @@ namespace Client.Main.Objects
             {
                 InstanceCount = 0;
                 QueueSignature = EmptySignature;
+                PoseSource = null;
             }
 
             public void Dispose()
@@ -492,10 +493,7 @@ namespace Client.Main.Objects
         private static void ClearStaticMapTransparentQueues()
         {
             for (int i = 0; i < _staticMapTransparentActiveBatches.Count; i++)
-            {
                 _staticMapTransparentActiveBatches[i].ResetQueue();
-                _staticMapTransparentActiveBatches[i].PoseSource = null;
-            }
             _staticMapTransparentActiveBatches.Clear();
         }
 
@@ -1044,18 +1042,18 @@ namespace Client.Main.Objects
         private static bool HasPendingWalkerCrowdLegacyInstancingBatches() => _walkerCrowdInstancingActiveBatches.Count > 0;
 
         /// <summary>
-        /// Clears only per-frame, world-scoped instance queues. Persistent geometry buffers stay
-        /// cached, but no transform, pose row or side-pass from the disposed world can be drawn
-        /// by the next scene. This must run on the main/render thread during world transitions.
+        /// Release instance buffers and texture-keyed batches on the render thread when changing
+        /// worlds or replacing textures. Shared BMD geometry remains owned by the loader.
         /// </summary>
         internal static void ResetWorldScopedInstancingState()
         {
             DisposeStaticMapInstancingBatches();
             ClearWalkerCrowdLegacyInstancingQueues();
-            ClearWalkerCrowdMultiPoseQueues();
-            ClearWalkerCrowdTransparentQueues();
-            _walkerCrowdPaletteReadyFrame = -1;
-            ClearStaticMapTransparentQueues();
+            foreach (var batch in _walkerCrowdInstancingBatches.Values)
+                batch.Dispose();
+
+            _walkerCrowdInstancingBatches.Clear();
+            DisposeWalkerCrowdMultiPoseGpuResources();
         }
 
         private static void DisposeStaticMapInstancingBatches()
@@ -1071,6 +1069,12 @@ namespace Client.Main.Objects
 
             _staticMapShadowInstancingBatches.Clear();
             _staticMapShadowInstancingActiveBatches.Clear();
+
+            foreach (var batch in _staticMapTransparentBatches.Values)
+                batch.Dispose();
+
+            _staticMapTransparentBatches.Clear();
+            _staticMapTransparentActiveBatches.Clear();
         }
 
         private static bool UploadStaticMapInstances(GraphicsDevice device, StaticMapInstancingBatch batch, long worldId, bool cacheUploads)
@@ -1161,7 +1165,11 @@ namespace Client.Main.Objects
         private static void ClearWalkerCrowdLegacyInstancingQueues()
         {
             for (int i = 0; i < _walkerCrowdInstancingActiveBatches.Count; i++)
-                _walkerCrowdInstancingActiveBatches[i].Instances.Clear();
+            {
+                var batch = _walkerCrowdInstancingActiveBatches[i];
+                batch.Instances.Clear();
+                batch.PoseSource = null;
+            }
 
             _walkerCrowdInstancingActiveBatches.Clear();
         }
@@ -1578,6 +1586,7 @@ namespace Client.Main.Objects
                 LinkParentAnimation ||
                 ParentBoneLink >= 0 ||
                 HasAnimatedCurrentAction() ||
+                _bufferShaderConfig != CurrentShaderConfig ||
                 _invalidatedBufferFlags != MeshDirtyFlags.None)
             {
                 return false;

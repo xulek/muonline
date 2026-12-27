@@ -8,6 +8,8 @@ using Client.Main.Models;
 using Client.Main.Worlds;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Input;
+using Microsoft.Win32.SafeHandles;
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -74,6 +76,7 @@ namespace Client.Main.Scenes
 
         private CancellationTokenSource _loadingCts;
         private bool _isDisposed;
+        private volatile bool _canRetry;
 
         private readonly string _dataPathUrl = Constants.DataPathUrl;
 
@@ -235,12 +238,17 @@ namespace Client.Main.Scenes
 
             try
             {
-                string localZip = Path.Combine(Constants.DataPath, "Data.zip");
                 string extractPath = Constants.DataPath;
+                string localZip = Path.Combine(extractPath, "Data.zip");
+                string pendingInstall = Path.Combine(extractPath, ".mu-installing");
 
                 EnsureDirectoryExists(extractPath);
 
-                if (CheckAssetsExist(extractPath))
+                // Manual installations have no marker. An interrupted extraction must
+                // finish even when its first few entries already include the login files.
+                bool resume = File.Exists(pendingInstall);
+                bool install = resume || !CheckAssetsExist(extractPath);
+                if (!install)
                 {
                     UpdateProgress(p =>
                     {
@@ -251,28 +259,65 @@ namespace Client.Main.Scenes
                 }
                 else
                 {
-                    await DownloadAndExtractAssetsAsync(localZip, extractPath, ct);
+                    if (!resume || !File.Exists(localZip))
+                    {
+                        await DownloadAssetsAsync(localZip + ".part", ct);
+                        ct.ThrowIfCancellationRequested();
+                        File.Move(localZip + ".part", localZip, overwrite: true);
+                        File.WriteAllText(pendingInstall, string.Empty);
+                    }
+
+                    UpdateProgress(p =>
+                    {
+                        p.StatusText = "Extracting...";
+                        p.IsDownloading = false;
+                        p.Progress = 0f;
+                    });
+
+                    try
+                    {
+                        await ExtractZipWithProgressAsync(localZip, extractPath, ct);
+                        if (!CheckAssetsExist(extractPath))
+                            throw new InvalidDataException("Required login data is missing from the archive.");
+                    }
+                    catch (InvalidDataException)
+                    {
+                        // Redownload invalid archives. Ordinary I/O failures leave the ZIP for retry.
+                        SafeDeleteFile(localZip);
+                        throw;
+                    }
                 }
 
+                ct.ThrowIfCancellationRequested();
                 await GateDataManager.Instance.LoadData();
                 await SkillDatabase.Initialize();
+                ct.ThrowIfCancellationRequested();
+                if (install)
+                {
+                    File.Delete(pendingInstall);
+                    SafeDeleteFile(localZip);
+                }
 
                 await TransitionToNextSceneAsync(ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 Debug.WriteLine("[LoadScene] Loading cancelled.");
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[LoadScene] Critical error: {ex}");
-                UpdateProgress(p => p.StatusText = $"Error: {ex.Message}");
-                await Task.Delay(5000, CancellationToken.None);
-                await TransitionToNextSceneAsync(CancellationToken.None);
+                UpdateProgress(p =>
+                {
+                    p.StatusText = $"Tap or press Enter to retry. Error: {ex.Message}";
+                    p.IsDownloading = false;
+                    p.Progress = 0f;
+                });
+                _canRetry = true;
             }
         }
 
-        private async Task DownloadAndExtractAssetsAsync(string localZip, string extractPath, CancellationToken ct)
+        private async Task DownloadAssetsAsync(string localZip, CancellationToken ct)
         {
             string[] urls = {
             //    _dataPathUrl,
@@ -320,19 +365,6 @@ namespace Client.Main.Scenes
 
             if (lastError != null)
                 throw new InvalidOperationException("Failed to download from all sources.", lastError);
-
-            // Extract
-            UpdateProgress(p =>
-            {
-                p.StatusText = "Extracting...";
-                p.IsDownloading = false;
-                p.Progress = 0f;
-            });
-
-            await ExtractZipWithProgressAsync(localZip, extractPath, ct);
-
-            UpdateProgress(p => p.StatusText = "Cleaning up...");
-            SafeDeleteFile(localZip);
         }
 
         private async Task TransitionToNextSceneAsync(CancellationToken ct)
@@ -354,11 +386,20 @@ namespace Client.Main.Scenes
             });
 
             var nextScene = (BaseScene)Activator.CreateInstance(nextSceneType)!;
-            await nextScene.InitializeWithProgressReporting((text, prog) =>
-                UpdateProgress(p => { p.StatusText = text; p.Progress = prog; }));
+            try
+            {
+                await nextScene.InitializeWithProgressReporting((text, prog) =>
+                    UpdateProgress(p => { p.StatusText = text; p.Progress = prog; }));
 
-            UpdateProgress(p => { p.StatusText = "Starting..."; p.Progress = 1f; });
-            await Task.Delay(200, ct);
+                UpdateProgress(p => { p.StatusText = "Starting..."; p.Progress = 1f; });
+                await Task.Delay(200, ct);
+                ct.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                MuGame.ScheduleOnMainThread(nextScene.Dispose);
+                throw;
+            }
             MuGame.Instance.ChangeScene(nextScene);
         }
 
@@ -370,18 +411,33 @@ namespace Client.Main.Scenes
         {
             // Step 1: Get file info
             var (totalSize, supportsRanges) = await GetFileInfoAsync(url, ct);
+            ct.ThrowIfCancellationRequested();
 
             Debug.WriteLine($"[LoadScene] File size: {totalSize}, Ranges: {supportsRanges}");
 
             // Step 2: Choose download strategy
-            if (totalSize > 0 && supportsRanges && totalSize > ChunkSize * 2)
+            if (supportsRanges && totalSize > ChunkSize * 2)
             {
-                await DownloadParallelAsync(url, destination, totalSize, ct);
+                try
+                {
+                    await DownloadParallelAsync(url, destination, totalSize, ct);
+                    return;
+                }
+                catch (InvalidRangeResponseException)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Debug.WriteLine("[LoadScene] Server ignored or changed the requested range. Restarting with one GET.");
+                    while (_speedSamples.TryDequeue(out _)) { }
+                    totalSize = -1; // The HEAD response may describe an older version.
+                }
             }
-            else
-            {
-                await DownloadSequentialAsync(url, destination, totalSize, ct);
-            }
+
+            // Own the file outside the HTTP attempt so an abandoned read cannot reopen
+            // or truncate the next attempt's destination when the connection recovers.
+            await using var file = new FileStream(destination, FileMode.Create, FileAccess.Write,
+                FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await DownloadWithStallGuardAsync(
+                (activity, token) => DownloadSequentialAsync(url, file, totalSize, activity, token), ct);
         }
 
         private async Task<(long Size, bool SupportsRanges)> GetFileInfoAsync(string url, CancellationToken ct)
@@ -408,14 +464,17 @@ namespace Client.Main.Scenes
 
         #region Sequential Download
 
-        private async Task DownloadSequentialAsync(string url, string destination, long expectedSize, CancellationToken ct)
+        private async Task DownloadSequentialAsync(string url, FileStream dest, long expectedSize, Action activity, CancellationToken ct)
         {
             byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
 
             try
             {
                 using var response = await DownloadClient.Value.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                ct.ThrowIfCancellationRequested();
                 response.EnsureSuccessStatusCode();
+                if (response.StatusCode != HttpStatusCode.OK)
+                    throw new IOException($"Expected a full download, received {response.StatusCode}.");
 
                 // Use actual Content-Length from response (more reliable)
                 long totalBytes = response.Content.Headers.ContentLength ?? expectedSize;
@@ -428,18 +487,18 @@ namespace Client.Main.Scenes
                     p.StatusText = "Downloading...";
                 });
 
-                var stopwatch = Stopwatch.StartNew();
                 var lastUpdate = Stopwatch.StartNew();
                 long downloadedBytes = 0;
 
                 await using var source = await response.Content.ReadAsStreamAsync(ct);
-                await using var dest = new FileStream(destination, FileMode.Create, FileAccess.Write,
-                    FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
                 int bytesRead;
                 while ((bytesRead = await source.ReadAsync(buffer.AsMemory(0, BufferSize), ct)) > 0)
                 {
+                    ct.ThrowIfCancellationRequested();
                     await dest.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
+                    ct.ThrowIfCancellationRequested();
+                    activity();
                     downloadedBytes += bytesRead;
 
                     if (lastUpdate.Elapsed >= SpeedUpdateInterval)
@@ -449,7 +508,11 @@ namespace Client.Main.Scenes
                     }
                 }
 
+                if (totalBytes > 0 && downloadedBytes != totalBytes)
+                    throw new IOException($"Download size mismatch: expected {totalBytes}, got {downloadedBytes}");
+
                 await dest.FlushAsync(ct);
+                ct.ThrowIfCancellationRequested();
                 ReportProgress(downloadedBytes, downloadedBytes); // Use actual size for 100%
 
                 UpdateProgress(p => p.StatusText = "Download complete!");
@@ -473,11 +536,12 @@ namespace Client.Main.Scenes
                 p.StatusText = "Downloading...";
             });
 
-            // Pre-allocate file
-            await using (var fs = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.SetLength(totalSize);
-            }
+            // All attempts use this one handle. An abandoned HTTP read can never reopen the
+            // destination after a fallback has started writing a new file.
+            await using var file = new FileStream(destination, FileMode.Create, FileAccess.Write,
+                FileShare.None, BufferSize, FileOptions.Asynchronous);
+            file.SetLength(totalSize);
+            var handle = file.SafeFileHandle;
 
             // Calculate chunks
             var chunks = new List<ChunkInfo>();
@@ -492,6 +556,7 @@ namespace Client.Main.Scenes
                     Index = index++,
                     Start = position,
                     End = end,
+                    TotalSize = totalSize,
                     Size = end - position + 1
                 });
                 position = end + 1;
@@ -500,17 +565,18 @@ namespace Client.Main.Scenes
             // Track progress per chunk
             var chunkDownloaded = new long[chunks.Count];
             var lastUpdateTime = Stopwatch.StartNew();
-            var downloadStart = Stopwatch.StartNew();
 
             // Semaphore to limit parallelism
             using var semaphore = new SemaphoreSlim(MaxParallelChunks);
+            using var ranges = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var rangeToken = ranges.Token;
 
             var tasks = chunks.Select(async chunk =>
             {
-                await semaphore.WaitAsync(ct);
+                await semaphore.WaitAsync(rangeToken);
                 try
                 {
-                    await DownloadChunkWithRetryAsync(url, destination, chunk, bytes =>
+                    await DownloadChunkWithRetryAsync(url, handle, chunk, bytes =>
                     {
                         // Track this chunk's progress (not cumulative, just this chunk)
                         Interlocked.Exchange(ref chunkDownloaded[chunk.Index], bytes);
@@ -527,7 +593,12 @@ namespace Client.Main.Scenes
                                 }
                             }
                         }
-                    }, ct);
+                    }, rangeToken);
+                }
+                catch (InvalidRangeResponseException)
+                {
+                    ranges.Cancel();
+                    throw;
                 }
                 finally
                 {
@@ -542,7 +613,7 @@ namespace Client.Main.Scenes
             UpdateProgress(p => p.StatusText = "Download complete!");
 
             // Verify file size
-            var actualSize = new FileInfo(destination).Length;
+            var actualSize = file.Length;
             if (actualSize != totalSize)
             {
                 throw new IOException($"Download size mismatch: expected {totalSize}, got {actualSize}");
@@ -554,11 +625,14 @@ namespace Client.Main.Scenes
             public int Index { get; set; }
             public long Start { get; set; }
             public long End { get; set; }
+            public long TotalSize { get; set; }
             public long Size { get; set; }
         }
 
+        private sealed class InvalidRangeResponseException : IOException { }
+
         private async Task DownloadChunkWithRetryAsync(
-            string url, string destination, ChunkInfo chunk,
+            string url, SafeFileHandle destination, ChunkInfo chunk,
             Action<long> onProgress, CancellationToken ct)
         {
             Exception lastError = null;
@@ -567,9 +641,15 @@ namespace Client.Main.Scenes
             {
                 try
                 {
-                    await DownloadChunkWithStallGuardAsync(url, destination, chunk, onProgress, ct);
+                    await DownloadWithStallGuardAsync((activity, token) =>
+                        DownloadChunkAsync(url, destination, chunk, bytes =>
+                        {
+                            activity();
+                            onProgress?.Invoke(bytes);
+                        }, token), ct);
                     return;
                 }
+                catch (InvalidRangeResponseException) { throw; }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
@@ -588,22 +668,19 @@ namespace Client.Main.Scenes
         }
 
         /// <summary>
-        /// Runs one chunk attempt and gives it up when no byte arrives for <see cref="StallTimeout"/>.
+        /// Abandons a range or full download when no byte arrives for <see cref="StallTimeout"/>.
         /// The Android HTTP handler neither times out nor cancels a read on a dead connection, so a
         /// stalled chunk would otherwise keep the whole download waiting forever.
         /// </summary>
-        private async Task DownloadChunkWithStallGuardAsync(
-            string url, string destination, ChunkInfo chunk,
-            Action<long> onProgress, CancellationToken ct)
+        private static async Task DownloadWithStallGuardAsync(
+            Func<Action, CancellationToken, Task> download, CancellationToken ct)
         {
-            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var attemptToken = attemptCts.Token;
             long lastActivity = Stopwatch.GetTimestamp();
 
-            Task attempt = Task.Run(() => DownloadChunkAsync(url, destination, chunk, bytes =>
-            {
-                Interlocked.Exchange(ref lastActivity, Stopwatch.GetTimestamp());
-                onProgress?.Invoke(bytes);
-            }, attemptCts.Token), ct);
+            void Activity() => Interlocked.Exchange(ref lastActivity, Stopwatch.GetTimestamp());
+            Task attempt = Task.Run(() => download(Activity, attemptToken), ct);
 
             while (true)
             {
@@ -611,9 +688,7 @@ namespace Client.Main.Scenes
                 if (finished == attempt)
                     break;
 
-                ct.ThrowIfCancellationRequested();
-
-                if (Stopwatch.GetElapsedTime(Interlocked.Read(ref lastActivity)) < StallTimeout)
+                if (!ct.IsCancellationRequested && Stopwatch.GetElapsedTime(Interlocked.Read(ref lastActivity)) < StallTimeout)
                     continue;
 
                 // The attempt may be blocked in a read that ignores cancellation: leave it behind (it
@@ -621,15 +696,15 @@ namespace Client.Main.Scenes
                 attemptCts.Cancel();
                 await Task.WhenAny(attempt, Task.Delay(StallAbandonGraceMs, CancellationToken.None));
                 _ = attempt.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                ct.ThrowIfCancellationRequested();
                 throw new TimeoutException($"No data received for {StallTimeout.TotalSeconds:F0} s");
             }
 
-            attemptCts.Dispose();
             await attempt;
         }
 
         private async Task DownloadChunkAsync(
-            string url, string destination, ChunkInfo chunk,
+            string url, SafeFileHandle destination, ChunkInfo chunk,
             Action<long> onProgress, CancellationToken ct)
         {
             byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
@@ -641,17 +716,18 @@ namespace Client.Main.Scenes
 
                 using var response = await DownloadClient.Value.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
 
-                if (response.StatusCode != HttpStatusCode.PartialContent &&
-                    response.StatusCode != HttpStatusCode.OK)
-                {
-                    throw new HttpRequestException($"Unexpected status: {response.StatusCode}");
-                }
+                if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                    throw new InvalidRangeResponseException();
+                response.EnsureSuccessStatusCode();
+                var range = response.Content.Headers.ContentRange;
+                if (response.StatusCode != HttpStatusCode.PartialContent ||
+                    range == null || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
+                    range.From != chunk.Start || range.To != chunk.End ||
+                    (range.Length.HasValue && range.Length != chunk.TotalSize) ||
+                    (response.Content.Headers.ContentLength is long length && length != chunk.Size))
+                    throw new InvalidRangeResponseException();
 
                 await using var source = await response.Content.ReadAsStreamAsync(ct);
-                await using var dest = new FileStream(destination, FileMode.Open, FileAccess.Write, FileShare.Write,
-                    BufferSize, FileOptions.Asynchronous);
-
-                dest.Seek(chunk.Start, SeekOrigin.Begin);
 
                 long bytesWritten = 0;
                 long maxBytes = chunk.Size; // Don't read more than chunk size!
@@ -660,7 +736,9 @@ namespace Client.Main.Scenes
                 while (bytesWritten < maxBytes &&
                        (bytesRead = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(BufferSize, maxBytes - bytesWritten)), ct)) > 0)
                 {
-                    await dest.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
+                    ct.ThrowIfCancellationRequested();
+                    await RandomAccess.WriteAsync(destination, buffer.AsMemory(0, bytesRead), chunk.Start + bytesWritten, ct);
+                    ct.ThrowIfCancellationRequested();
                     bytesWritten += bytesRead;
                     onProgress?.Invoke(bytesWritten);
                 }
@@ -684,7 +762,8 @@ namespace Client.Main.Scenes
         private void ReportProgress(long downloaded, long total)
         {
             // Clamp to prevent > 100%
-            downloaded = Math.Min(downloaded, total);
+            if (total > 0)
+                downloaded = Math.Min(downloaded, total);
 
             // Add sample for speed calculation
             long now = Stopwatch.GetTimestamp();
@@ -770,33 +849,25 @@ namespace Client.Main.Scenes
                 int processed = 0;
                 var stopwatch = Stopwatch.StartNew();
                 string outputFullPath = Path.GetFullPath(outputDirectory);
+                if (!Path.EndsInDirectorySeparator(outputFullPath))
+                    outputFullPath += Path.DirectorySeparatorChar;
 
                 foreach (var entry in entries)
                 {
                     ct.ThrowIfCancellationRequested();
 
                     string relativePath = NormalizeEntryPath(entry.FullName);
-                    string fullPath = Path.GetFullPath(Path.Combine(outputDirectory, relativePath));
+                    string fullPath = Path.GetFullPath(Path.Combine(outputFullPath, relativePath));
 
-                    // Security: prevent path traversal
-                    if (!fullPath.StartsWith(outputFullPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Debug.WriteLine($"[Extract] Skipping unsafe path: {entry.FullName}");
-                        continue;
-                    }
+                    // A sibling named DataBackup must not pass the Data/ boundary.
+                    if (Path.IsPathRooted(relativePath) || !fullPath.StartsWith(outputFullPath, StringComparison.Ordinal))
+                        throw new InvalidDataException($"Invalid archive entry: {entry.FullName}");
 
                     string dir = Path.GetDirectoryName(fullPath);
                     if (!string.IsNullOrEmpty(dir))
                         Directory.CreateDirectory(dir);
 
-                    try
-                    {
-                        entry.ExtractToFile(fullPath, overwrite: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine($"[Extract] Failed: {entry.Name} - {ex.Message}");
-                    }
+                    entry.ExtractToFile(fullPath, overwrite: true);
 
                     processed++;
 
@@ -849,12 +920,22 @@ namespace Client.Main.Scenes
 
         private static bool CheckAssetsExist(string dataPath)
         {
-            try
+            static bool HasTerrainFile(string path, int minimumBytes)
             {
-                return Directory.EnumerateFileSystemEntries(dataPath)
-                    .Any(e => !e.EndsWith("Data.zip", StringComparison.OrdinalIgnoreCase));
+                var file = new FileInfo(Utils.GetActualPath(path));
+                return file.Exists && file.Length >= minimumBytes;
             }
-            catch { return false; }
+
+            var gates = new FileInfo(GateDataManager.GetGatesPath(dataPath));
+            int recordSize = Marshal.SizeOf<Client.Data.BMD.BMDGate>();
+            string loginWorld = Path.Combine(dataPath, "World95");
+            // Lower bounds from ATTReader, TerrainMapping and OZBReader. Extended
+            // attributes, alternative headers and RGB height maps can be larger.
+            const int tiles = Constants.TERRAIN_SIZE * Constants.TERRAIN_SIZE;
+            return gates.Exists && gates.Length >= recordSize && gates.Length % recordSize == 0
+                && HasTerrainFile(Path.Combine(loginWorld, "EncTerrain95.att"), 4 + tiles)
+                && HasTerrainFile(Path.Combine(loginWorld, "EncTerrain95.map"), 2 + 3 * tiles)
+                && HasTerrainFile(Path.Combine(loginWorld, "TerrainHeight.OZB"), 4 + 1080 + tiles);
         }
 
         private static void SafeDeleteFile(string path)
@@ -903,6 +984,17 @@ namespace Client.Main.Scenes
             if (Status != GameControlStatus.Ready || !Visible) return;
 
             base.Update(gameTime);
+
+            var game = MuGame.Instance;
+            if (_canRetry && !_isDisposed &&
+                ((game.UiMouseState.LeftButton == ButtonState.Pressed && game.PrevUiMouseState.LeftButton == ButtonState.Released)
+                 || (game.Keyboard.IsKeyDown(Keys.Enter) && game.PrevKeyboard.IsKeyUp(Keys.Enter))))
+            {
+                _canRetry = false;
+                lock (_progressLock)
+                    _currentProgress = new DownloadProgress();
+                _ = PerformInitialLoadAndTransitionAsync();
+            }
         }
 
         public override void Draw(GameTime gameTime)

@@ -217,6 +217,11 @@ namespace Client.Main.Controls.UI.Game.Inventory
         private InventoryItem[,] _itemGrid;
 
         private readonly NetworkManager _networkManager;
+        private CharacterState _subscribedState;
+        internal const int StoragePromptDelayMs = 5000;
+        private bool _refreshRequested;
+        private long _nextRefreshPromptAt;
+        private RequestDialog _refreshPrompt;
         private readonly ILogger<InventoryControl> _logger;
 
         private SpriteFont _font;
@@ -440,8 +445,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
             // Force correct position BEFORE first draw to prevent flash on wrong side
             ForceAlignNow();
             Align = ControlAlign.None; // Prevent auto-realignment
-            _networkManager?.GetCharacterState()?.ClearPendingInventoryMove(); // ensure no stale hides
             UpdateZenFromNetwork();
+            ReleasePickedItem();
             RefreshInventoryContent();
 
             Visible = true;
@@ -450,8 +455,6 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
             _zenText.Visible = IsSeason6; // the Modern theme draws the amount inside its ornate Zen field
             UpdateZenText();
-
-            _pickedItemRenderer.Visible = false;
 
             // Reset repair mode when reopening inventory
             _isRepairMode = false;
@@ -487,12 +490,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         public void Hide()
         {
-            if (_pickedItemRenderer.Item != null)
-            {
-                InventoryItem itemToReturn = _pickedItemRenderer.Item;
-                AddItem(itemToReturn);
-                ReleasePickedItem();
-            }
+            RestorePickedItemToOriginalLocation();
 
             Visible = false;
             if (Scene?.FocusControl == this)
@@ -505,14 +503,107 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         public void HookEvents()
         {
-            if (_networkManager == null)
+            if (_networkManager == null || _subscribedState != null || Status == GameControlStatus.Disposed)
+                return;
+
+            _subscribedState = _networkManager.GetCharacterState();
+            _subscribedState.InventoryChanged += OnInventoryChanged;
+            _subscribedState.MoneyChanged += OnMoneyChanged;
+        }
+
+        private void OnInventoryChanged() => MuGame.ScheduleOnMainThread(() =>
+        {
+            if (_subscribedState != null) RefreshInventoryContent();
+        });
+
+        private void OnMoneyChanged() => MuGame.ScheduleOnMainThread(() =>
+        {
+            if (_subscribedState != null) ZenAmount = _subscribedState.InventoryZen;
+        });
+
+        internal static bool CanShowStoragePrompt(Client.Main.Scenes.GameScene scene)
+            => ReferenceEquals(MuGame.Instance?.ActiveScene, scene) && !scene.IsWorldTransitionInProgress &&
+               scene.PauseMenu?.Visible != true &&
+               !scene.Controls.GetSnapshotArray().Any(control => control is DialogControl { Visible: true });
+
+        private void CheckInventoryRefresh()
+        {
+            var state = _subscribedState;
+            if (state == null || !state.InventoryRefreshRequired)
             {
+                _refreshRequested = false;
+                _nextRefreshPromptAt = 0;
+                if (_refreshPrompt is { Parent: not null }) _refreshPrompt.Close();
+                _refreshPrompt = null;
                 return;
             }
 
-            var state = _networkManager.GetCharacterState();
-            state.InventoryChanged += () => MuGame.ScheduleOnMainThread(RefreshInventoryContent);
-            state.MoneyChanged += () => MuGame.ScheduleOnMainThread(() => ZenAmount = state.InventoryZen);
+            // The mix result has its own recovery prompt. A bag snapshot cannot settle it.
+            if (ChaosMixControl.IsMixPending) return;
+
+            long now = Environment.TickCount64;
+            // Wait and replacement by another dialog both dispose the prompt.
+            if (_refreshPrompt is { Parent: null } or { Status: GameControlStatus.Disposed })
+            {
+                _refreshPrompt = null;
+                _refreshRequested = false;
+                _nextRefreshPromptAt = now + StoragePromptDelayMs;
+            }
+
+            // An inventory snapshot cannot resolve the external half of a transfer.
+            var pending = state.PendingStorageMove;
+            bool trading = state.IsTradeActive;
+            if (trading || pending?.IsExternal == true)
+            {
+                _refreshRequested = false;
+            }
+            else if (!_refreshRequested)
+            {
+                _refreshRequested = true;
+                _nextRefreshPromptAt = now + StoragePromptDelayMs;
+                if (_refreshPrompt is { Parent: not null }) _refreshPrompt.Close();
+                _refreshPrompt = null;
+                state.RequireInventoryRefresh();
+                _ = _networkManager.GetCharacterService().RequestInventoryRefreshAsync();
+                return;
+            }
+
+            if (_refreshPrompt != null || now < _nextRefreshPromptAt ||
+                Scene is not Client.Main.Scenes.GameScene scene || !CanShowStoragePrompt(scene)) return;
+
+            if (trading)
+            {
+                _refreshPrompt = RequestDialog.Show("Still waiting for the item move. Cancel the trade to refresh your inventory?",
+                    onAccept: () =>
+                    {
+                        if (_subscribedState == state && state.IsTradeActive && state.InventoryRefreshRequired &&
+                            ReferenceEquals(state.PendingStorageMove, pending))
+                            Client.Main.Controls.UI.Game.Trade.TradeControl.Instance.CancelTrade();
+                    }, acceptText: "Cancel trade", rejectText: "Wait");
+            }
+            else if (pending?.ExternalStorage == ItemStorageKind.Vault)
+            {
+                _refreshPrompt = RequestDialog.Show("Still waiting for the item move. Close the vault and reopen it to reload its contents?",
+                    onAccept: () =>
+                    {
+                        if (_subscribedState != state || !ReferenceEquals(state.PendingStorageMove, pending)) return;
+                        if (VaultControl.Instance.Visible) VaultControl.Instance.CloseWindow();
+                        else state.ClearVaultItems();
+                    }, acceptText: "Close vault", rejectText: "Wait");
+            }
+            else
+            {
+                _refreshPrompt = RequestDialog.Show("Item synchronization timed out. Return to character selection to reload your items?",
+                    onAccept: () =>
+                    {
+                        if (_subscribedState == state && state.InventoryRefreshRequired && ReferenceEquals(state.PendingStorageMove, pending))
+                        {
+                            _refreshPrompt = null;
+                            _nextRefreshPromptAt = Environment.TickCount64 + StoragePromptDelayMs;
+                            _ = scene.PauseMenu?.ReturnToCharacterSelectAsync();
+                        }
+                    }, acceptText: "Return", rejectText: "Wait");
+            }
         }
 
         public bool AddItem(InventoryItem item)
@@ -558,6 +649,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         public override void Update(GameTime gameTime)
         {
             _currentGameTime = gameTime;
+            CheckInventoryRefresh();
 
             bool isTyping = Scene?.IsTextInputActive == true;
 
@@ -632,6 +724,22 @@ namespace Client.Main.Controls.UI.Game.Inventory
             {
                 X = screenMousePos.X - _dragOffset.X;
                 Y = screenMousePos.Y - _dragOffset.Y;
+            }
+
+            // Releasing outside the inventory can also send a move, sale or ground drop.
+            var state = _networkManager?.GetCharacterState();
+            if (state?.IsStorageMovePending == true || ChaosMixControl.IsMixPending)
+            {
+                RestorePickedItemToOriginalLocation();
+                return;
+            }
+
+            if (_pickedItemRenderer.Item is { } picked && state != null &&
+                (GetPickedItemSlotIndex() is not byte source || !state.GetInventorySlot(source).SequenceEqual(picked.RawData)))
+            {
+                ReleasePickedItem();
+                RefreshInventoryContent();
+                return;
             }
 
             if (IsMouseOver && !_isDragging)
@@ -748,6 +856,14 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         public override void Dispose()
         {
+            if (_subscribedState != null)
+            {
+                _subscribedState.InventoryChanged -= OnInventoryChanged;
+                _subscribedState.MoneyChanged -= OnMoneyChanged;
+                _subscribedState = null;
+            }
+            if (ReferenceEquals(_instance, this)) _instance = null;
+            _pickedItemRenderer.Dispose();
             base.Dispose();
             Client.Main.Graphics.UiRenderTargetPool.Return(_staticSurface);
             _staticSurface = null;
@@ -1395,10 +1511,18 @@ namespace Client.Main.Controls.UI.Game.Inventory
             _itemGrid = new InventoryItem[Columns, Rows];
             _equippedItems.Clear();
 
-            var characterItems = _network_manager_getitems();
+            var characterItems = _networkManager.GetCharacterState().GetInventoryItems();
+            // A refresh can arrive while a different item is being dragged.
+            var pickedSlot = GetPickedItemSlotIndex();
+            if (pickedSlot is byte source && (!characterItems.TryGetValue(source, out var current) ||
+                !ReferenceEquals(current, _pickedItemRenderer.Item?.RawData)))
+            {
+                ReleasePickedItem();
+                pickedSlot = null;
+            }
             const string defaultItemIconTexturePath = "Interface/newui_item_box.tga";
 
-            foreach (var entry in characterItems.Where(e => e.Key <= 11))
+            foreach (var entry in characterItems.Where(e => e.Key <= 11 && e.Key != pickedSlot))
             {
                 byte slotIndex = entry.Key;
                 byte[] itemData = entry.Value;
@@ -1412,7 +1536,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 _equippedItems[slotIndex] = invItem;
             }
 
-            foreach (var entry in characterItems.Where(e => e.Key >= InventorySlotOffsetConstant))
+            foreach (var entry in characterItems.Where(e => e.Key >= InventorySlotOffsetConstant && e.Key != pickedSlot))
             {
                 byte slotIndex = entry.Key;
                 byte[] itemData = entry.Value;
@@ -1469,11 +1593,6 @@ namespace Client.Main.Controls.UI.Game.Inventory
             InvalidateStaticSurface();
         }
 
-        private Dictionary<byte, byte[]> _network_manager_getitems()
-        {
-            return new Dictionary<byte, byte[]>(_networkManager.GetCharacterState().GetInventoryItems());
-        }
-
         private void UpdateChromeHover(Point mousePos)
         {
             mousePos = PointerForHitTest(mousePos);
@@ -1515,8 +1634,13 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private void HandleInventoryInteraction(Point mousePos, bool leftJustPressed, bool leftJustReleased)
         {
-            var shopState = _networkManager?.GetCharacterState();
-            if (shopState?.IsPlayerShopMovePending == true || shopState?.IsPlayerShopPricePending == true) return;
+            if (leftJustPressed && _pickedItemRenderer.Item == null &&
+                (VaultControl.Instance.GetDraggedItem() != null || ChaosMixControl.IsDraggingItem ||
+                 Client.Main.Controls.UI.Game.Trade.TradeControl.Instance.GetDraggedItem() != null))
+            {
+                Scene?.SetMouseInputConsumed();
+                return;
+            }
             Point gridSlot = GetSlotAtScreenPosition(mousePos);
             _hoveredSlot = gridSlot;
 
@@ -1526,25 +1650,6 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
                 if (leftJustPressed)
                 {
-                    // Check if there's an item from VaultControl being dragged
-                    var vaultDraggedItem = VaultControl.Instance?.GetDraggedItem();
-                    if (vaultDraggedItem != null && _pickedItemRenderer.Item == null)
-                    {
-                        // VaultControl will handle the drop via its own AttemptDrop logic
-                        // We just need to consume the mouse input to prevent picking up items underneath
-                        Scene?.SetMouseInputConsumed();
-                        return;
-                    }
-
-                    // Check if there's an item from TradeControl being dragged
-                    var tradeDraggedItem = Client.Main.Controls.UI.Game.Trade.TradeControl.Instance?.GetDraggedItem();
-                    if (tradeDraggedItem != null && _pickedItemRenderer.Item == null)
-                    {
-                        // TradeControl will handle the drop via its own AttemptDrop logic
-                        Scene?.SetMouseInputConsumed();
-                        return;
-                    }
-
                     if (_pickedItemRenderer.Item != null)
                     {
                         if (CanPlaceItem(_pickedItemRenderer.Item, gridSlot))
@@ -1570,27 +1675,9 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
                             byte toSlot = (byte)(InventorySlotOffsetConstant + (gridSlot.Y * Columns) + gridSlot.X);
 
+                            if (!TryMovePickedItem(fromSlot, ItemStorageKind.Inventory, toSlot)) return;
                             itemToPlace.GridPosition = gridSlot;
                             AddItem(itemToPlace);
-
-                            if (_networkManager != null)
-                            {
-                                var svc = _networkManager.GetCharacterService();
-                                var version = _networkManager.TargetVersion;
-                                var raw = itemToPlace.RawData ?? Array.Empty<byte>();
-                                var state = _networkManager.GetCharacterState();
-                                state.StashPendingInventoryMove(fromSlot, toSlot);
-                                _ = Task.Run(async () =>
-                                {
-                                    await svc.SendItemMoveRequestAsync(fromSlot, toSlot, version, raw);
-                                    await Task.Delay(1200);
-                                    if (_networkManager != null && state.IsInventoryMovePending(fromSlot, toSlot))
-                                    {
-                                        MuGame.ScheduleOnMainThread(() => state.RaiseInventoryChanged());
-                                    }
-                                });
-                            }
-
                             ReleasePickedItem();
                         }
                         else if (TryUsePickedJewelOnInventory(gridSlot))
@@ -1811,33 +1898,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 var drop = vault.GetSlotAtScreenPosition(MuGame.Instance.UiMouseState.Position);
                 if (drop.X >= 0 && vault.CanPlaceAt(drop, item))
                 {
-                    byte toSlot = (byte)(drop.Y * 8 + drop.X);
-                    var svc = _networkManager.GetCharacterService();
-                    var raw = item.RawData ?? Array.Empty<byte>();
-                    var state = _networkManager.GetCharacterState();
-                    state.StashPendingInventoryMove(slotIndex, slotIndex);
-
-                    _ = Task.Run(async () =>
-                    {
-                        await svc.SendStorageItemMoveAsync(ItemStorageKind.Inventory, slotIndex, ItemStorageKind.Vault, toSlot, _networkManager.TargetVersion, raw);
-                        await Task.Delay(1200);
-                        if (_networkManager != null && state.IsInventoryMovePending(slotIndex, slotIndex))
-                        {
-                            MuGame.ScheduleOnMainThread(() =>
-                            {
-                                state.RaiseInventoryChanged();
-                                state.RaiseVaultItemsChanged();
-                            });
-                        }
-                    });
-
-                    ReleasePickedItem();
+                    if (TryMovePickedItem(slotIndex, ItemStorageKind.Vault, (byte)vault.GetServerSlotForVisualSlot(drop)))
+                        ReleasePickedItem();
                 }
                 else
                 {
-                    AddItem(item);
-                    _networkManager?.GetCharacterState()?.RaiseInventoryChanged();
-                    ReleasePickedItem();
+                    RestorePickedItemToOriginalLocation();
                 }
             }
             else if (Client.Main.Controls.UI.Game.ChaosMixControl.Instance is { } chaos &&
@@ -1849,33 +1915,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (drop.X >= 0 && chaos.CanPlaceAt(drop, item))
                 {
                     byte toSlot = (byte)(drop.Y * Client.Main.Controls.UI.Game.ChaosMixControl.Columns + drop.X);
-                    var svc = _networkManager.GetCharacterService();
-                    var raw = item.RawData ?? Array.Empty<byte>();
-                    var state = _networkManager.GetCharacterState();
-                    var storageKind = chaos.StorageKind;
-                    state.StashPendingInventoryMove(slotIndex, slotIndex);
-
-                    _ = Task.Run(async () =>
-                    {
-                        await svc.SendStorageItemMoveAsync(ItemStorageKind.Inventory, slotIndex, storageKind, toSlot, _networkManager.TargetVersion, raw);
-                        await Task.Delay(1200);
-                        if (_networkManager != null && state.IsInventoryMovePending(slotIndex, slotIndex))
-                        {
-                            MuGame.ScheduleOnMainThread(() =>
-                            {
-                                state.RaiseInventoryChanged();
-                                state.RaiseChaosMachineItemsChanged();
-                            });
-                        }
-                    });
-
-                    ReleasePickedItem();
+                    if (TryMovePickedItem(slotIndex, chaos.StorageKind, toSlot))
+                        ReleasePickedItem();
                 }
                 else
                 {
-                    AddItem(item);
-                    _networkManager?.GetCharacterState()?.RaiseInventoryChanged();
-                    ReleasePickedItem();
+                    RestorePickedItemToOriginalLocation();
                 }
             }
             else if (Client.Main.Controls.UI.Game.Trade.TradeControl.Instance is { } trade &&
@@ -1884,17 +1929,10 @@ namespace Client.Main.Controls.UI.Game.Inventory
                      _network_manager_exists())
             {
                 var drop = trade.GetSlotAtScreenPosition(MuGame.Instance.UiMouseState.Position);
-                if (drop.X >= 0 && trade.CanPlaceAt(drop, item))
-                {
-                    trade.AcceptItemFromInventory(item, drop, slotIndex);
+                if (drop.X >= 0 && trade.AcceptItemFromInventory(item, drop, slotIndex))
                     ReleasePickedItem();
-                }
                 else
-                {
-                    AddItem(item);
-                    _networkManager?.GetCharacterState()?.RaiseInventoryChanged();
-                    ReleasePickedItem();
-                }
+                    RestorePickedItemToOriginalLocation();
             }
             else if (Scene?.World is Controls.WalkableWorldControl world && _network_manager_exists())
             {
@@ -1917,8 +1955,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
             }
             else
             {
-                AddItem(item);
-                ReleasePickedItem();
+                RestorePickedItemToOriginalLocation();
             }
         }
 
@@ -1984,6 +2021,21 @@ namespace Client.Main.Controls.UI.Game.Inventory
             return true;
         }
 
+        private bool TryMovePickedItem(byte fromSlot, ItemStorageKind target, byte toSlot)
+        {
+            if (_networkManager == null) return true;
+            var state = _networkManager.GetCharacterState();
+            if (!state.TryBeginStorageMove(ItemStorageKind.Inventory, fromSlot, target, toSlot))
+            {
+                RestorePickedItemToOriginalLocation();
+                return false;
+            }
+
+            _ = _networkManager.GetCharacterService().SendStorageItemMoveAsync(
+                ItemStorageKind.Inventory, fromSlot, target, toSlot, _networkManager.TargetVersion, _pickedItemRenderer.Item.RawData);
+            return true;
+        }
+
         private bool TryPlacePickedItemIntoEquipSlot(byte equipSlot)
         {
             var itemToPlace = _pickedItemRenderer.Item;
@@ -1994,6 +2046,12 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
             if (TryUsePickedJewelOnEquipment(equipSlot))
             {
+                return true;
+            }
+
+            if (_equippedItems.ContainsKey(equipSlot))
+            {
+                RestorePickedItemToOriginalLocation();
                 return true;
             }
 
@@ -2017,26 +2075,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 return true;
             }
 
+            if (!TryMovePickedItem(fromSlot, ItemStorageKind.Inventory, toSlot)) return true;
             _equippedItems[toSlot] = itemToPlace;
-
-            if (_networkManager != null)
-            {
-                var svc = _networkManager.GetCharacterService();
-                var version = _networkManager.TargetVersion;
-                var raw = itemToPlace.RawData ?? Array.Empty<byte>();
-                var state = _networkManager.GetCharacterState();
-                state.StashPendingInventoryMove(fromSlot, toSlot);
-                _ = Task.Run(async () =>
-                {
-                    await svc.SendItemMoveRequestAsync(fromSlot, toSlot, version, raw);
-                    await Task.Delay(1200);
-                    if (_networkManager != null && state.IsInventoryMovePending(fromSlot, toSlot))
-                    {
-                        MuGame.ScheduleOnMainThread(() => state.RaiseInventoryChanged());
-                    }
-                });
-            }
-
             ReleasePickedItem();
             return true;
         }

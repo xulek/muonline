@@ -1,9 +1,13 @@
 using System.Reflection;
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using Client.Data.BMD;
 using Client.Main.Content;
+using Client.Main.Controls;
+using Client.Main.Controls.Terrain;
 using Client.Main.Networking.PacketHandling;
 using Client.Main.Objects;
+using Client.Main.Objects.Effects;
 using Client.Main.Objects.Effects.Joints;
 using Client.Main.Objects.Effects.Skills;
 using Client.Main.Objects.Player;
@@ -255,11 +259,141 @@ foreach (var (skillId, motion) in new (ushort, string?)[]
     knightFx.Dispose();
     Check(knightFx.Status == GameControlStatus.Disposed, $"Knight skill {skillId} effect disposes cleanly");
 }
-// Nova (58 charge, 40 release) and Phoenix Shot (270).
+// Meteorite, effect lights, Nova (58 charge, 40 release) and Phoenix Shot (270).
 {
     Client.Main.Constants.SOUND_EFFECTS = false;
     var fxFlags = BindingFlags.Instance | BindingFlags.NonPublic;
-    var fxWorld = (Client.Main.Controls.WalkableWorldControl)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Client.Main.Worlds.AcheronWorld));
+    // Only the terrain facade and light registry are needed. No graphics device or map assets.
+    WalkableWorldControl FlatWorld()
+    {
+        var world = (WalkableWorldControl)RuntimeHelpers.GetUninitializedObject(typeof(Client.Main.Worlds.AcheronWorld));
+        var terrain = (TerrainControl)RuntimeHelpers.GetUninitializedObject(typeof(TerrainControl));
+        typeof(TerrainControl).GetField("_lightManager", fxFlags)!.SetValue(terrain, new TerrainLightManager(new TerrainData(), terrain));
+        typeof(WorldControl).GetField("<Terrain>k__BackingField", fxFlags)!.SetValue(world, terrain);
+        return world;
+    }
+
+    var fxWorld = FlatWorld();
+    var worldField = typeof(WorldObject).GetField("_world", fxFlags)!;
+    var previousLights = Client.Main.Constants.ENABLE_DYNAMIC_LIGHTS;
+    var previousIntegrated = Client.Main.Constants.OPTIMIZE_FOR_INTEGRATED_GPU;
+    Client.Main.Constants.ENABLE_DYNAMIC_LIGHTS = true;
+    var owner = new PlayerObject();
+    var nextWorld = FlatWorld();
+    void Light(EffectLights lights, int slot) => lights.Set(slot, Vector3.Zero, Vector3.One, 100f, 1f);
+    int Lit() => fxWorld.Terrain.DynamicLights.Count(l => l.Intensity > 0f);
+    void NextFrame()
+    {
+        typeof(Client.Main.MuGame).GetProperty("FrameIndex")!.SetValue(null, Client.Main.MuGame.FrameIndex + 1);
+        typeof(EffectLights).GetMethod("SyncFrame", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, null);
+    }
+
+    foreach (bool integrated in new[] { true, false })
+    foreach (bool oldFirst in new[] { true, false })
+    {
+        Client.Main.Constants.OPTIMIZE_FOR_INTEGRATED_GPU = integrated;
+        int budget = integrated ? 12 : 32;
+        worldField.SetValue(owner, fxWorld);
+        var old = new EffectLights(owner, budget - 1);
+        var fresh = new EffectLights(owner, budget);
+        for (int i = 0; i < budget; i++) Light(old, 0);
+        for (int i = 1; i < old.Slots; i++) Light(old, i);
+        Check(Lit() == budget - 1, $"Repeated updates count once per light at budget {budget}");
+
+        NextFrame();
+        foreach (var group in oldFirst ? new[] { old, fresh } : new[] { fresh, old })
+            for (int i = 0; i < group.Slots; i++) Light(group, i);
+        Check(Lit() == budget, $"Existing lights count before new lights, budget {budget}, old first {oldFirst}");
+
+        old.Hide(0);
+        old.Hide(0);
+        Light(fresh, 1);
+        Light(old, 0);
+        Check(Lit() == budget && fxWorld.Terrain.DynamicLights[0].Intensity == 0f,
+            "Hiding twice frees only one slot and reactivation needs capacity");
+        fresh.Clear(1);
+        Light(old, 0);
+        Check(Lit() == budget && fxWorld.Terrain.DynamicLights[0].Intensity > 0f,
+            "Clearing a competing light lets the hidden slot reactivate");
+        old.Set(0, Vector3.Zero, Vector3.One, 100f, 0f);
+        Light(fresh, 1);
+        Check(Lit() == budget, "Zero intensity gives the budget back to a competing light");
+        fresh.Dispose();
+        worldField.SetValue(owner, nextWorld);
+        Light(old, 1);
+        Check(fxWorld.Terrain.DynamicLights.Count == 0 && nextWorld.Terrain.DynamicLights.Count == 1,
+            "Moving a multi-slot effect releases every registration on the previous terrain");
+        old.Dispose();
+        old.Dispose();
+        Check(nextWorld.Terrain.DynamicLights.Count == 0, "Repeated disposal leaves no terrain lights");
+    }
+    worldField.SetValue(owner, fxWorld);
+    Client.Main.Constants.OPTIMIZE_FOR_INTEGRATED_GPU = false;
+    var idle = new EffectLights(owner, 32);
+    for (int i = 0; i < idle.Slots; i++) Light(idle, i);
+    var lastSet = (double[])typeof(EffectLights).GetField("_lastSet", fxFlags)!.GetValue(idle)!;
+    Array.Fill(lastSet, -1d, 12, 20);
+    Client.Main.Constants.OPTIMIZE_FOR_INTEGRATED_GPU = true;
+    NextFrame();
+    Check(Lit() == 12, "Shrinking the budget expires stale slots before evicting any of the twelve fresh lights");
+    Array.Fill(lastSet, -1d);
+    NextFrame();
+    Check(Lit() == 0, "Expired lights stop illuminating the terrain even if no effect calls Set again");
+    Light(idle, 0);
+    worldField.SetValue(owner, null);
+    NextFrame();
+    Check(fxWorld.Terrain.DynamicLights.Count == 0, "A detached owner releases all registrations without another Set");
+    idle.Dispose();
+    Client.Main.Constants.ENABLE_DYNAMIC_LIGHTS = previousLights;
+    Client.Main.Constants.OPTIMIZE_FOR_INTEGRATED_GPU = previousIntegrated;
+
+    var batchType = assembly.GetType("Client.Main.Objects.Effects.Joints.SourceQuadBatch")!;
+    var vertices = batchType.GetField("_vertices", fxFlags)!;
+    var discarded = (IDisposable)Activator.CreateInstance(batchType, 2048)!;
+    discarded.Dispose();
+    discarded.Dispose();
+    using (var first = (IDisposable)Activator.CreateInstance(batchType, 2048)!)
+    using (var second = (IDisposable)Activator.CreateInstance(batchType, 2048)!)
+    {
+        Check(((Array)vertices.GetValue(discarded)!).Length == 0 &&
+              ((Array)vertices.GetValue(first)!).Length >= 2048 * 4 &&
+              !ReferenceEquals(vertices.GetValue(first), vertices.GetValue(second)),
+            "Double disposal releases the quad buffer once and simultaneous casts keep distinct writable storage");
+    }
+
+    var meteorCaster = new PlayerObject();
+    var pending = new MeteoriteSkillEffect().CreateEffect(new SkillEffectContext { Caster = meteorCaster, World = fxWorld, SkillId = 2 })!;
+    var loading = typeof(WorldObject).GetField("_loadInProgress", fxFlags)!;
+    var pendingBatch = pending.GetType().GetProperty("Batch", fxFlags)!.GetValue(pending)!;
+    loading.SetValue(pending, 1);
+    pending.Dispose();
+    var lateModel = (WorldObject)Activator.CreateInstance(rendererType, "unused.bmd", -2, -1, true)!;
+    pending.GetType().GetField("_fireModel", fxFlags)!.SetValue(pending, lateModel);
+    loading.SetValue(pending, 0);
+    pending.Dispose(); // The second call made by WorldObject at the end of an interrupted load.
+    Check(lateModel.Status == GameControlStatus.Disposed && ((Array)vertices.GetValue(pendingBatch)!).Length == 0,
+        "A model loaded after cancellation is released along with the pooled batch");
+
+    foreach (float factor in new[] { 1f, 25f / 60f, 25f / 120f, 0f })
+    {
+        var meteor = new MeteoriteSkillEffect().CreateEffect(new SkillEffectContext { Caster = meteorCaster, World = fxWorld, SkillId = 2 })!;
+        worldField.SetValue(meteor, fxWorld);
+        var type = meteor.GetType();
+        var tick = type.GetMethod("OnTick", fxFlags)!;
+        var life = type.GetField("_explosionLifeTime", fxFlags)!;
+        type.GetField("_ballLive", fxFlags)!.SetValue(meteor, true);
+        type.GetField("_ballPosition", fxFlags)!.SetValue(meteor, -Vector3.UnitZ);
+        tick.Invoke(meteor, new object[] { factor });
+        Check((bool)type.GetField("_explosionLive", fxFlags)!.GetValue(meteor)! &&
+              !(bool)type.GetField("_ballLive", fxFlags)!.GetValue(meteor)!,
+            $"Meteorite impact survives debris throttling at frame factor {factor}");
+        float remaining = (float)life.GetValue(meteor)!;
+        tick.Invoke(meteor, new object[] { 1f });
+        Check((float)life.GetValue(meteor)! == remaining - 1f, "Meteorite does not restart its explosion on the next tick");
+        worldField.SetValue(meteor, null);
+        meteor.Dispose();
+    }
+
     foreach (ushort id in new ushort[] { 40, 58, 270 })
         Check(SkillVisualEffectRegistry.HasEffect(id), $"skill {id} resolves to a visual effect");
 
@@ -279,6 +413,7 @@ foreach (var (skillId, motion) in new (ushort, string?)[]
     {
         // GetOrCreate adds to a live world; register the same way without one.
         var fx = Activator.CreateInstance(chargeType, fxFlags, null, new object[] { caster }, null)!;
+        worldField.SetValue(fx, fxWorld);
         activeCharges[caster.NetworkId] = fx;
         return fx;
     }
@@ -300,6 +435,10 @@ foreach (var (skillId, motion) in new (ushort, string?)[]
         "Nova release consumes the charge stage and unregisters the charge");
     Check(RunToEnd(charge, 200) < 200, "Nova charge visual ends after release");
     release!.GetType().GetMethod("OnStart", fxFlags)!.Invoke(release, null);
+    release.GetType().GetMethod("SpawnSpirit", fxFlags)!.Invoke(release, new object[] { Vector3.Zero, Vector3.Zero, 7 });
+    var spirit = ((Array)release.GetType().GetField("_spirits", fxFlags)!.GetValue(release)!).GetValue(0)!;
+    Check((bool)spirit.GetType().GetField("Live")!.GetValue(spirit)! && spirit.GetType().GetField("Trail")!.GetValue(spirit) == null,
+        "Nova ring sprites stay live without allocating an unused trail");
     int releaseTicks = RunToEnd(release, 400);
     Check(releaseTicks > 10 && releaseTicks < 400, $"Nova release shockwave plays and finishes offline ({releaseTicks} ticks)");
     release.Dispose();
@@ -310,6 +449,7 @@ foreach (var (skillId, motion) in new (ushort, string?)[]
     cancelCaster.CurrentAction = PlayerAction.PlayerSkillHellBegin;
     var cancelled = NewCharge(cancelCaster);
     for (int i = 0; i < 5; i++) chargeTick.Invoke(cancelled, new object[] { 1f });
+    chargeType.GetMethod("UpdateStage")!.Invoke(null, new object?[] { null, cancelCaster.NetworkId, (byte)5 });
     cancelCaster.CurrentAction = PlayerAction.PlayerDie1;
     int cancelTicks = RunToEnd(cancelled, 200);
     Check(cancelTicks < 200 && !activeCharges.Contains((ushort)0x52), $"Nova charge is cleaned up when the cast is cancelled ({cancelTicks} ticks)");
@@ -318,6 +458,54 @@ foreach (var (skillId, motion) in new (ushort, string?)[]
         "Nova release after a cancelled charge still plays without a stale stage");
     lateRelease?.Dispose();
     ((IDisposable)cancelled).Dispose();
+
+    var failed = (WorldObject)NewCharge(cancelCaster);
+    chargeType.GetMethod("UpdateStage")!.Invoke(null, new object?[] { null, cancelCaster.NetworkId, (byte)5 });
+    typeof(WorldObject).GetProperty(nameof(WorldObject.Status))!.SetValue(failed, GameControlStatus.Error);
+    failed.Dispose();
+    var consume = chargeType.GetMethod("ConsumeStageAndStop")!;
+    Check(!activeCharges.Contains(cancelCaster.NetworkId) &&
+          (byte)consume.Invoke(null, new object?[] { null, cancelCaster.NetworkId })! == 0,
+        "Disposing a failed Nova load releases both the active cast and its remembered stage");
+
+    // Retry before the world processes the failed object's queued disposal.
+    // Supply just the root collection so no map loading callbacks run.
+    var objects = typeof(WorldControl).GetProperty(nameof(WorldControl.Objects))!;
+    objects.SetValue(fxWorld, Activator.CreateInstance(objects.PropertyType, fxFlags, null, new object?[] { null, true }, null));
+    var oldCast = (WorldObject)NewCharge(cancelCaster);
+    typeof(WorldObject).GetProperty(nameof(WorldObject.Status))!.SetValue(oldCast, GameControlStatus.Error);
+    var retry = new NovaStartSkillEffect().CreateEffect(new SkillEffectContext { Caster = cancelCaster, World = fxWorld, SkillId = 58 })!;
+    Check(!ReferenceEquals(oldCast, retry) && fxWorld.Objects.Contains(retry), "A failed Nova charge cannot block its replacement");
+    chargeType.GetMethod("UpdateStage")!.Invoke(null, new object?[] { null, cancelCaster.NetworkId, (byte)7 });
+    oldCast.Dispose();
+    Check(ReferenceEquals(activeCharges[cancelCaster.NetworkId], retry) &&
+          (byte)consume.Invoke(null, new object?[] { null, cancelCaster.NetworkId })! == 7,
+        "Late cleanup cannot unregister a newer Nova cast with the same caster ID");
+    retry.Dispose();
+
+    var beforeTransfer = (WorldObject)NewCharge(cancelCaster);
+    worldField.SetValue(beforeTransfer, nextWorld);
+    var afterTransfer = new NovaStartSkillEffect().CreateEffect(new SkillEffectContext { Caster = cancelCaster, World = fxWorld, SkillId = 58 })!;
+    worldField.SetValue(afterTransfer, fxWorld);
+    chargeType.GetMethod("UpdateStage")!.Invoke(null, new object?[] { fxWorld, cancelCaster.NetworkId, (byte)6 });
+    Check(!ReferenceEquals(beforeTransfer, afterTransfer) &&
+          (byte)consume.Invoke(null, new object?[] { nextWorld, cancelCaster.NetworkId })! == 0 &&
+          (byte)consume.Invoke(null, new object?[] { fxWorld, cancelCaster.NetworkId })! == 6,
+        "A map change starts a new Nova and a late release from the old world cannot consume its stage");
+    beforeTransfer.Dispose();
+    afterTransfer.Dispose();
+
+    // No walker is in scope yet. The remembered stage belongs only to the originating map.
+    var pendingWorld = (WorldControl)RuntimeHelpers.GetUninitializedObject(typeof(Client.Main.Worlds.LoadWorld));
+    typeof(WorldControl).GetField("<WorldInstanceId>k__BackingField", fxFlags)!.SetValue(pendingWorld, 1L);
+    chargeType.GetMethod("UpdateStage")!.Invoke(null, new object?[] { pendingWorld, cancelCaster.NetworkId, (byte)4 });
+    Check((byte)consume.Invoke(null, new object?[] { fxWorld, cancelCaster.NetworkId })! == 0 &&
+          (byte)consume.Invoke(null, new object?[] { pendingWorld, cancelCaster.NetworkId })! == 4,
+        "A pending Nova stage cannot leak to a different world reusing the caster ID");
+    chargeType.GetMethod("UpdateStage")!.Invoke(null, new object?[] { pendingWorld, cancelCaster.NetworkId, (byte)4 });
+    chargeType.GetMethod("StopForCaster")!.Invoke(null, new object?[] { pendingWorld, cancelCaster.NetworkId });
+    Check((byte)consume.Invoke(null, new object?[] { pendingWorld, cancelCaster.NetworkId })! == 0,
+        "Cancellation also clears a stage received before the charge was created");
 
     // Phoenix Shot from the area packet (target area centre, no target id).
     var phoenixCaster = new PlayerObject { NetworkId = 0x53 };

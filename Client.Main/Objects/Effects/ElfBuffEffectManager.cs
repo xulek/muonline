@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Threading;
 using Client.Main;
 using Client.Main.Controls;
 using Client.Main.Models;
@@ -25,8 +26,24 @@ namespace Client.Main.Objects.Effects
 
         private readonly Dictionary<ushort, BuffVisualSet> _visuals = new();
         private readonly HashSet<ushort> _activePlayers = new();
+        private int _session;
+        internal int Session => Volatile.Read(ref _session);
         
         public ElfBuffEffectManager() => Instance = this;
+
+        internal void Reset()
+        {
+            int session = Interlocked.Increment(ref _session);
+            MuGame.ScheduleOnMainThread(() =>
+            {
+                if (session != Session)
+                    return;
+
+                foreach (ushort playerId in _activePlayers)
+                    Detach(playerId);
+                _activePlayers.Clear();
+            });
+        }
 
         public void HandleBuff(byte effectId, ushort playerId, bool isActive)
         {
@@ -34,9 +51,13 @@ namespace Client.Main.Objects.Effects
                 return;
 
             ushort maskedId = (ushort)(playerId & 0x7FFF);
+            int session = Session;
 
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (session != Session)
+                    return;
+
                 if (isActive)
                 {
                     _activePlayers.Add(maskedId);
@@ -176,7 +197,7 @@ namespace Client.Main.Objects.Effects
 
         private static void RemoveObject(WorldObject obj)
         {
-            if (obj == null)
+            if (!IsAlive(obj))
                 return;
 
             if (obj.Parent != null)

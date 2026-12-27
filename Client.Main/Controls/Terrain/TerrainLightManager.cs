@@ -311,7 +311,7 @@ namespace Client.Main.Controls.Terrain
 
             // Map fires can register well over a hundred lights; bucket them so per-vertex and
             // per-model queries only visit lights whose radius can reach the query cell.
-            int[]? candidates = null;
+            int[] candidates = null;
             int start = 0;
             int count = lights.Count;
             if (count > LightGrid.MinLightsForGrid)

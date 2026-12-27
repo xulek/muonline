@@ -63,20 +63,20 @@ namespace Client.Main.Effects
         {
             base.Draw(gameTime);
 
-            if (!Visible || _ringTexture == null)
+            if (!Visible || _ringTexture is not { } ringTexture)
                 return;
 
             var spriteBatch = GraphicsManager.Instance.Sprite;
             if (!SpriteBatchScope.BatchIsBegun)
             {
                 using (new SpriteBatchScope(spriteBatch, SpriteSortMode.Deferred, BlendState.Additive, SamplerState.LinearClamp, DepthStencilState.DepthRead))
-                    DrawRings(gameTime);
+                    DrawRings(gameTime, ringTexture);
             }
             else
-                DrawRings(gameTime);
+                DrawRings(gameTime, ringTexture);
         }
 
-        private void DrawRings(GameTime gameTime)
+        private void DrawRings(GameTime gameTime, Texture2D ringTexture)
         {
             var spriteBatch = GraphicsManager.Instance.Sprite;
             float time = (float)gameTime.TotalGameTime.TotalSeconds;
@@ -96,12 +96,12 @@ namespace Client.Main.Effects
                     continue;
 
                 spriteBatch.Draw(
-                    _ringTexture,
+                    ringTexture,
                     screen,
                     null,
                     tint,
                     rotation,
-                    new Vector2(_ringTexture.Width * 0.5f, _ringTexture.Height * 0.5f),
+                    new Vector2(ringTexture.Width * 0.5f, ringTexture.Height * 0.5f),
                     scale,
                     SpriteEffects.None,
                     0.5f);

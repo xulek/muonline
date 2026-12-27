@@ -213,11 +213,26 @@ namespace Client.Main.Objects.Effects.Joints
             if (_disposed)
                 return;
 
+            // WorldObject re-enters Dispose once pending model loads finish. Let the final
+            // call release those models, the pooled batch and the caster registries together.
+            if (IsLoadInProgress)
+            {
+                base.Dispose();
+                if (IsLoadInProgress)
+                    return;
+            }
+
             _disposed = true;
-            DisposeEffect();
-            _lights?.Dispose();
-            Batch.Dispose();
-            base.Dispose();
+            try
+            {
+                DisposeEffect();
+            }
+            finally
+            {
+                _lights?.Dispose();
+                Batch.Dispose();
+                base.Dispose();
+            }
         }
     }
 }

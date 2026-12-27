@@ -40,6 +40,10 @@ namespace Client.Main.Graphics
         public Texture2D AmbientOcclusion { get; set; }
         public float AmbientOcclusionStrength { get; set; }
 
+        public float CinematicStrength { get; set; }
+        public Texture2D CameraDepth { get; set; }
+        public Vector2 DepthFocus { get; set; }
+
         /// <summary>Redirects drawing into the private target (cleared to <paramref name="clearColor"/>).</summary>
         public bool Begin(GraphicsDevice device, Color clearColor, int? geometrySamples = null)
         {
@@ -86,7 +90,12 @@ namespace Client.Main.Graphics
             SpriteBatchScope.ForceReset();
 
             var sceneTexel = new Vector2(1f / _scene.Width, 1f / _scene.Height);
-            if (Constants.ENABLE_FUSED_BLOOM_EXTRACT && (_scene.Width & 3) == 0 && (_scene.Height & 3) == 0 &&
+            bool cinematic = CinematicStrength > 0f && effect.Techniques["Cinematic"] != null;
+            if (cinematic)
+            {
+                Pass(device, sprite, effect, "CinematicExtract", _scene, _quarterA, sceneTexel);
+            }
+            else if (Constants.ENABLE_FUSED_BLOOM_EXTRACT && (_scene.Width & 3) == 0 && (_scene.Height & 3) == 0 &&
                 effect.Techniques["ExtractQuarter"] != null)
             {
                 Pass(device, sprite, effect, "ExtractQuarter", _scene, _quarterA, sceneTexel);
@@ -101,7 +110,11 @@ namespace Client.Main.Graphics
             for (int i = 0; i < 2; i++)
             {
                 float spread = 1f + i;
-                Pass(device, sprite, effect, "Blur", _quarterA, _quarterB, new Vector2(spread / _quarterA.Width, 0f));
+                // A slightly wider horizontal halo, sized in screen space across render scales.
+                if (cinematic)
+                    spread *= _scene.Height / 900f;
+                float horizontal = cinematic ? spread * 1.5f : spread;
+                Pass(device, sprite, effect, "Blur", _quarterA, _quarterB, new Vector2(horizontal / _quarterA.Width, 0f));
                 Pass(device, sprite, effect, "Blur", _quarterB, _quarterA, new Vector2(0f, spread / _quarterA.Height));
             }
 
@@ -113,7 +126,7 @@ namespace Client.Main.Graphics
             string combine = Sharpen == 0f
                 ? (ao ? "CombineNoSharpen" : "CombineSimple")
                 : (ao ? "Combine" : "CombineNoAo");
-            effect.CurrentTechnique = effect.Techniques[combine] ?? effect.Techniques["Combine"];
+            effect.CurrentTechnique = effect.Techniques[cinematic ? "Cinematic" : combine] ?? effect.Techniques["Combine"];
             effect.Parameters["BloomIntensity"]?.SetValue(Intensity);
             effect.Parameters["BloomTint"]?.SetValue(Tint);
             effect.Parameters["Saturation"]?.SetValue(Saturation);
@@ -124,7 +137,7 @@ namespace Client.Main.Graphics
             effect.Parameters["AoStrength"]?.SetValue(ao ? AmbientOcclusionStrength : 0f);
             Texture2D aoTexture = ao ? AmbientOcclusion : GraphicsManager.Instance.Pixel;
             device.SamplerStates[2] = SamplerState.LinearClamp;
-            effect.Parameters["TexelStep"]?.SetValue(new Vector2(1f / _scene.Width, 1f / _scene.Height));
+            effect.Parameters["TexelStep"]?.SetValue(sceneTexel);
             device.SamplerStates[1] = SamplerState.LinearClamp;
             // EffectPass.Apply rebinds every sampler slot from its effect parameter (null when unset), so the extra
             // inputs must go through the parameters; DX names the textures, OpenGL the samplers.
@@ -132,6 +145,17 @@ namespace Client.Main.Graphics
             SetTexture(effect, "AoTexture", "AoSampler", aoTexture);
             device.Textures[1] = _quarterA;
             device.Textures[2] = aoTexture;
+            if (cinematic)
+            {
+                // Slot 3 is free after temporal AO. A missing depth pass leaves colour and lighting active.
+                bool hasDepth = CameraDepth is { IsDisposed: false };
+                Texture2D depth = hasDepth ? CameraDepth : GraphicsManager.Instance.Pixel;
+                effect.Parameters["DepthFocus"]?.SetValue(hasDepth ? DepthFocus : Vector2.Zero);
+                effect.Parameters["CinematicStrength"]?.SetValue(CinematicStrength);
+                device.SamplerStates[3] = SamplerState.PointClamp;
+                SetTexture(effect, "HistoryDepthTexture", "HistoryDepthSampler", depth);
+                device.Textures[3] = depth;
+            }
             sprite.Begin(SpriteSortMode.Immediate, BlendState.Opaque, SamplerState.LinearClamp, DepthStencilState.None, RasterizerState.CullNone, effect);
             sprite.Draw(_scene, new Rectangle(0, 0, _previousViewport.Width, _previousViewport.Height), Color.White);
             sprite.End();
@@ -139,6 +163,11 @@ namespace Client.Main.Graphics
             device.Textures[2] = null;
             SetTexture(effect, "BloomTexture", "BloomSampler", null);
             SetTexture(effect, "AoTexture", "AoSampler", null);
+            if (cinematic)
+            {
+                device.Textures[3] = null;
+                SetTexture(effect, "HistoryDepthTexture", "HistoryDepthSampler", null);
+            }
         }
 
         private static void SetTexture(Effect effect, string textureName, string samplerName, Texture2D texture)

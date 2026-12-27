@@ -375,7 +375,7 @@ namespace Client.Main.Networking.PacketHandling.Handlers
             MuGame.ScheduleOnMainThread(() =>
             {
                 _characterState.SetVaultProtectionState(state);
-                string? text = state switch
+                var text = state switch
                 {
                     1 => "The vault is locked. Unlock it with your PIN to move items or Zen.",
                     10 => "Wrong vault PIN.",

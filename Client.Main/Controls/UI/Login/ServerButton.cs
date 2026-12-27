@@ -18,7 +18,7 @@ namespace Client.Main.Controls.UI.Login
         public byte Gauge { get; set; } = 0;
         public bool Available => Gauge < 100f;
 
-        public byte Index { get; set; }
+        public ushort Index { get; set; }
         public new string Name { get => _label.Text; set => _label.Text = value; }
 
         public ServerButton()
@@ -58,11 +58,14 @@ namespace Client.Main.Controls.UI.Login
 
         public override void Update(GameTime gameTime)
         {
-            base.Update(gameTime);
-
             Interactive = Available;
-            _status.TileWidth = 167 * Gauge;
-            _status.Visible = LoginUiTheme.UseModernLayout && Gauge > 0;
+            // The server reports a percentage. Crop and size the bar before the sprite updates its source rectangle.
+            int fillWidth = 167 * Math.Min(Gauge, (byte)100) / 100;
+            _status.TileWidth = fillWidth;
+            _status.ViewSize = new Point(fillWidth, _status.TileHeight);
+            _status.Visible = LoginUiTheme.UseModernLayout && fillWidth > 0;
+
+            base.Update(gameTime);
 
             if (!Available)
                 TileY = 2;

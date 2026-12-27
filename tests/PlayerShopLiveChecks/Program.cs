@@ -200,7 +200,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
             await WaitFor(() => priceReceived, "price response");
             if (!priceAccepted) throw new Exception("The server rejected the selected item's price.");
             if (!state.TryBeginPlayerShopMove(source, shopSlot)) throw new Exception("Could not begin shop move.");
-            if (!await service.SendPlayerShopMoveAsync(source, shopSlot)) throw new Exception("Could not send the shop move.");
+            if (!await service.SendPlayerShopMoveAsync(source, shopSlot, network.TargetVersion, original)) throw new Exception("Could not send the shop move.");
             moveSent = true;
             await WaitFor(() => moveReceived, "move to shop");
             if (!moveAccepted) throw new Exception("The server rejected the shop move.");
@@ -224,7 +224,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
                         var bytes = sequence.ToArray();
                         if (bytes.Length >= 5 && bytes[0] == 0xC2 && bytes[3] == 0x3F && bytes[4] == 5)
                         {
-                            listCorrect = PlayerShopListParser.TryParse(bytes, true, out var list) && list!.OwnerId == sellerIdSeenByBuyer.Value &&
+                            listCorrect = PlayerShopListParser.TryParse(bytes, buyer.GetCharacterService().UseExtendedItemFormat, out var list, buyer.TargetVersion) && list!.OwnerId == sellerIdSeenByBuyer.Value &&
                                 list.Items.Count == 1 && list.Items[0].Slot == shopSlot && list.Items[0].Price == testPrice;
                             listReceived = true;
                         }
@@ -251,7 +251,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
                         {
                             var bytes = sequence.ToArray();
                             if (bytes.Length >= 4 && bytes[2] == 0x3F && bytes[3] == 6 &&
-                                PlayerShopBuyResultParser.TryParse(bytes, true, out var result)) buyerResult = result;
+                                PlayerShopBuyResultParser.TryParse(bytes, buyer.GetCharacterService().UseExtendedItemFormat, out var result, buyer.TargetVersion)) buyerResult = result;
                             return ValueTask.CompletedTask;
                         };
                         // Once a purchase is attempted, a timeout cannot prove the item is still in the seller's shop.
@@ -278,7 +278,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
                             throw new Exception($"Could not price the return item in buyer inventory slot {buyerSlot}.");
                         await WaitFor(() => buyerPriceReceived, "return item price response");
                         if (!buyerPriceOk) throw new Exception($"Return price was rejected; item remains in buyer inventory slot {buyerSlot}.");
-                        if (!buyerState.TryBeginPlayerShopMove(buyerSlot, shopSlot) || !await buyerService.SendPlayerShopMoveAsync(buyerSlot, shopSlot))
+                        if (!buyerState.TryBeginPlayerShopMove(buyerSlot, shopSlot) || !await buyerService.SendPlayerShopMoveAsync(buyerSlot, shopSlot, buyer.TargetVersion, original))
                             throw new Exception($"Could not move the return item from buyer inventory slot {buyerSlot}.");
                         await WaitFor(() => buyerMoveReceived, "return item move");
                         if (!buyerMoveOk) throw new Exception($"Return move was rejected; inspect buyer inventory slot {buyerSlot}.");
@@ -294,12 +294,12 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
                             var bytes = sequence.ToArray();
                             if (bytes.Length >= 5 && bytes[0] == 0xC2 && bytes[3] == 0x3F && bytes[4] == 5)
                             {
-                                returnListCorrect = PlayerShopListParser.TryParse(bytes, true, out var list) && list!.OwnerId == buyerIdSeenBySeller.Value &&
+                                returnListCorrect = PlayerShopListParser.TryParse(bytes, service.UseExtendedItemFormat, out var list, network.TargetVersion) && list!.OwnerId == buyerIdSeenBySeller.Value &&
                                     list.Items.Count == 1 && list.Items[0].Slot == shopSlot && list.Items[0].Price == 1;
                                 returnListReceived = true;
                             }
                             if (bytes.Length >= 4 && bytes[2] == 0x3F && bytes[3] == 6 &&
-                                PlayerShopBuyResultParser.TryParse(bytes, true, out var result)) returnResult = result;
+                                PlayerShopBuyResultParser.TryParse(bytes, service.UseExtendedItemFormat, out var result, network.TargetVersion)) returnResult = result;
                             return ValueTask.CompletedTask;
                         };
                         await service.SendPlayerStoreListRequestAsync(buyerIdSeenBySeller.Value, buyerState.Name);
@@ -320,10 +320,9 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
                         buyerShopRequested = false;
                         if (returnedSlot != source)
                         {
-                            state.StashPendingInventoryMove(returnedSlot, source);
-                            await sellerManager.Connection.SendAsync(() => PacketBuilder.BuildItemMoveRequestExtendedPacket(
-                                sellerManager.Connection.Output, MUnique.OpenMU.Network.Packets.ItemStorageKind.Inventory, returnedSlot,
-                                MUnique.OpenMU.Network.Packets.ItemStorageKind.Inventory, source));
+                            if (!state.StashPendingInventoryMove(returnedSlot, source))
+                                throw new Exception("Could not begin restoring the original inventory slot.");
+                            await service.SendItemMoveRequestAsync(returnedSlot, source, network.TargetVersion, original);
                             await WaitFor(() => state.GetInventoryItems().TryGetValue(source, out var data) && data.SequenceEqual(original) &&
                                 !state.GetInventoryItems().ContainsKey(returnedSlot), "restore original inventory slot");
                         }
@@ -339,7 +338,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
                         var bytes = sequence.ToArray();
                         if (bytes.Length >= 5 && bytes[0] == 0xC2 && bytes[3] == 0x3F && bytes[4] == 5)
                         {
-                            listCorrect = PlayerShopListParser.TryParse(bytes, true, out var list) && list!.OwnerId == state.Id &&
+                            listCorrect = PlayerShopListParser.TryParse(bytes, service.UseExtendedItemFormat, out var list, network.TargetVersion) && list!.OwnerId == state.Id &&
                                 list.Items.Count == 1 && list.Items[0].Slot == shopSlot && list.Items[0].Price == 2_000_000_000;
                             listReceived = true;
                         }
@@ -380,7 +379,7 @@ if (Environment.GetEnvironmentVariable("MU_TEST_SELECT_FIRST") == "1")
             {
                 if (state.IsPlayerShopMovePending) state.TryFinishPlayerShopMove(null, out _);
                 moveReceived = false; moveAccepted = false;
-                if (!state.TryBeginPlayerShopMove(shopSlot, source) || !await service.SendPlayerShopMoveAsync(shopSlot, source))
+                if (!state.TryBeginPlayerShopMove(shopSlot, source) || !await service.SendPlayerShopMoveAsync(shopSlot, source, network.TargetVersion, original))
                     throw new Exception($"Cleanup failed: could not request return of the item from shop slot {shopSlot} to inventory slot {source}.");
                 await WaitFor(() => moveReceived, "return item to inventory");
                 if (!moveAccepted || !state.GetInventoryItems().TryGetValue(source, out var returned) || !returned.SequenceEqual(original) || state.GetInventoryItems().ContainsKey(shopSlot))

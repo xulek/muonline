@@ -56,11 +56,15 @@ namespace Client.Main.Graphics
 
         private float EffectiveIntensity => Intensity * Math.Clamp(Constants.SSAO_STRENGTH, 0f, 2f);
 
-        /// <summary>Blurred occlusion of the current frame (white = open), or null when not rendered.</summary>
-        public Texture2D? Texture => _frame == MuGame.FrameIndex ? _history : null;
+        /// <summary>Linear camera depth as a fraction of the projection's far plane.</summary>
+        public Texture2D? Depth => _frame == MuGame.FrameIndex ? _depth : null;
+        public float DepthRange => _lastFar;
 
-        /// <summary>Renders depth and occlusion for this frame. Must run before the scene target is bound.</summary>
-        public bool Render(WorldControl world, int sceneWidth, int sceneHeight)
+        /// <summary>Blurred occlusion of the current frame (white = open), or null when not rendered.</summary>
+        public Texture2D? Texture => _frame == MuGame.FrameIndex && _lastIntensity > 0f ? _history : null;
+
+        /// <summary>Renders camera depth once for focus and optional SSAO, before the scene target is bound.</summary>
+        public bool Render(WorldControl world, int sceneWidth, int sceneHeight, bool occlusion)
         {
             GraphicsDevice? device = GraphicsManager.Instance?.GraphicsDevice;
             Effect? lighting = GraphicsManager.Instance?.DynamicLightingEffect;
@@ -72,17 +76,18 @@ namespace Client.Main.Graphics
             EffectTechnique? casterTechnique = lighting.Techniques["ShadowCaster"];
             EffectTechnique? aoTechnique = post.Techniques["Ssao"];
             EffectTechnique? temporalTechnique = post.Techniques["AoFilteredTemporal"];
-            if (casterTechnique == null || aoTechnique == null || temporalTechnique == null ||
-                lighting.Parameters["AoDepthScale"] == null || post.Parameters["AoFar"] == null)
+            if (casterTechnique == null || lighting.Parameters["AoDepthScale"] == null ||
+                (occlusion && (aoTechnique == null || temporalTechnique == null || post.Parameters["AoFar"] == null)))
                 return false;
 
             int width = Math.Max(16, sceneWidth / 2);
             int height = Math.Max(16, sceneHeight / 2);
-            EnsureTargets(device, width, height);
+            EnsureTargets(device, width, height, occlusion);
 
             int frame = MuGame.FrameIndex;
             int sampleAge = frame - _lastRenderedFrame;
-            float intensity = EffectiveIntensity;
+            // A depth-only sample can be reused for focus, but never as AO history.
+            float intensity = occlusion ? EffectiveIntensity : 0f;
             Matrix viewProjection = camera.ViewProjection;
             Matrix projection = camera.Projection;
             // Clip W is positive view distance. Use the actual limited far plane, not Camera.ViewFar.
@@ -99,7 +104,8 @@ namespace Client.Main.Graphics
             }
 
             // Reused frames leave the depth textures in place, so the two textures still refer to real samples.
-            (_depth, _prevDepth) = (_prevDepth, _depth);
+            if (occlusion)
+                (_depth, _prevDepth) = (_prevDepth, _depth);
 
             RenderTargetBinding[] previousTargets = device.GetRenderTargets();
             Viewport previousViewport = device.Viewport;
@@ -134,6 +140,9 @@ namespace Client.Main.Graphics
                 {
                     ModelObject.AmbientOcclusionDepthPass = false;
                 }
+
+                if (!occlusion)
+                    return FinishSample();
 
                 // --- occlusion at half size ---
                 SpriteBatchScope.ForceReset();
@@ -190,19 +199,7 @@ namespace Client.Main.Graphics
                 device.Textures[3] = null;
                 (_history, _historyNext) = (_historyNext, _history);
 
-                _prevViewProjection = viewProjection;
-                _historyValid = true;
-                _lastRenderedFrame = frame;
-                _lastSampleTimestamp = Stopwatch.GetTimestamp();
-                _lastWorldId = world.WorldInstanceId;
-                _lastVisibleModels = world.VisibleModelSignature;
-                _lastTerrainVersion = world.Terrain.GeometryVersion;
-                _lastIntensity = intensity;
-                _lastRadius = Radius;
-                _lastFar = far;
-                _lastCrowdDetail = world.HasCrowdedPlayers;
-                _frame = frame;
-                return true;
+                return FinishSample();
             }
             catch
             {
@@ -221,6 +218,23 @@ namespace Client.Main.Graphics
                 device.RasterizerState = previousRaster;
                 // The pre-pass reused LightViewProjection; give the main pass its shadow matrix back.
                 GraphicsManager.Instance?.ShadowMapRenderer?.ApplyShadowParameters(lighting, force: true);
+            }
+
+            bool FinishSample()
+            {
+                _prevViewProjection = viewProjection;
+                _historyValid = true;
+                _lastRenderedFrame = frame;
+                _lastSampleTimestamp = Stopwatch.GetTimestamp();
+                _lastWorldId = world.WorldInstanceId;
+                _lastVisibleModels = world.VisibleModelSignature;
+                _lastTerrainVersion = world.Terrain.GeometryVersion;
+                _lastIntensity = intensity;
+                _lastRadius = Radius;
+                _lastFar = far;
+                _lastCrowdDetail = world.HasCrowdedPlayers;
+                _frame = frame;
+                return true;
             }
         }
 
@@ -278,14 +292,17 @@ namespace Client.Main.Graphics
             }
         }
 
-        private void EnsureTargets(GraphicsDevice device, int width, int height)
+        private void EnsureTargets(GraphicsDevice device, int width, int height, bool occlusion)
         {
-            if (_depth != null && !_depth.IsDisposed && _depth.Width == width && _depth.Height == height)
+            if (_depth == null || _depth.IsDisposed || _depth.Width != width || _depth.Height != height)
+            {
+                DisposeTargets();
+                _depth = new RenderTarget2D(device, width, height, false, SurfaceFormat.Single, DepthFormat.Depth24, 0, RenderTargetUsage.DiscardContents);
+            }
+            if (!occlusion || _prevDepth != null)
                 return;
 
-            DisposeTargets();
             _rotations ??= CreateRotations(device);
-            _depth = new RenderTarget2D(device, width, height, false, SurfaceFormat.Single, DepthFormat.Depth24, 0, RenderTargetUsage.DiscardContents);
             _prevDepth = new RenderTarget2D(device, width, height, false, SurfaceFormat.Single, DepthFormat.Depth24, 0, RenderTargetUsage.DiscardContents);
             _ao = new RenderTarget2D(device, width, height, false, SurfaceFormat.Color, DepthFormat.None);
             _history = new RenderTarget2D(device, width, height, false, SurfaceFormat.Color, DepthFormat.None);

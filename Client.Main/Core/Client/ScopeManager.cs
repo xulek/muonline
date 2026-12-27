@@ -24,10 +24,6 @@ namespace Client.Main.Core.Client
         public GuildManager GuildManager { get; set; }
 
         private readonly ConcurrentDictionary<ushort, ScopeObject> _objectsInScope = new(); // Thread-safe dictionary to store objects in scope, using masked IDs as keys
-        private readonly Stack<PlayerScopeObject> _playerPool = new();
-        private readonly Stack<NpcScopeObject> _npcPool = new();
-        private readonly Stack<MoneyScopeObject> _moneyPool = new();
-        private readonly object _poolLock = new();
 
         private long _worldGeneration = 1;
         private int _worldTransitionActive;
@@ -49,9 +45,7 @@ namespace Client.Main.Core.Client
         }
 
         /// <summary>
-        /// Starts a world transition. Remote entries from the old map are removed without
-        /// returning them to the pools because old scene objects may still reference them
-        /// until asynchronous disposal has completed. Updates received while CharacterState
+        /// Starts a world transition. Updates received while CharacterState
         /// still points at the source map are treated as delayed packets from the old world.
         /// </summary>
         public void BeginWorldTransition(
@@ -75,7 +69,7 @@ namespace Client.Main.Core.Client
             }
             else
             {
-                removedCount = ClearRemoteScope(recycleRemovedObjects: false);
+                removedCount = ClearRemoteScope();
             }
 
             _logger.LogInformation(
@@ -96,7 +90,7 @@ namespace Client.Main.Core.Client
         public void CompleteWorldTransition()
         {
             ushort currentMapId = _characterState.MapId;
-            int removed = RemoveEntriesFromOtherMaps(currentMapId, recycleRemovedObjects: false);
+            int removed = RemoveEntriesFromOtherMaps(currentMapId);
             Volatile.Write(ref _worldTransitionActive, 0);
             Volatile.Write(ref _acceptCurrentMapScopeUpdates, 0);
 
@@ -105,6 +99,16 @@ namespace Client.Main.Core.Client
                 currentMapId,
                 removed,
                 CurrentWorldGeneration);
+        }
+
+        // A server warp can supersede the destination while the scene is still loading.
+        // Drop the previous map now, without completing the scene's transition.
+        internal void OnServerMapChanged()
+        {
+            long generation = Interlocked.Increment(ref _worldGeneration);
+            RetainEntriesForMap(_characterState.MapId, generation, out _);
+            if (IsWorldTransitionActive)
+                Volatile.Write(ref _acceptCurrentMapScopeUpdates, 1);
         }
 
         private bool ShouldIgnoreRemoteUpdateDuringTransition()
@@ -133,23 +137,22 @@ namespace Client.Main.Core.Client
             return scopeObject.MapId == ushort.MaxValue || scopeObject.MapId == currentMapId;
         }
 
-        private int RemoveEntriesFromOtherMaps(ushort currentMapId, bool recycleRemovedObjects)
+        private int RemoveEntriesFromOtherMaps(ushort currentMapId)
         {
             int removedCount = 0;
             ushort selfId = _characterState.Id;
 
             foreach (var entry in _objectsInScope)
             {
+                if (_characterState.MapId != currentMapId)
+                    break;
                 ScopeObject scopeObject = entry.Value;
                 if (entry.Key == selfId || scopeObject.MapId == ushort.MaxValue || scopeObject.MapId == currentMapId)
                     continue;
 
-                if (_objectsInScope.TryRemove(entry.Key, out ScopeObject removedObject))
-                {
-                    if (recycleRemovedObjects)
-                        ReturnScopeObject(removedObject);
+                // A scope packet may already have reused this ID for the new map.
+                if (_objectsInScope.TryRemove(entry))
                     removedCount++;
-                }
             }
 
             return removedCount;
@@ -169,6 +172,8 @@ namespace Client.Main.Core.Client
 
             foreach (var entry in _objectsInScope)
             {
+                if (generation != CurrentWorldGeneration || _characterState.MapId != currentMapId)
+                    break;
                 ScopeObject scopeObject = entry.Value;
                 if (entry.Key == selfId)
                 {
@@ -183,29 +188,22 @@ namespace Client.Main.Core.Client
                     continue;
                 }
 
-                if (_objectsInScope.TryRemove(entry.Key, out _))
+                if (_objectsInScope.TryRemove(entry))
                     removedCount++;
             }
 
             return removedCount;
         }
 
-        private int ClearRemoteScope(bool recycleRemovedObjects)
+        private int ClearRemoteScope()
         {
             int removedCount = 0;
             ushort selfId = _characterState.Id;
 
-            foreach (ushort maskedId in _objectsInScope.Keys)
+            foreach (var entry in _objectsInScope)
             {
-                if (maskedId == selfId)
-                    continue;
-
-                if (_objectsInScope.TryRemove(maskedId, out ScopeObject removedObject))
-                {
-                    if (recycleRemovedObjects)
-                        ReturnScopeObject(removedObject);
+                if (entry.Key != selfId && _objectsInScope.TryRemove(entry))
                     removedCount++;
-                }
             }
 
             return removedCount;
@@ -221,31 +219,24 @@ namespace Client.Main.Core.Client
         /// <param name="y">The Y-coordinate of the player's position.</param>
         /// <param name="name">The name of the player.</param>
         public void AddOrUpdatePlayerInScope(ushort maskedId, ushort rawId, byte x, byte y, string name)
+            => AddOrUpdatePlayerInScope(maskedId, rawId, x, y, name, CharacterClassNumber.DarkWizard, default);
+
+        internal PlayerScopeObject AddOrUpdatePlayerInScope(
+            ushort maskedId, ushort rawId, byte x, byte y, string name,
+            CharacterClassNumber cls, ReadOnlyMemory<byte> appearance)
         {
             bool isSelf = maskedId == _characterState.Id;
             if (!isSelf && ShouldIgnoreRemoteUpdateDuringTransition())
-                return;
+                return null;
 
-            if (_objectsInScope.TryGetValue(maskedId, out var existing) && existing is PlayerScopeObject existingPlayer)
-            {
-                // Fast-path: mutate existing to avoid allocations
-                existingPlayer.PositionX = x;
-                existingPlayer.PositionY = y;
-                existingPlayer.Name = name;
-                StampCurrentWorld(existingPlayer);
-            }
-            else
-            {
-                // Replace mismatched type or missing entry
-                if (existing != null)
-                {
-                    ReturnScopeObject(existing);
-                }
-                var player = RentPlayer(maskedId, rawId, x, y, name);
-                StampCurrentWorld(player);
-                _objectsInScope[maskedId] = player;
-            }
+            // An import can still reference the preceding spawn after this ID has been
+            // removed and reused. Publish a distinct identity per packet, including its
+            // appearance, so a cancelled import can be repeated from the current scope.
+            var player = new PlayerScopeObject(maskedId, rawId, x, y, name, cls, appearance);
+            StampCurrentWorld(player);
+            _objectsInScope[maskedId] = player;
             _logger.LogTrace("Scope Add/Update: Player {Name} ({Id:X4}, Raw: {RawId:X4}) at [{X},{Y}]", name, maskedId, rawId, x, y);
+            return player;
         }
 
         /// <summary>
@@ -258,32 +249,33 @@ namespace Client.Main.Core.Client
         /// <param name="y">The Y-coordinate of the NPC's position.</param>
         /// <param name="typeNumber">The type number of the NPC.</param>
         /// <param name="name">The optional name of the NPC.</param>
-        public void AddOrUpdateNpcInScope(ushort maskedId, ushort rawId, byte x, byte y, ushort typeNumber, string name = null, bool isSummoned = false)
+        public NpcScopeObject AddOrUpdateNpcInScope(ushort maskedId, ushort rawId, byte x, byte y,
+            ushort typeNumber, string name = null, bool isSummoned = false, byte direction = 0)
         {
             if (ShouldIgnoreRemoteUpdateDuringTransition())
-                return;
+                return null;
 
-            if (_objectsInScope.TryGetValue(maskedId, out var existing) && existing is NpcScopeObject existingNpc)
+            // Preserve an in-flight load for repeated packets about the same NPC.
+            // A different spawn must never overwrite a descriptor held by a queued load.
+            if (_objectsInScope.TryGetValue(maskedId, out var existing) && existing is NpcScopeObject current &&
+                current.MapId == _characterState.MapId && current.RawId == rawId && current.TypeNumber == typeNumber &&
+                current.Name == name && current.IsSummoned == isSummoned && current.Direction == direction)
             {
-                existingNpc.PositionX = x;
-                existingNpc.PositionY = y;
-                existingNpc.TypeNumber = typeNumber;
-                existingNpc.Name = name;
-                existingNpc.IsSummoned = isSummoned;
-                StampCurrentWorld(existingNpc);
+                current.PositionX = x;
+                current.PositionY = y;
+                StampCurrentWorld(current);
+                return current;
             }
-            else
+
+            var npc = new NpcScopeObject(maskedId, rawId, x, y, typeNumber, name)
             {
-                if (existing != null)
-                {
-                    ReturnScopeObject(existing);
-                }
-                var npc = RentNpc(maskedId, rawId, x, y, typeNumber, name);
-                npc.IsSummoned = isSummoned;
-                StampCurrentWorld(npc);
-                _objectsInScope[maskedId] = npc;
-            }
+                IsSummoned = isSummoned,
+                Direction = direction
+            };
+            StampCurrentWorld(npc);
+            _objectsInScope[maskedId] = npc;
             _logger.LogTrace("Scope Add/Update: NPC Type {Type} ({Id:X4}, Raw: {RawId:X4}) at [{X},{Y}]", typeNumber, maskedId, rawId, x, y);
+            return npc;
         }
 
         /// <summary>
@@ -295,28 +287,17 @@ namespace Client.Main.Core.Client
         /// <param name="x">The X-coordinate of the item's position.</param>
         /// <param name="y">The Y-coordinate of the item's position.</param>
         /// <param name="itemData">The raw data of the item.</param>
-        public void AddOrUpdateItemInScope(ushort maskedId, ushort rawId, byte x, byte y, ReadOnlySpan<byte> itemData)
+        public ItemScopeObject AddOrUpdateItemInScope(ushort maskedId, ushort rawId, byte x, byte y, ReadOnlySpan<byte> itemData)
         {
             if (ShouldIgnoreRemoteUpdateDuringTransition())
-                return;
+                return null;
 
-            if (_objectsInScope.TryGetValue(maskedId, out var existing) && existing is ItemScopeObject existingItem)
-            {
-                existingItem.PositionX = x;
-                existingItem.PositionY = y;
-                // Item data itself usually doesn't change while on the ground, so no update needed for ItemData/Description
-                StampCurrentWorld(existingItem);
-            }
-            else
-            {
-                if (existing != null)
-                    ReturnScopeObject(existing);
-
-                var item = new ItemScopeObject(maskedId, rawId, x, y, itemData);
-                StampCurrentWorld(item);
-                _objectsInScope[maskedId] = item;
-            }
+            // A rendered drop can retain this descriptor even after pickup and ID reuse.
+            var item = new ItemScopeObject(maskedId, rawId, x, y, itemData);
+            StampCurrentWorld(item);
+            _objectsInScope[maskedId] = item;
             _logger.LogTrace("Scope Add/Update: Item ({Id:X4}, Raw: {RawId:X4}) at [{X},{Y}]", maskedId, rawId, x, y);
+            return item;
         }
 
         /// <summary>
@@ -328,29 +309,17 @@ namespace Client.Main.Core.Client
         /// <param name="x">The X-coordinate of the money's position.</param>
         /// <param name="y">The Y-coordinate of the money's position.</param>
         /// <param name="amount">The amount of money.</param>
-        public void AddOrUpdateMoneyInScope(ushort maskedId, ushort rawId, byte x, byte y, uint amount)
+        public MoneyScopeObject AddOrUpdateMoneyInScope(ushort maskedId, ushort rawId, byte x, byte y, uint amount)
         {
             if (ShouldIgnoreRemoteUpdateDuringTransition())
-                return;
+                return null;
 
-            if (_objectsInScope.TryGetValue(maskedId, out var existing) && existing is MoneyScopeObject existingMoney)
-            {
-                existingMoney.PositionX = x;
-                existingMoney.PositionY = y;
-                existingMoney.Amount = amount;
-                StampCurrentWorld(existingMoney);
-            }
-            else
-            {
-                if (existing != null)
-                {
-                    ReturnScopeObject(existing);
-                }
-                var money = RentMoney(maskedId, rawId, x, y, amount);
-                StampCurrentWorld(money);
-                _objectsInScope[maskedId] = money;
-            }
+            // A rendered drop can retain this descriptor even after pickup and ID reuse.
+            var money = new MoneyScopeObject(maskedId, rawId, x, y, amount);
+            StampCurrentWorld(money);
+            _objectsInScope[maskedId] = money;
             _logger.LogTrace("Scope Add/Update: Money ({Id:X4}, Raw: {RawId:X4}) Amount {Amount} at [{X},{Y}]", maskedId, rawId, amount, x, y);
+            return money;
         }
 
         /// <summary>
@@ -364,7 +333,6 @@ namespace Client.Main.Core.Client
             {
                 _characterState.PlayerShopTitles.Remove(maskedId);
                 GuildManager?.RemovePlayer(maskedId, isSelf: false);
-                ReturnScopeObject(removedObject);
                 _logger.LogTrace("🔭 Scope Remove: ID {Id:X4} ({Type}) - Success", maskedId, removedObject.ObjectType);
                 return true;
             }
@@ -388,7 +356,8 @@ namespace Client.Main.Core.Client
         /// <returns><c>true</c> if the object's position was updated; otherwise, <c>false</c> if the object was not found in scope.</returns>
         public bool TryUpdateScopeObjectPosition(ushort maskedId, byte x, byte y)
         {
-            if (_objectsInScope.TryGetValue(maskedId, out ScopeObject scopeObject) && IsEntryForCurrentWorld(scopeObject))
+            if (_objectsInScope.TryGetValue(maskedId, out ScopeObject scopeObject) &&
+                scopeObject is PlayerScopeObject or NpcScopeObject && IsEntryForCurrentWorld(scopeObject))
             {
                 scopeObject.PositionX = x;
                 scopeObject.PositionY = y;
@@ -396,79 +365,6 @@ namespace Client.Main.Core.Client
                 return true;
             }
             return false;
-        }
-
-        // ---------- Pools ----------
-        private PlayerScopeObject RentPlayer(ushort maskedId, ushort rawId, byte x, byte y, string name)
-        {
-            lock (_poolLock)
-            {
-                if (_playerPool.Count > 0)
-                {
-                    var obj = _playerPool.Pop();
-                    obj.Reset(maskedId, rawId, x, y, name, CharacterClassNumber.DarkWizard, default);
-                    return obj;
-                }
-            }
-            return new PlayerScopeObject(maskedId, rawId, x, y, name);
-        }
-
-        private NpcScopeObject RentNpc(ushort maskedId, ushort rawId, byte x, byte y, ushort typeNumber, string name)
-        {
-            lock (_poolLock)
-            {
-                if (_npcPool.Count > 0)
-                {
-                    var obj = _npcPool.Pop();
-                    obj.Reset(maskedId, rawId, x, y, typeNumber, name);
-                    return obj;
-                }
-            }
-            return new NpcScopeObject(maskedId, rawId, x, y, typeNumber, name);
-        }
-
-        private MoneyScopeObject RentMoney(ushort maskedId, ushort rawId, byte x, byte y, uint amount)
-        {
-            lock (_poolLock)
-            {
-                if (_moneyPool.Count > 0)
-                {
-                    var obj = _moneyPool.Pop();
-                    obj.Reset(maskedId, rawId, x, y, amount);
-                    return obj;
-                }
-            }
-            return new MoneyScopeObject(maskedId, rawId, x, y, amount);
-        }
-
-        private void ReturnScopeObject(ScopeObject obj)
-        {
-            if (obj == null) return;
-
-            obj.MapId = ushort.MaxValue;
-            obj.WorldGeneration = 0;
-
-            lock (_poolLock)
-            {
-                switch (obj)
-                {
-                    case PlayerScopeObject player:
-                        player.Name = string.Empty;
-                        player.AppearanceData = default;
-                        player.Class = CharacterClassNumber.DarkWizard;
-                        _playerPool.Push(player);
-                        break;
-                    case NpcScopeObject npc:
-                        npc.Name = null;
-                        npc.TypeNumber = 0;
-                        _npcPool.Push(npc);
-                        break;
-                    case MoneyScopeObject money:
-                        money.Amount = 0;
-                        _moneyPool.Push(money);
-                        break;
-                }
-            }
         }
 
         /// <summary>
@@ -511,27 +407,14 @@ namespace Client.Main.Core.Client
         /// </summary>
         public void ClearDroppedItemsFromScope()
         {
-            var droppedItemsToRemove = new List<ushort>();
-
-            foreach (var kvp in _objectsInScope)
+            int removed = 0;
+            foreach (var entry in _objectsInScope)
             {
-                if (kvp.Value.ObjectType == ScopeObjectType.Item || kvp.Value.ObjectType == ScopeObjectType.Money)
-                {
-                    droppedItemsToRemove.Add(kvp.Key);
-                }
+                if (entry.Value is ItemScopeObject or MoneyScopeObject && _objectsInScope.TryRemove(entry))
+                    removed++;
             }
 
-            foreach (var maskedId in droppedItemsToRemove)
-            {
-                if (_objectsInScope.TryRemove(maskedId, out var removedItem))
-                {
-                    ReturnScopeObject(removedItem);
-                    _logger.LogDebug("🗑️ Cleared dropped item from scope during map change: ID {Id:X4} ({Type})",
-                        maskedId, removedItem.ObjectType);
-                }
-            }
-
-            _logger.LogInformation("🗑️ Cleared {Count} dropped items from scope during map transition", droppedItemsToRemove.Count);
+            _logger.LogInformation("Cleared {Count} dropped items from scope during map transition", removed);
         }
 
         /// <summary>
@@ -547,20 +430,11 @@ namespace Client.Main.Core.Client
             _characterState.PlayerShopTitles.Clear(keepSelf ? selfId : null);
             GuildManager?.ClearPlayers(keepSelf ? selfId : null);
 
-            // Remove entries individually so pooled scope objects are returned correctly. A
-            // ConcurrentDictionary.Clear() would drop pooled NPC/player/money instances without
-            // resetting them and makes stale world data much harder to diagnose.
-            foreach (ushort maskedId in _objectsInScope.Keys)
+            // Descriptors can outlive removal while imports or old worlds reference them.
+            foreach (var entry in _objectsInScope)
             {
-                if (keepSelf && maskedId == selfId)
-                    continue;
-
-                if (_objectsInScope.TryRemove(maskedId, out ScopeObject removedObject))
-                {
-                    if (recycleRemovedObjects)
-                        ReturnScopeObject(removedObject);
+                if ((!keepSelf || entry.Key != selfId) && _objectsInScope.TryRemove(entry))
                     removedCount++;
-                }
             }
 
             if (keepSelf && _objectsInScope.ContainsKey(selfId))

@@ -81,6 +81,7 @@ namespace Client.Main.Objects
             _sharedAnimationPaletteMissesThisFrame = 0;
             _gpuSkinnedBatchDrawCallsThisFrame = 0;
             _gpuSkinnedBatchedMeshesThisFrame = 0;
+            GpuSkinPalette.BeginFrame();
             PruneSharedAnimationPaletteCache(MuGame.FrameIndex);
             BeginFrameStaticMapInstancingMetrics();
         }
@@ -537,26 +538,32 @@ namespace Client.Main.Objects
         protected virtual bool RequiresPerFrameAnimation => false;
 
         /// <summary>Forgets the resolved textures of every mesh (and child), so they are taken from the loader again.</summary>
-        public void RefreshTextures()
+        public void RefreshTextures() => RefreshModelTextures(this);
+
+        // A drop is a WorldObject containing a model. Walk through non-model parents as well
+        // so their frozen children release replaced textures before the loader disposes them.
+        internal static void RefreshModelTextures(WorldObject obj)
         {
-            if (_meshes != null)
+            if (obj == null)
+                return;
+
+            if (obj is ModelObject model && model._meshes is { } meshes)
             {
-                for (int i = 0; i < _meshes.Length; i++)
+                for (int i = 0; i < meshes.Length; i++)
                 {
-                    if (_meshes[i] == null)
+                    if (meshes[i] == null)
                         continue;
-                    _meshes[i].Texture = null;
-                    _meshes[i].Data = null;
-                    _meshes[i].TextureKey = null;
-                    _meshes[i].TexturePrepareRequestFrame = 0;
+                    meshes[i].Texture = null;
+                    meshes[i].Data = null;
+                    meshes[i].TextureKey = null;
+                    meshes[i].TexturePrepareRequestFrame = 0;
                 }
-                InvalidateMeshRenderPlan();
-                InvalidateBuffers(MeshDirtyFlags.All);
-                _dynamicBuffersFrozen = false;
+                model.InvalidateMeshRenderPlan();
+                model.InvalidateBuffers(MeshDirtyFlags.All);
             }
 
-            foreach (var child in Children.GetSnapshotArray())
-                (child as ModelObject)?.RefreshTextures();
+            foreach (var child in obj.Children.GetSnapshotArray())
+                RefreshModelTextures(child);
         }
 
         private static readonly HashSet<Client.Data.BMD.BMDTextureMesh> s_insetMeshes = new(ReferenceEqualityComparer.Instance);
@@ -870,16 +877,7 @@ namespace Client.Main.Objects
                     Client.Main.Objects.Effects.ItemEffectSystem.Update(itemEffects[i], gameTime);
             }
 
-            // Like old code: always call SetDynamicBuffers when content is loaded
-            if (_contentLoaded)
-            {
-                if (!_dynamicBuffersFrozen)
-                {
-                    SetDynamicBuffers();
-                    if (FreezeDynamicBuffersAfterFirstBuild && _invalidatedBufferFlags == 0)
-                        _dynamicBuffersFrozen = true;
-                }
-            }
+            EnsureDynamicBuffers();
         }
 
         /// <summary>
@@ -888,8 +886,12 @@ namespace Client.Main.Objects
         /// </summary>
         internal void EnsureDynamicBuffers()
         {
-            if (_contentLoaded && !_dynamicBuffersFrozen)
-                SetDynamicBuffers();
+            if (!_contentLoaded)
+                return;
+
+            SetDynamicBuffers();
+            if (FreezeDynamicBuffersAfterFirstBuild && _invalidatedBufferFlags == MeshDirtyFlags.None)
+                _dynamicBuffersFrozen = true;
         }
 
         /// <summary>

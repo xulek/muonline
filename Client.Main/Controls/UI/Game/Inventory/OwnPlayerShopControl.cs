@@ -150,7 +150,8 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private Rectangle Translate(Rectangle local)
             => new(DisplayRectangle.X + local.X, DisplayRectangle.Y + local.Y, local.Width, local.Height);
-        private bool IsBusy => _state.IsPlayerShopMovePending || _state.IsPlayerShopPricePending || _pendingItem != null || _movingPrice != 0;
+        private bool IsBusy => _state.IsStorageMovePending || ChaosMixControl.IsMixPending ||
+            _pendingItem != null || _movingPrice != 0;
 
         // ─────────────────────────────── Adding items ───────────────────────────────
 
@@ -295,6 +296,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private void ConfirmPricing()
         {
+            if (Status == GameControlStatus.Disposed) return;
             if (_pricing is not { } request) return;
             if (!PlayerShopUi.TryParseZen(_price.Value, out uint price))
             {
@@ -346,14 +348,15 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private async System.Threading.Tasks.Task SetPrice(byte[] rawData, byte fromSlot, byte toSlot, uint price)
         {
-            if (!_state.TryBeginPlayerShopPrice(fromSlot, toSlot, price))
+            if (!_state.GetInventorySlot(fromSlot).SequenceEqual(rawData) || !_state.TryBeginPlayerShopPrice(fromSlot, toSlot, price))
             {
                 RequestDialog.ShowInfo("Another item operation is pending or this item is unavailable.");
                 return;
             }
             _pendingItem = rawData;
             var service = MuGame.Network?.GetCharacterService();
-            if (service == null || !await service.SendPlayerShopSetItemPriceAsync(fromSlot, price))
+            if ((service == null || !await service.SendPlayerShopSetItemPriceAsync(fromSlot, price)) &&
+                Status != GameControlStatus.Disposed && ReferenceEquals(_pendingItem, rawData))
                 _state.CompletePlayerShopPrice(fromSlot, false);
         }
 
@@ -361,6 +364,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         {
             MuGame.ScheduleOnMainThread(async () =>
             {
+                if (Status == GameControlStatus.Disposed) return;
                 var expected = _pendingItem;
                 _pendingItem = null;
                 if (!success || expected == null || _state.IsPlayerShopOpen ||
@@ -381,10 +385,14 @@ namespace Client.Main.Controls.UI.Game.Inventory
                     return;
                 }
                 _movingPrice = price;
-                var service = MuGame.Network?.GetCharacterService();
-                if (service == null || !await service.SendPlayerShopMoveAsync(from, to))
+                var pending = _state.PendingStorageMove;
+                var network = MuGame.Network;
+                var service = network?.GetCharacterService();
+                if (network == null || service == null || !await service.SendPlayerShopMoveAsync(from, to, network.TargetVersion, current))
                 {
-                    _state.TryFinishPlayerShopMove(to, out _);
+                    if (service == null && pending != null)
+                        _state.TryFinishStorageMove(null, 0, null, out _, pending);
+                    if (Status == GameControlStatus.Disposed || _state.IsStorageMovePending) return;
                     _movingPrice = 0;
                     RequestDialog.ShowInfo("Could not send the item move.");
                 }
@@ -395,6 +403,7 @@ namespace Client.Main.Controls.UI.Game.Inventory
         {
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (Status == GameControlStatus.Disposed) return;
                 if (success && PlayerShopUi.IsShopSlot(to) && _movingPrice > 0)
                 {
                     _prices[to] = _movingPrice;
@@ -450,9 +459,11 @@ namespace Client.Main.Controls.UI.Game.Inventory
 
         private async void ReturnToInventory(byte fromSlot, ItemDefinition item)
         {
+            var inventory = _state.GetInventoryItems();
+            if (!inventory.TryGetValue(fromSlot, out var itemData)) return;
             int columns = InventoryControl.Columns, rows = InventoryControl.Rows;
             var occupied = new bool[columns, rows];
-            foreach (var entry in _state.GetInventoryItems())
+            foreach (var entry in inventory)
             {
                 int index = entry.Key - 12;
                 if (index < 0 || index >= columns * rows) continue;
@@ -471,10 +482,14 @@ namespace Client.Main.Controls.UI.Game.Inventory
                 if (!free) continue;
                 byte toSlot = (byte)(12 + y * columns + x);
                 if (!_state.TryBeginPlayerShopMove(fromSlot, toSlot)) return;
-                var service = MuGame.Network?.GetCharacterService();
-                if (service == null || !await service.SendPlayerShopMoveAsync(fromSlot, toSlot))
+                var pending = _state.PendingStorageMove;
+                var network = MuGame.Network;
+                var service = network?.GetCharacterService();
+                if (network == null || service == null || !await service.SendPlayerShopMoveAsync(fromSlot, toSlot, network.TargetVersion, itemData))
                 {
-                    _state.TryFinishPlayerShopMove(toSlot, out _);
+                    if (service == null && pending != null)
+                        _state.TryFinishStorageMove(null, 0, null, out _, pending);
+                    if (Status == GameControlStatus.Disposed || _state.IsStorageMovePending) return;
                     RequestDialog.ShowInfo("Could not send the item move.");
                 }
                 return;

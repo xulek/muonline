@@ -6,14 +6,15 @@
     warning: '#ffcb6b', steel: '#b0c4d8', grid: 'rgba(112,137,168,.12)', text: '#718198'
   };
   const state = {
-    snapshots: [], events: [], latest: null, status: null,
+    snapshots: [], events: [], latest: null, status: null, statusRequest: 0,
+    statusApplied: 0, historyRequest: 0, analysisRequest: 0, analysisApplied: 0, importRequest: 0,
     paused: false, rangeSeconds: 300, renderQueued: false, source: null,
     analysis: null, importedAnalysis: false, analysisTimer: null,
     demo: new URLSearchParams(location.search).get('demo') === '1'
   };
   const $ = id => document.getElementById(id);
   const number = (v, digits = 0) => Number.isFinite(Number(v)) ? Number(v).toLocaleString('pl-PL', { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—';
-  const ms = v => `${number(v, 1)} ms`;
+  const ms = (v, digits = 1) => v == null ? '—' : `${number(v, digits)} ms`;
   const percent = v => `${number(v, 1)}%`;
   const statusClass = (ok, warning = false) => ok ? 'good' : warning ? 'warn' : 'bad';
   const snapshotOf = envelope => envelope && envelope.snapshot;
@@ -32,13 +33,24 @@
       return;
     }
 
-    await loadInitialData();
+    await Promise.all([reloadStatus(), reloadHistory()]);
     await reloadAnalysis();
     connectLiveStream();
     state.analysisTimer = setInterval(() => {
+      reloadStatus();
       if (!state.paused && !state.importedAnalysis)
         reloadAnalysis();
     }, 2500);
+    scheduleRender();
+  }
+
+  function resetAnalysis() {
+    ++state.importRequest;
+    state.analysisApplied = state.analysisRequest;
+    state.analysis = null;
+    state.importedAnalysis = false;
+    $('import-button').classList.remove('import-active');
+    $('import-button').textContent = 'Analizuj CSV';
     scheduleRender();
   }
 
@@ -47,48 +59,66 @@
       state.rangeSeconds = Number(event.target.value);
       $('export-button').href = `/api/export.csv?seconds=${state.rangeSeconds}`;
       $('report-button').href = `/api/report.md?seconds=${state.rangeSeconds}`;
-      state.importedAnalysis = false;
-      $('import-button').classList.remove('import-active');
-      $('import-button').textContent = 'Analizuj CSV';
+      resetAnalysis();
       await Promise.all([reloadHistory(), reloadAnalysis()]);
     });
     $('pause-button').addEventListener('click', () => {
       state.paused = !state.paused;
       $('pause-button').textContent = state.paused ? 'Wznów' : 'Wstrzymaj';
+      if (state.paused) {
+        state.analysisApplied = state.analysisRequest;
+        ++state.historyRequest;
+      } else if (!state.demo) {
+        state.latest = state.status?.latest ?? null;
+        if (!state.importedAnalysis) state.analysis = null;
+        scheduleRender();
+        Promise.all([reloadStatus(), reloadHistory()]).then(() => {
+          if (!state.paused) reloadAnalysis();
+        });
+      }
     });
     $('reset-button').addEventListener('click', async () => {
-      await fetch('/api/session/reset', { method: 'POST' }).catch(() => null);
+      const response = await fetch('/api/session/reset', { method: 'POST' }).catch(() => null);
+      if (!response?.ok) {
+        console.warn('Could not reset the diagnostics session');
+        return;
+      }
+      state.statusApplied = state.statusRequest;
+      ++state.historyRequest;
       state.snapshots = [];
       state.events = [];
       state.latest = null;
-      state.analysis = null;
-      state.importedAnalysis = false;
-      $('import-button').classList.remove('import-active');
-      $('import-button').textContent = 'Analizuj CSV';
-      await reloadAnalysis();
-      scheduleRender();
+      resetAnalysis();
+      if (!state.paused && !state.demo) await reloadStatus();
     });
 
     $('import-button').addEventListener('click', () => $('import-file').click());
     $('import-file').addEventListener('change', async event => {
       const file = event.target.files?.[0];
       if (!file) return;
+      const request = ++state.importRequest;
       const form = new FormData();
       form.append('file', file);
       $('import-button').textContent = 'Analizuję…';
       try {
         const response = await fetch('/api/analyze.csv', { method: 'POST', body: form });
         if (!response.ok) throw new Error(await response.text());
-        state.analysis = await response.json();
+        const report = await response.json();
+        if (request !== state.importRequest) return;
+        state.analysis = report;
         state.importedAnalysis = true;
         $('import-button').classList.add('import-active');
         $('import-button').textContent = 'CSV aktywny';
         scheduleRender();
         document.querySelector('#analysis')?.scrollIntoView({ behavior: 'smooth' });
       } catch (error) {
+        if (request !== state.importRequest) return;
         console.warn('Could not analyze CSV', error);
         $('import-button').textContent = 'Błąd CSV';
-        setTimeout(() => { $('import-button').textContent = 'Analizuj CSV'; }, 1800);
+        setTimeout(() => {
+          if (request === state.importRequest)
+            $('import-button').textContent = state.importedAnalysis ? 'CSV aktywny' : 'Analizuj CSV';
+        }, 1800);
       } finally {
         event.target.value = '';
       }
@@ -106,25 +136,52 @@
     sections.forEach(section => observer.observe(section));
   }
 
-  async function loadInitialData() {
+  async function reloadStatus() {
+    const request = ++state.statusRequest;
+    let status = null;
     try {
-      const [statusResponse, historyResponse, eventsResponse] = await Promise.all([
-        fetch('/api/status'), fetch(`/api/history?seconds=${state.rangeSeconds}`), fetch('/api/events?limit=300')
-      ]);
-      if (statusResponse.ok) state.status = await statusResponse.json();
-      if (historyResponse.ok) state.snapshots = await historyResponse.json();
-      if (eventsResponse.ok) state.events = await eventsResponse.json();
-      state.latest = state.status?.latest || state.snapshots.at(-1) || null;
-      trimState();
-    } catch (error) {
-      console.warn('Diagnostics API is not available', error);
+      const response = await fetch('/api/status');
+      if (response.ok) status = await response.json();
+    } catch { /* the periodic refresh will retry */ }
+    if (request <= state.statusApplied) return;
+    state.statusApplied = request;
+    const changed = status && (state.status?.activeSessionId !== status.activeSessionId ||
+                               state.status?.connectedAtUtc !== status.connectedAtUtc);
+    state.status = status;
+    if (status && !state.paused) {
+      const latest = status.latest;
+      if (changed || (latest && (latest.sessionId !== state.latest?.sessionId ||
+          Date.parse(latest.timestampUtc) > Date.parse(state.latest?.timestampUtc))))
+        state.latest = latest ?? null;
+      if (changed && !state.importedAnalysis) {
+        state.analysisApplied = state.analysisRequest;
+        state.analysis = null;
+      }
     }
+    scheduleRender();
+  }
+
+  // A range request can finish after the live stream has delivered newer samples.
+  function mergeHistory(history, live) {
+    const last = history.at(-1);
+    if (!last) return live;
+    const index = live.findLastIndex(item => item.timestampUtc === last.timestampUtc &&
+      item.sessionId === last.sessionId && (!last.event || item.event?.message === last.event.message));
+    return index < 0 ? history : history.concat(live.slice(index + 1));
   }
 
   async function reloadHistory() {
+    if (state.demo) return;
+    const request = ++state.historyRequest;
     try {
-      const response = await fetch(`/api/history?seconds=${state.rangeSeconds}`);
-      if (response.ok) state.snapshots = await response.json();
+      const [history, events] = await Promise.all([
+        fetch(`/api/history?seconds=${state.rangeSeconds}`), fetch('/api/events?limit=300')
+      ]);
+      const snapshots = history.ok ? await history.json() : null;
+      const recentEvents = events.ok ? await events.json() : null;
+      if (request !== state.historyRequest) return;
+      if (snapshots) state.snapshots = mergeHistory(snapshots, state.snapshots);
+      if (recentEvents) state.events = mergeHistory(recentEvents, state.events);
       trimState();
       scheduleRender();
     } catch (error) {
@@ -140,10 +197,16 @@
       return;
     }
     if (state.importedAnalysis) return;
+    const request = ++state.analysisRequest;
     try {
       const response = await fetch(`/api/analysis?seconds=${state.rangeSeconds}`);
       if (response.ok) {
-        state.analysis = await response.json();
+        const report = await response.json();
+        if (state.importedAnalysis || request <= state.analysisApplied) return;
+        const session = state.latest?.sessionId ?? state.status?.activeSessionId;
+        if (session && report.primarySegment && report.primarySegment.sessionId !== session) return;
+        state.analysisApplied = request;
+        state.analysis = report;
         scheduleRender();
       }
     } catch (error) {
@@ -155,16 +218,19 @@
     if (state.source) state.source.close();
     state.source = new EventSource('/api/live');
     state.source.onmessage = event => {
-      if (state.paused) return;
       try {
         const envelope = JSON.parse(event.data);
+        if (envelope.kind === 'hello' || envelope.kind === 'goodbye') {
+          reloadStatus();
+          return;
+        }
+        if (state.paused) return;
         if (envelope.kind === 'snapshot' && envelope.snapshot) {
           state.snapshots.push(envelope);
-          state.latest = envelope;
+          if (envelope.sessionId === state.status?.activeSessionId)
+            state.latest = envelope;
         } else if (envelope.kind === 'event' && envelope.event) {
           state.events.push(envelope);
-        } else if (envelope.kind === 'hello') {
-          state.status = { ...(state.status || {}), pipeConnected: true, client: envelope.client, activeSessionId: envelope.sessionId };
         }
         trimState();
         scheduleRender();
@@ -172,17 +238,8 @@
         console.warn('Invalid live telemetry message', error);
       }
     };
-    state.source.onerror = () => {
-      if (state.status) state.status.pipeConnected = false;
-      scheduleRender();
-    };
-    state.source.onopen = async () => {
-      try {
-        const response = await fetch('/api/status');
-        if (response.ok) state.status = await response.json();
-      } catch { /* retry is handled by EventSource */ }
-      scheduleRender();
-    };
+    state.source.onerror = reloadStatus;
+    state.source.onopen = reloadStatus;
   }
 
   function trimState() {
@@ -202,25 +259,26 @@
   }
 
   function render() {
-    renderConnection();
-    const latest = snapshotOf(state.latest || state.snapshots.at(-1));
+    const session = state.latest?.sessionId ?? state.status?.activeSessionId;
+    const snapshots = state.snapshots.filter(x => x.sessionId === session);
+    renderConnection(session, snapshots.length);
+    const latest = snapshotOf(state.latest);
     renderOverview(latest);
     renderMetrics(latest);
-    renderCharts();
+    renderCharts(snapshots);
     renderAnalysis();
-    renderEvents();
+    renderEvents(session);
   }
 
-  function renderConnection() {
-    const connected = Boolean(state.status?.pipeConnected) || Boolean(state.latest && Date.now() - Date.parse(state.latest.timestampUtc) < 3000);
+  function renderConnection(session, sampleCount) {
+    const connected = Boolean(state.status?.pipeConnected);
     $('sidebar-dot').className = `status-dot ${connected ? 'online' : 'offline'}`;
-    $('sidebar-status').textContent = connected ? 'Klient połączony' : 'Oczekiwanie na klienta';
-    const session = state.status?.activeSessionId || state.latest?.sessionId;
+    $('sidebar-status').textContent = !state.status ? 'Brak danych o połączeniu' : connected ? 'Klient połączony' : 'Oczekiwanie na klienta';
     $('sidebar-session').textContent = session ? `session ${session.slice(0, 10)}` : 'brak sesji';
     const latest = snapshotOf(state.latest);
     if (latest) {
       const world = latest.session.worldIndex == null ? '' : ` · World ${latest.session.worldIndex}`;
-      $('context-line').textContent = `${latest.session.scene}${world} · ${new Date(state.latest.timestampUtc).toLocaleTimeString('pl-PL')} · ${state.snapshots.length} próbek`;
+      $('context-line').textContent = `${latest.session.scene}${world} · ${new Date(state.latest.timestampUtc).toLocaleTimeString('pl-PL')} · ${sampleCount} próbek`;
     } else {
       $('context-line').textContent = state.demo ? 'Tryb demonstracyjny dashboardu.' : 'Uruchom klienta gry, aby rozpocząć pomiary.';
     }
@@ -233,7 +291,8 @@
 
   function renderOverview(s) {
     if (!s) {
-      ['kpi-fps','kpi-p95','kpi-p99','kpi-draws','kpi-visible','kpi-memory'].forEach(id => $(id).textContent = '—');
+      ['kpi-fps','kpi-p95','kpi-p99','kpi-draws','kpi-visible','kpi-memory',
+        'kpi-fps-note','kpi-culling-note','kpi-cpu-note'].forEach(id => $(id).textContent = '—');
       applyHealth(null);
       return;
     }
@@ -255,6 +314,11 @@
       badge.className = 'health-badge waiting';
       badge.querySelector('strong').textContent = 'WAITING';
       $('health-score').textContent = '—';
+      ['health-frame','health-main','health-animation','health-memory'].forEach(id => {
+        $(id).textContent = '—';
+        $(id).className = '';
+      });
+      $('health-advice').textContent = 'Oczekiwanie na próbki.';
       return;
     }
     const frameScore = scoreDown(fullFrameP95(s.frame), 12, 45);
@@ -298,7 +362,13 @@
   }
 
   function renderMetrics(s) {
-    if (!s) return;
+    if (!s) {
+      document.querySelectorAll('.metric-group dd').forEach(item => {
+        item.textContent = '—';
+        item.className = '';
+      });
+      return;
+    }
     set('terrain-draws', number(s.rendering.terrainDrawCalls));
     set('terrain-triangles', number(s.rendering.terrainTriangles));
     set('terrain-blocks', `${number(s.rendering.terrainBlocks)} / ${number(s.rendering.terrainCells)}`);
@@ -347,9 +417,10 @@
     set('managed-memory', `${number(s.runtime.managedMemoryMb)} MB`); set('process-threads', number(s.runtime.threadCount));
     set('main-queue', `${number(s.runtime.mainThreadProcessed)} / ${number(s.runtime.mainThreadQueued)}`);
     set('task-queue', `${number(s.runtime.schedulerProcessed)} / ${number(s.runtime.schedulerQueued)}`); set('main-time', ms(s.runtime.mainThreadMs));
-    const intervalCpuMs = s.frame.frameIntervalCpuMs || s.frame.cpuFrameMs || (s.frame.updateMs + s.frame.drawMs);
-    set('frame-current', `${ms(s.frame.frameIntervalMs)} / ${ms(intervalCpuMs)}`);
-    set('frame-unaccounted', ms(s.frame.frameIntervalUnaccountedMs));
+    const intervalMs = s.frame.frameIntervalMs > 0 ? s.frame.frameIntervalMs : null;
+    const intervalCpuMs = intervalMs && s.frame.frameIntervalCpuMs > 0 ? s.frame.frameIntervalCpuMs : null;
+    set('frame-current', `${ms(intervalMs)} / ${ms(intervalCpuMs)}`);
+    set('frame-unaccounted', intervalMs ? ms(s.frame.frameIntervalUnaccountedMs) : '—');
     const syncState = typeof s.frame.vSyncEnabled === 'boolean' ? (s.frame.vSyncEnabled ? 'VSync' : 'uncapped') : 'sync unknown';
     set('frame-state', `${isFrameActive(s.frame) ? 'active' : 'inactive'} / ${syncState}`);
     const longestActionName = s.runtime.mainThreadLongestActionName || '—';
@@ -382,8 +453,8 @@
   function setStatus(id, ok, yes, no) { const el = $(id); el.textContent = ok ? yes : no; el.className = ok ? 'good' : 'warn'; }
   function ratio(a, b) { return b > 0 ? `${number(a / b, 1)}×` : '—'; }
 
-  function renderCharts() {
-    const data = state.snapshots.map(snapshotOf).filter(Boolean);
+  function renderCharts(snapshots) {
+    const data = snapshots.map(snapshotOf).filter(Boolean);
     drawChart('frame-chart', data, [
       { get: x => fullFrameP50(x.frame), color: COLORS.accent, label: 'p50' },
       { get: x => fullFrameP95(x.frame), color: COLORS.blue, label: 'p95' },
@@ -470,6 +541,11 @@
   function renderAnalysis() {
     const report = state.analysis;
     if (!report || !report.primarySegment) {
+      ['analysis-source','analysis-samples','analysis-duration','analysis-interval',
+        'analysis-transitions','analysis-quality-note','analysis-pass-data','analysis-mp-data']
+        .forEach(id => set(id, '—'));
+      $('analysis-pass-data').className = '';
+      $('analysis-mp-data').className = '';
       set('analysis-bottleneck', '—');
       set('analysis-summary', report?.summary || 'brak danych');
       set('analysis-fps', '—');
@@ -478,6 +554,8 @@
       set('analysis-allocation', '—');
       set('analysis-memory-slope', '—');
       $('analysis-recommendations').innerHTML = '<div class="empty-state">Czekam na wystarczającą liczbę próbek.</div>';
+      $('analysis-segments').innerHTML = '<tr><td colspan="9" class="empty-cell">Brak danych</td></tr>';
+      $('analysis-spikes').innerHTML = '<tr><td colspan="9" class="empty-cell">Brak wykrytych skoków</td></tr>';
       return;
     }
 
@@ -486,7 +564,7 @@
     set('analysis-bottleneck', report.primaryBottleneck);
     set('analysis-summary', report.summary);
     set('analysis-fps', `${number(p.fpsMedian, 1)} / ${number(p.fpsP05, 1)}`);
-    set('analysis-frame-p95', `${ms(p.frameIntervalP95Ms)} / ${ms(p.cpuFrameP95Ms)}`);
+    set('analysis-frame-p95', `${ms(p.frameIntervalP95Ms || null)} / ${ms(p.cpuFrameP95Ms || null)}`);
     set('analysis-draw-share', `${number(p.drawSharePercent, 0)}%`);
     set('analysis-allocation', `${number(p.allocationMbPerSecond, 1)} MB/s`);
     set('analysis-memory-slope', `${number(p.workingSetSlopeMbPerMinute, 1)} MB/min`);
@@ -513,7 +591,7 @@
             <td>${segment.worldIndex ?? '—'} / ${segment.mapId ?? '—'}</td>
             <td>${number(segment.durationSeconds, 1)} s</td>
             <td>${number(segment.fpsMedian, 1)} / ${number(segment.fpsP05, 1)}</td>
-            <td>${number(segment.frameIntervalP95Ms || segment.cpuFrameP95Ms, 2)} / ${number(segment.cpuFrameP95Ms, 2)} ms</td>
+            <td>${ms(segment.frameIntervalP95Ms || null, 2)} / ${ms(segment.cpuFrameP95Ms || null, 2)}</td>
             <td>${number(segment.updateMedianMs, 2)} / ${number(segment.drawMedianMs, 2)} ms</td>
             <td>${number(segment.visibleObjectsMedian, 0)}</td>
             <td>${number(segment.gpuSkinnedMeshesMedian, 0)}</td>
@@ -526,15 +604,16 @@
     $('analysis-spikes').innerHTML = spikes.length
       ? spikes.map(spike => `<tr>
           <td>${escapeHtml(new Date(spike.timestampUtc).toLocaleTimeString('pl-PL'))}</td>
-          <td>${number(spike.frameMs, 2)} ms</td>
-          <td>${number(spike.updateMs, 2)} ms</td>
-          <td>${number(spike.drawMs, 2)} ms</td>
-          <td>${number(spike.mainThreadMs, 2)} ms</td>
+          <td>${spike.frameIndex == null ? '—' : number(spike.frameIndex)}</td>
+          <td>${ms(spike.frameIntervalMs, 2)} / ${ms(spike.cpuFrameMs, 2)}</td>
+          <td>${ms(spike.updateMs, 2)}</td>
+          <td>${ms(spike.drawMs, 2)}</td>
+          <td>${ms(spike.mainThreadMs, 2)}</td>
           <td>${escapeHtml(spike.category)}</td>
           <td>${escapeHtml(spike.dominantPass)}</td>
-          <td>${number(spike.allocatedKb, 0)} KB</td>
+          <td>${spike.allocatedKb == null ? '—' : `${number(spike.allocatedKb, 0)} KB`}</td>
         </tr>`).join('')
-      : '<tr><td colspan="8" class="empty-cell">Brak wykrytych skoków</td></tr>';
+      : '<tr><td colspan="9" class="empty-cell">Brak wykrytych skoków</td></tr>';
   }
 
   function buildDemoAnalysis() {
@@ -555,7 +634,7 @@
         workingSetSlopeMbPerMinute: 3.2
       }],
       spikes: [{
-        timestampUtc: new Date().toISOString(), frameMs: 25.4, updateMs: 3.1, drawMs: 21.8,
+        timestampUtc: new Date().toISOString(), frameIndex: 1985, frameIntervalMs: 25.4, cpuFrameMs: 24.9, updateMs: 3.1, drawMs: 21.8,
         mainThreadMs: .1, allocatedKb: 112, category: 'render', dominantPass: 'world objects (14.8 ms)'
       }],
       recommendations: [
@@ -570,9 +649,9 @@
     };
   }
 
-  function renderEvents() {
+  function renderEvents(session) {
     const list = $('event-list');
-    const events = state.events.filter(x => x.event).slice(-200).reverse();
+    const events = state.events.filter(x => x.sessionId === session && x.event).slice(-200).reverse();
     $('event-count').textContent = `${events.length} events`;
     if (!events.length) { list.innerHTML = '<div class="empty-state">Brak zdarzeń. Alerty pojawią się tutaj automatycznie.</div>'; return; }
     list.innerHTML = events.map(envelope => {

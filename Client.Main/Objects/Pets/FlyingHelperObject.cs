@@ -771,7 +771,7 @@ namespace Client.Main.Objects.Pets
         private void TickDarkRavenAttack(PlayerObject owner)
         {
             DarkRavenAttackKind attackKind = _darkRavenAttackKind!.Value;
-            WalkerObject target = null;
+            WalkerObject? target = null;
             if (_darkRavenAttackTargetId != NoDarkRavenTarget &&
                 owner.World is WalkableWorldControl world)
             {

@@ -32,7 +32,7 @@ namespace Client.Main.Objects
         private bool _isTransformDirty = true;
         private uint _transformVersion = 1;
         private bool _hidden = false;
-        private GameControlStatus _status = GameControlStatus.NonInitialized;
+        private volatile GameControlStatus _status = GameControlStatus.NonInitialized;
         private int _disposeRequested;
         private int _loadInProgress;
         private Task _loadTask;
@@ -176,7 +176,6 @@ namespace Client.Main.Objects
         private void OnStatusChanged()
         {
             StatusChanged?.Invoke(this, EventArgs.Empty);
-            World?.OnWorldObjectStatusChanged(this);
         }
 
         private void OnHiddenChanged()
@@ -244,10 +243,7 @@ namespace Client.Main.Objects
 
                 if (World == null || IsDisposeRequested)
                 {
-                    Interlocked.Exchange(ref _loadInProgress, 0);
-                    if (IsDisposeRequested)
-                        Dispose();
-                    else
+                    if (!IsDisposeRequested)
                         Status = GameControlStatus.NonInitialized;
                     return;
                 }
@@ -261,41 +257,40 @@ namespace Client.Main.Objects
 
                 await Task.WhenAll(tasks);
 
-                // Dispose may be requested while asynchronous content is still loading.
-                // Never block the render thread waiting for that work. Instead, let it
-                // finish and invoke the virtual Dispose path again so derived classes can
-                // release resources that completed after the first disposal request.
                 if (IsDisposeRequested || Status == GameControlStatus.Disposed)
-                {
-                    Interlocked.Exchange(ref _loadInProgress, 0);
-                    Dispose();
                     return;
-                }
 
                 if (World == null)
                 {
-                    Interlocked.Exchange(ref _loadInProgress, 0);
                     Status = GameControlStatus.NonInitialized;
                     return;
                 }
 
                 RecalculateWorldPosition();
                 UpdateWorldBoundingBox();
-                Interlocked.Exchange(ref _loadInProgress, 0);
-                Status = GameControlStatus.Ready;
+                if (!IsDisposeRequested)
+                    Status = GameControlStatus.Ready;
             }
             catch (Exception e)
             {
                 if (IsDisposeRequested || Status == GameControlStatus.Disposed)
-                {
-                    Interlocked.Exchange(ref _loadInProgress, 0);
-                    Dispose();
                     return;
-                }
 
-                Interlocked.Exchange(ref _loadInProgress, 0);
                 _logger?.LogDebug(e, "Exception in WorldObject");
                 Status = GameControlStatus.Error;
+            }
+            finally
+            {
+                // A concurrent Dispose can defer GPU cleanup even during the last
+                // transform update. Release the flag before checking for that request.
+                Interlocked.Exchange(ref _loadInProgress, 0);
+                if (IsDisposeRequested)
+                {
+                    if (!MuGame.IsMainThread && MuGame.Instance != null && MuGame.FrameIndex > 0)
+                        await MuGame.YieldToNextFrameAsync("WorldObject.Dispose");
+                    if (IsDisposeRequested)
+                        Dispose();
+                }
             }
         }
 

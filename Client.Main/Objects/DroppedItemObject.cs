@@ -70,6 +70,7 @@ namespace Client.Main.Objects
         // ─────────────────── public helpers
         public ushort RawId => _scope?.RawId ?? 0;
         internal int LoadGeneration => _loadGeneration;
+        internal bool Represents(ScopeObject entry) => ReferenceEquals(_scope, entry);
         public new string DisplayName { get; private set; }
         internal Vector3 ShineAngle => _modelObj?.Angle
             ?? (_coinModels.Count > 0 ? _coinModels[0].Angle : Vector3.Zero);

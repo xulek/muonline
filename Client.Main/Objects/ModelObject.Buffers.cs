@@ -43,11 +43,20 @@ namespace Client.Main.Objects
         // for the shader configuration it was computed with: switching the quality preset or a shader option at
         // runtime can move meshes back to CPU buffers, which a stale flag would never build (invisible actors).
         private bool _gpuSkinnedOnly;
-        private int _gpuSkinnedOnlyConfig;
+        private int _bufferShaderConfig = -1;
 
         private void SetDynamicBuffers(bool allowHidden = false)
         {
-            if (_invalidatedBufferFlags == MeshDirtyFlags.None || Model?.Meshes == null)
+            // A GPU-only mesh may have released its CPU copy. A preset or shader toggle must
+            // wake even a stationary drop and refresh the light baked into its fallback vertices.
+            int shaderConfig = CurrentShaderConfig;
+            if (_bufferShaderConfig != shaderConfig)
+            {
+                _dynamicBuffersFrozen = false;
+                _invalidatedBufferFlags |= MeshDirtyFlags.Lighting | MeshDirtyFlags.Material;
+            }
+
+            if (_dynamicBuffersFrozen || _invalidatedBufferFlags == MeshDirtyFlags.None || Model?.Meshes == null)
                 return;
 
             try
@@ -64,8 +73,7 @@ namespace Client.Main.Objects
                 // Every mesh is GPU-skinned and lit in the shader: pose, transform and light changes leave no
                 // CPU buffer to rebuild (linked equipment receives an animation invalidation every frame).
                 const MeshDirtyFlags gpuOnlyFlags = MeshDirtyFlags.Animation | MeshDirtyFlags.Transform | MeshDirtyFlags.Lighting;
-                if (_gpuSkinnedOnly && _gpuSkinnedOnlyConfig == CurrentShaderConfig &&
-                    (_invalidatedBufferFlags & ~gpuOnlyFlags) == 0)
+                if (_gpuSkinnedOnly && (_invalidatedBufferFlags & ~gpuOnlyFlags) == 0)
                 {
                     _invalidatedBufferFlags = MeshDirtyFlags.None;
                     return;
@@ -111,6 +119,7 @@ namespace Client.Main.Objects
                 float blendMeshLight = BlendMeshLight;
                 bool textureDirty = (_invalidatedBufferFlags & MeshDirtyFlags.Texture) != 0;
                 bool hasPendingTextureResources = false;
+                bool meshBuildFailed = false;
 
                 // Process only meshes that need updates
                 for (int meshIndex = 0; meshIndex < meshCount; meshIndex++)
@@ -239,6 +248,12 @@ namespace Client.Main.Objects
 
                         cache.VertexBuffer = _meshes[meshIndex].CpuVertexBuffer;
                         cache.IndexBuffer = _meshes[meshIndex].CpuIndexBuffer;
+                        if (mesh.Triangles is { Length: > 0 } && (cache.VertexBuffer == null || cache.IndexBuffer == null))
+                        {
+                            cache.IsValid = false;
+                            meshBuildFailed = true;
+                            continue;
+                        }
                         cache.CachedLight = meshLight;
                         cache.CachedBodyColor = bodyColor;
                         cache.LastUpdateFrame = currentFrame;
@@ -246,9 +261,15 @@ namespace Client.Main.Objects
                     }
                     catch (Exception exMesh)
                     {
+                        meshBuildFailed = true;
                         _logger?.LogError(exMesh, "SetDynamicBuffers - mesh {MeshIndex}", meshIndex);
                     }
                 }
+
+                // A failed switch must not commit the new configuration and freeze a drop
+                // without the fallback geometry. Keep its lighting and material work pending.
+                if (meshBuildFailed && _bufferShaderConfig >= 0 && _bufferShaderConfig != shaderConfig)
+                    return;
 
                 // Keep texture invalidation alive until every mesh has a resolved Texture2D.
                 // This prevents one-frame load races from leaving attachments (e.g. NPC wings)
@@ -257,7 +278,7 @@ namespace Client.Main.Objects
                     ? MeshDirtyFlags.Texture
                     : MeshDirtyFlags.None;
                 _gpuSkinnedOnly = allMeshesGpuSkinned && !hasPendingTextureResources;
-                _gpuSkinnedOnlyConfig = CurrentShaderConfig;
+                _bufferShaderConfig = shaderConfig;
             }
             catch (Exception ex)
             {
@@ -639,13 +660,14 @@ namespace Client.Main.Objects
 
             ms.TextureKey ??= TextureLoader.NormalizeTextureKey(texturePath);
             var resolvedTexture = TextureLoader.Instance.GetTexture2DByKey(ms.TextureKey);
-            if (!ReferenceEquals(ms.Texture, resolvedTexture))
+            bool textureChanged = !ReferenceEquals(ms.Texture, resolvedTexture);
+            if (textureChanged)
             {
                 ms.Texture = resolvedTexture;
                 InvalidateMeshRenderPlan();
             }
 
-            bool needsMetadataRefresh = allowLazyLoad || ms.Script == null || ms.Data == null;
+            bool needsMetadataRefresh = textureChanged || allowLazyLoad || ms.Script == null || ms.Data == null;
             if (!needsMetadataRefresh)
                 return ms.Texture != null;
 
@@ -675,7 +697,10 @@ namespace Client.Main.Objects
         private Matrix[] GetCachedBoneTransforms()
         {
             Matrix[] bones = GetEffectiveBoneTransforms();
-            if (bones == null) return null;
+            // A rigid BMD can have no skeleton. The GPU supplies identity matrices in this
+            // case and the CPU loader keeps the original vertices for an empty palette.
+            if (bones == null)
+                return !LinkParentAnimation && Model?.Bones is { Length: 0 } ? Array.Empty<Matrix>() : null;
 
             float currentAnimTime = (float)_animTime;
             uint activePoseVersion = LinkParentAnimation && Parent is ModelObject parentModel
@@ -764,6 +789,7 @@ namespace Client.Main.Objects
 
         private void ReleaseDynamicBuffers()
         {
+            _gpuSkinMaxBoneCount = 0;
             var meshes = _meshes;
             if (meshes != null)
             {

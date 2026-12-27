@@ -326,6 +326,7 @@ appsettings.local.json
 .claude/settings.local.json
 ServerPackets/
 SourceMain5.2/
+MuMain/
 OpenMU/
 .claude/
 .codex/

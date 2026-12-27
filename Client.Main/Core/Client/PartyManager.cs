@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 
 namespace Client.Main.Core.Client
@@ -23,7 +24,9 @@ namespace Client.Main.Core.Client
     {
         private readonly ILogger<PartyManager> _logger;
         private readonly ConcurrentDictionary<byte, PartyMemberInfo> _partyMembers = new();
+        private int _session;
 
+        internal int Session => Volatile.Read(ref _session);
         public event Action PartyUpdated;
 
         public PartyManager(ILoggerFactory loggerFactory)
@@ -63,17 +66,23 @@ namespace Client.Main.Core.Client
             }
         }
 
-        public void UpdateMemberHealth(byte index, float healthPercentage)
+        public void UpdateMemberHealth(ReadOnlySpan<(byte Index, float HealthPercentage)> updates)
         {
-            if (_partyMembers.TryGetValue(index, out var member))
+            bool changed = false;
+            foreach (var (index, healthPercentage) in updates)
             {
+                if (!_partyMembers.TryGetValue(index, out var member))
+                    continue;
+
                 uint newHealth = (uint)(member.MaximumHealth * healthPercentage);
                 if (member.CurrentHealth != newHealth)
                 {
                     member.CurrentHealth = newHealth;
-                    OnPartyUpdated();
+                    changed = true;
                 }
             }
+            if (changed)
+                OnPartyUpdated();
         }
 
         public void UpdateMemberPosition(ushort id, byte x, byte y)
@@ -105,6 +114,8 @@ namespace Client.Main.Core.Client
 
         public void ClearParty()
         {
+            // Even a character without a party may have an invitation in the UI queue.
+            Interlocked.Increment(ref _session);
             if (_partyMembers.IsEmpty) return;
             _partyMembers.Clear();
             OnPartyUpdated();

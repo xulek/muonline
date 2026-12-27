@@ -554,9 +554,6 @@ namespace Client.Main.Content
 
                 var texturePathMap = new Dictionary<string, string>();
 
-                lock (_texturePathMap)
-                    _texturePathMap.Add(asset, texturePathMap);
-
                 var dir = !string.IsNullOrEmpty(textureFolder)
                     ? textureFolder
                     : Path.GetRelativePath(Constants.DataPath, Path.GetDirectoryName(path));
@@ -577,6 +574,9 @@ namespace Client.Main.Content
                 }
 
                 await Task.WhenAll(tasks);
+
+                lock (_texturePathMap)
+                    _texturePathMap.Add(asset, texturePathMap);
 
                 return asset;
             }
@@ -604,8 +604,6 @@ namespace Client.Main.Content
                 }
 
                 var texturePathMap = new Dictionary<string, string>();
-                lock (_texturePathMap)
-                    _texturePathMap.Add(asset, texturePathMap);
 
                 var dir = !string.IsNullOrEmpty(textureFolder)
                     ? textureFolder
@@ -620,6 +618,10 @@ namespace Client.Main.Content
                 }
 
                 await Task.WhenAll(tasks);
+
+                lock (_texturePathMap)
+                    _texturePathMap.Add(asset, texturePathMap);
+
                 return asset;
             }
             catch (Exception e)
@@ -1841,15 +1843,16 @@ namespace Client.Main.Content
         {
             texturePath = texturePath.ToLowerInvariant();
 
-            string result = null;
+            // Maps are complete and immutable once published.
+            Dictionary<string, string> paths;
+            lock (_texturePathMap)
+                _texturePathMap.TryGetValue(bmd, out paths);
 
-            if (_texturePathMap.TryGetValue(bmd, out Dictionary<string, string> value) && value.TryGetValue(texturePath, out string fullTexturePath))
-                result = fullTexturePath;
+            if (paths != null && paths.TryGetValue(texturePath, out string fullTexturePath))
+                return fullTexturePath;
 
-            if (result == null)
-                _logger?.LogDebug("Texture path not found: {TexturePath}", texturePath);
-
-            return result;
+            _logger?.LogDebug("Texture path not found: {TexturePath}", texturePath);
+            return null;
         }
 
         public void RegisterDerivedModel(BMD source, BMD derived)

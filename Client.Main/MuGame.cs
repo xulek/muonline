@@ -504,15 +504,22 @@ namespace Client.Main
         {
             (string configDirectory, string configFileName) = ResolveSettingsFileLocation();
             ConfigDirectory = configDirectory;
-            var configurationBuilder = new ConfigurationBuilder()
-                .SetBasePath(ConfigDirectory)
+            var configurationBuilder = new ConfigurationBuilder().SetBasePath(ConfigDirectory);
 #if PERFORMANCE_RELEASE
-                .AddJsonFile(configFileName, optional: false, reloadOnChange: false)
-                .AddJsonFile(LocalSettingsFileName, optional: true, reloadOnChange: false)
-                .AddJsonFile("appsettings.performance.json", optional: true, reloadOnChange: false);
+            const bool reloadSettings = false;
 #else
-                .AddJsonFile(configFileName, optional: false, reloadOnChange: true)
-                .AddJsonFile(LocalSettingsFileName, optional: true, reloadOnChange: true);
+            const bool reloadSettings = true;
+#endif
+#if ANDROID
+            // Always read this APK's defaults, even if an older install left an incomplete copy.
+            using var packagedSettings = TitleContainer.OpenStream(configFileName);
+            configurationBuilder.AddJsonStream(packagedSettings);
+#else
+            configurationBuilder.AddJsonFile(configFileName, optional: false, reloadOnChange: reloadSettings);
+#endif
+            configurationBuilder.AddJsonFile(LocalSettingsFileName, optional: true, reloadOnChange: reloadSettings);
+#if PERFORMANCE_RELEASE
+            configurationBuilder.AddJsonFile("appsettings.performance.json", optional: true, reloadOnChange: false);
 #endif
             AppConfiguration = configurationBuilder.Build();
 
@@ -600,62 +607,14 @@ namespace Client.Main
 
             IsMouseVisible = false; // Keep this if you want a custom cursor
 
-            ApplyGraphicsConfiguration(AppSettings.Graphics);
             GraphicsQualityManager.ApplyFromSettings(AppSettings.Graphics, GraphicsDevice?.Adapter ?? GraphicsAdapter.DefaultAdapter, _logger);
             ApplyPerformanceCapsFromSettings(AppSettings.Graphics);
             // Values chosen in the settings window (sound, frame rate, quality toggles, lighting...).
             if (!Client.Main.Diagnostics.StressHarness.Enabled || Environment.GetEnvironmentVariable("MU_STRESS_RESTORE") == "1")
                 Client.Main.Controls.UI.Game.PauseMenu.Settings.SettingsPersistence.Restore();
             ApplyGraphicsOptions();
-
-            // Configure screen size for mobile platforms AFTER graphics device is ready
-            if (OperatingSystem.IsAndroid())
-            {
-                var screenSize = GetActualScreenSize();
-                _graphics.PreferredBackBufferWidth = screenSize.X;
-                _graphics.PreferredBackBufferHeight = screenSize.Y;
-                _graphics.ApplyChanges();
-
-                UiScaler.Configure(
-                    screenSize.X,
-                    screenSize.Y,
-                    Constants.BASE_UI_WIDTH,
-                    Constants.BASE_UI_HEIGHT,
-                    ScaleMode.Stretch);
-
-                bootLogger.LogInformation("✅ Android UiScaler configured: Screen={Width}x{Height}, Virtual={VWidth}x{VHeight}, ScaleX={ScaleX:F4}, ScaleY={ScaleY:F4}",
-                    screenSize.X, screenSize.Y,
-                    Constants.BASE_UI_WIDTH, Constants.BASE_UI_HEIGHT,
-                    UiScaler.ScaleX, UiScaler.ScaleY);
-            }
-            else if (OperatingSystem.IsIOS())
-            {
-                var screenSize = GetActualScreenSize();
-                _graphics.PreferredBackBufferWidth = screenSize.X;
-                _graphics.PreferredBackBufferHeight = screenSize.Y;
-                _graphics.ApplyChanges();
-
-                UiScaler.Configure(
-                    screenSize.X,
-                    screenSize.Y,
-                    Constants.BASE_UI_WIDTH,
-                    Constants.BASE_UI_HEIGHT,
-                    ScaleMode.Stretch);
-
-                bootLogger.LogInformation("✅ iOS UiScaler configured: Screen={Width}x{Height}, Virtual={VWidth}x{VHeight}, ScaleX={ScaleX:F4}, ScaleY={ScaleY:F4}",
-                    screenSize.X, screenSize.Y,
-                    Constants.BASE_UI_WIDTH, Constants.BASE_UI_HEIGHT,
-                    UiScaler.ScaleX, UiScaler.ScaleY);
-            }
-            else
-            {
-                UiScaler.Configure(
-                   _graphics.PreferredBackBufferWidth,
-                   _graphics.PreferredBackBufferHeight,
-                   Constants.BASE_UI_WIDTH,
-                   Constants.BASE_UI_HEIGHT,
-                   ScaleMode.Uniform);
-            }
+            // Build UI transforms once, after the quality preset and saved render scale are known.
+            ApplyGraphicsConfiguration(AppSettings.Graphics);
 
             _logger?.LogDebug("UI scale factor set to {Scale:F3} (virtual {VirtualWidth}x{VirtualHeight} -> actual {ActualWidth}x{ActualHeight}).",
                 UiScaler.Scale,
@@ -822,22 +781,16 @@ namespace Client.Main
                 return;
             }
 
-            // --- START NETWORK CONNECTION ---
-            // Start connecting to the Connect Server when the game loads
-            // We do this *after* GraphicsManager is init because some UI might depend on it
-            if (Network != null) // Ensure network was initialized
-            {
-                // Start connection without blocking LoadContent
-                _ = Network.ConnectToConnectServerAsync();
-            }
-            else
+            // On Android the login scene connects after the server configuration is confirmed.
+            if (Network == null)
             {
                 _logger?.LogCritical("Network Manager is null during LoadContent. Cannot connect.");
-                // Potentially exit or handle error
             }
-            // --- END NETWORK CONNECTION ---
+            else if (!OperatingSystem.IsAndroid())
+            {
+                _ = Network.ConnectToConnectServerAsync();
+            }
 
-            // Load the initial scene (e.g., LoginScene) AFTER network connection starts.
             _ = ObserveSceneChangeAsync(ChangeSceneAsync(Constants.ENTRY_SCENE));
         }
 
@@ -1155,7 +1108,8 @@ namespace Client.Main
 
             // Avoid flooding the event stream during a sustained slow period. The latest full
             // record above is still retained and exported in every subsequent snapshot.
-            if (FrameIndex - _lastSlowFrameEventFrame < 15 && frame.CpuFrameMs < 100d)
+            var publisher = _telemetryPublisher;
+            if (publisher == null || (FrameIndex - _lastSlowFrameEventFrame < 15 && frame.CpuFrameMs < 100d))
                 return;
 
             _lastSlowFrameEventFrame = FrameIndex;
@@ -1176,7 +1130,7 @@ namespace Client.Main
                 + ModelObject.LastFrameModelFallbackDrawCalls;
             string Number(double value) => value.ToString("F3", CultureInfo.InvariantCulture);
 
-            var properties = new Dictionary<string, string>(20)
+            var properties = new Dictionary<string, string>(39)
             {
                 ["frameIndex"] = FrameIndex.ToString(CultureInfo.InvariantCulture),
                 ["scene"] = ActiveScene?.GetType().Name ?? "None",
@@ -1219,7 +1173,7 @@ namespace Client.Main
                 ["frameworkDrawAllocatedKb"] = Number(passes.FrameworkDrawAllocatedKb)
             };
 
-            _telemetryPublisher?.PublishEvent(
+            publisher.PublishEvent(
                 "slow-frame",
                 $"CPU frame {frame.CpuFrameMs:F1} ms in {properties["scene"]}",
                 frame.CpuFrameMs >= 50d ? TelemetrySeverity.Warning : TelemetrySeverity.Info,
@@ -1228,6 +1182,10 @@ namespace Client.Main
 
         private void PublishHighAllocationFrameEvent()
         {
+            var publisher = _telemetryPublisher;
+            if (publisher == null)
+                return;
+
             var frame = _frameProfiler.Current;
             if (frame.AllocatedKb < HighAllocationFrameThresholdKb ||
                 FrameIndex - _lastHighAllocationEventFrame < 120)
@@ -1237,7 +1195,7 @@ namespace Client.Main
 
             _lastHighAllocationEventFrame = FrameIndex;
             var passes = RenderPassProfiler.Current;
-            var properties = new Dictionary<string, string>(14)
+            var properties = new Dictionary<string, string>(17)
             {
                 ["frameIndex"] = FrameIndex.ToString(CultureInfo.InvariantCulture),
                 ["scene"] = ActiveScene?.GetType().Name ?? "None",
@@ -1258,7 +1216,7 @@ namespace Client.Main
                 ["isActive"] = IsActive.ToString()
             };
 
-            _telemetryPublisher?.PublishEvent(
+            publisher.PublishEvent(
                 "high-allocation",
                 $"Allocated {frame.AllocatedKb:F0} KB in one frame ({properties["scene"]})",
                 TelemetrySeverity.Warning,
@@ -1624,10 +1582,9 @@ namespace Client.Main
             {
                 // CASE 1: Touch detected (Android/Touchscreen)
                 var touch = Touch[0];
-                var touchPos = touch.Position;
-
-                // Convert touch position to virtual UI coordinates
-                var virtualTouchPos = UiScaler.ToVirtual(new Microsoft.Xna.Framework.Point((int)touchPos.X, (int)touchPos.Y));
+                // TouchPanel already scales touches to the back buffer. Picking and UI must use the same point.
+                MouseInBackBuffer = touch.Position;
+                var virtualTouchPos = UiScaler.ToVirtual(MouseInBackBuffer.ToPoint());
 
                 UiTouchPosition = virtualTouchPos;
                 UiMousePosition = virtualTouchPos; // Mouse follows finger
@@ -1665,7 +1622,7 @@ namespace Client.Main
                 {
                     // WINDOWS: Use standard mouse
                     // StressHarness screenshots place the pointer on a widget to capture hover states.
-                    UiMousePosition = Controls.UI.Ornate.OrnatePointer.DiagnosticPosition ?? UiScaler.ToVirtual(Mouse.Position);
+                    UiMousePosition = Controls.UI.Ornate.OrnatePointer.DiagnosticPosition ?? UiScaler.ToVirtual(MouseInBackBuffer.ToPoint());
                     UiTouchPosition = UiMousePosition;
 
                     UiMouseState = new Microsoft.Xna.Framework.Input.MouseState(
@@ -1709,29 +1666,6 @@ namespace Client.Main
 
         private void UpdateMouseRay()
         {
-            // Use touch position if available, otherwise use mouse position in back buffer space
-            Vector2 inputPosition;
-            if (Touch.Count > 0)
-            {
-                // Touch position needs same scaling as mouse in fullscreen borderless mode
-                var touchPos = Touch[0].Position;
-                int backBufferWidth = GraphicsDevice.PresentationParameters.BackBufferWidth;
-                int backBufferHeight = GraphicsDevice.PresentationParameters.BackBufferHeight;
-
-                var clientBounds = Window.ClientBounds;
-                int inputAreaWidth = clientBounds.Width > 0 ? clientBounds.Width : backBufferWidth;
-                int inputAreaHeight = clientBounds.Height > 0 ? clientBounds.Height : backBufferHeight;
-
-                float scaleX = (float)backBufferWidth / inputAreaWidth;
-                float scaleY = (float)backBufferHeight / inputAreaHeight;
-                inputPosition = new Vector2(touchPos.X * scaleX, touchPos.Y * scaleY);
-            }
-            else
-            {
-                // Use pre-calculated mouse position in back buffer space
-                inputPosition = MouseInBackBuffer;
-            }
-
             // Create viewport matching actual back buffer size for correct unprojection
             // (GraphicsDevice.Viewport may be set to render target size from previous frame)
             var backBufferViewport = new Viewport(
@@ -1739,7 +1673,7 @@ namespace Client.Main
                 GraphicsDevice.PresentationParameters.BackBufferWidth,
                 GraphicsDevice.PresentationParameters.BackBufferHeight);
 
-            Vector3 farSource = new Vector3(inputPosition, 1f);
+            Vector3 farSource = new Vector3(MouseInBackBuffer, 1f);
             Vector3 farPoint = backBufferViewport.Unproject(
                 farSource,
                 Camera.Instance.Projection,
@@ -1958,47 +1892,12 @@ namespace Client.Main
                 return;
             }
 
-            if (OperatingSystem.IsAndroid())
+            bool mobile = OperatingSystem.IsAndroid() || OperatingSystem.IsIOS();
+            if (mobile)
             {
-                // On Android, use actual screen size from GraphicsAdapter
                 var screenSize = GetActualScreenSize();
                 _graphics.PreferredBackBufferWidth = screenSize.X;
                 _graphics.PreferredBackBufferHeight = screenSize.Y;
-                _graphics.ApplyChanges();
-
-                UiScaler.Configure(
-                    screenSize.X,
-                    screenSize.Y,
-                    Math.Max(1, graphics.UiVirtualWidth),
-                    Math.Max(1, graphics.UiVirtualHeight),
-                    ScaleMode.Stretch);
-
-                Camera.Instance.AspectRatio = (float)screenSize.X / screenSize.Y;
-
-                _logger?.LogDebug("Android graphics configured: {Width}x{Height}, UiScaler: {ScaleX:F4}x{ScaleY:F4}",
-                    screenSize.X, screenSize.Y,
-                    UiScaler.ScaleX, UiScaler.ScaleY);
-            }
-            else if (OperatingSystem.IsIOS())
-            {
-                // On iOS, use actual screen size, not config values
-                var screenSize = GetActualScreenSize();
-                _graphics.PreferredBackBufferWidth = screenSize.X;
-                _graphics.PreferredBackBufferHeight = screenSize.Y;
-                _graphics.ApplyChanges();
-
-                UiScaler.Configure(
-                    screenSize.X,
-                    screenSize.Y,
-                    Math.Max(1, graphics.UiVirtualWidth),
-                    Math.Max(1, graphics.UiVirtualHeight),
-                    ScaleMode.Stretch);
-
-                Camera.Instance.AspectRatio = (float)screenSize.X / screenSize.Y;
-
-                _logger?.LogDebug("iOS graphics configured: {Width}x{Height}, UiScaler: {ScaleX:F4}x{ScaleY:F4}",
-                    screenSize.X, screenSize.Y,
-                    UiScaler.ScaleX, UiScaler.ScaleY);
             }
             else
             {
@@ -2023,27 +1922,23 @@ namespace Client.Main
 
                 _graphics.IsFullScreen = graphics.IsFullScreen || graphics.IsBorderless;
                 _graphics.HardwareModeSwitch = graphics.IsFullScreen && !graphics.IsBorderless;
-
-                _graphics.ApplyChanges();
-
-                // Get actual window/backbuffer size after ApplyChanges (may differ from preferred)
-                int actualWidth = GraphicsDevice.PresentationParameters.BackBufferWidth;
-                int actualHeight = GraphicsDevice.PresentationParameters.BackBufferHeight;
-
-                // Update viewport to match actual back buffer size (required for correct mouse ray casting)
-                GraphicsDevice.Viewport = new Viewport(0, 0, actualWidth, actualHeight);
-
-                UiScaler.Configure(
-                    actualWidth,
-                    actualHeight,
-                    Math.Max(1, graphics.UiVirtualWidth),
-                    Math.Max(1, graphics.UiVirtualHeight),
-                    ScaleMode.Uniform);
-
-                // Update camera aspect ratio after resolution change
-                Camera.Instance.AspectRatio = (float)actualWidth / actualHeight;
             }
 
+            _graphics.ApplyChanges();
+
+            // Input and HUD use the actual back buffer, independently of the scene render scale.
+            int actualWidth = Math.Max(1, GraphicsDevice.PresentationParameters.BackBufferWidth);
+            int actualHeight = Math.Max(1, GraphicsDevice.PresentationParameters.BackBufferHeight);
+            GraphicsDevice.Viewport = new Viewport(0, 0, actualWidth, actualHeight);
+
+            UiScaler.Configure(
+                actualWidth,
+                actualHeight,
+                Math.Max(1, graphics.UiVirtualWidth),
+                Math.Max(1, graphics.UiVirtualHeight),
+                mobile ? ScaleMode.Stretch : ScaleMode.Uniform);
+
+            Camera.Instance.AspectRatio = (float)actualWidth / actualHeight;
             _scaleFactor = UiScaler.Scale;
         }
 
@@ -2554,7 +2449,7 @@ namespace Client.Main
             // The window and device are still in use by the game loop during Exiting.
             ReleaseOwnResources();
             // Force process exit to avoid lingering background process
-            Environment.Exit(0);
+            Environment.Exit(Environment.ExitCode);
         }
     }
 }

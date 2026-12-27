@@ -91,6 +91,24 @@ namespace Client.Main.Scenes
             _dayNightPatched = false;
         }
 
+        public override void OnActivated()
+        {
+            base.OnActivated();
+
+            // A fast connection error must open on the active scene, including after logout.
+            if (Status != GameControlStatus.Ready)
+                return;
+            if (_networkManager.CurrentState is ClientConnectionState.Initial or ClientConnectionState.Disconnected)
+            {
+                _ = _networkManager.ConnectToConnectServerAsync();
+            }
+            else
+            {
+                HandleConnectionStateChange(this, _networkManager.CurrentState);
+                EnsureServerListPopulatedFromCache();
+            }
+        }
+
         // This method is now part of the new progress reporting system
         protected override async Task LoadSceneContentWithProgress(Action<string, float> progressCallback)
         {
@@ -140,25 +158,6 @@ namespace Client.Main.Scenes
             UpdateStatusLabel(_networkManager.CurrentState);
 
             progressCallback?.Invoke("Checking Connection State...", 0.80f);
-            if (_networkManager.CurrentState == ClientConnectionState.Initial ||
-                _networkManager.CurrentState == ClientConnectionState.Disconnected)
-            {
-                _logger.LogInformation("LoginScene loaded, initiating connection to Connect Server...");
-                _ = _networkManager.ConnectToConnectServerAsync(); // Fire and forget
-            }
-            else if (_networkManager.CurrentState >= ClientConnectionState.ConnectedToConnectServer)
-            {
-                _logger.LogInformation("LoginScene loaded, NetworkManager already connected or connecting. State: {State}", _networkManager.CurrentState);
-
-                if (!_uiInitialized && _networkManager.CurrentState >= ClientConnectionState.ReceivedServerList)
-                {
-                    InitializeServerSelectionUI(); // Ensure UI exists before applying visibility rules
-                }
-
-                HandleConnectionStateChange(this, _networkManager.CurrentState);
-
-                EnsureServerListPopulatedFromCache();
-            }
             progressCallback?.Invoke("Login Scene Setup Complete.", 0.90f);
 
             // Prevent parent scene-finalization continuations from running inline in the world
@@ -288,6 +287,8 @@ namespace Client.Main.Scenes
         {
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (MuGame.Instance.ActiveScene != this || _networkManager.CurrentState != newState)
+                    return;
                 _logger.LogDebug(">>> HandleConnectionStateChange (UI Thread): Received state {NewState} (Previous handled: {PrevState})", newState, _previousStateHandled);
                 UpdateStatusLabel(newState);
 
@@ -298,6 +299,10 @@ namespace Client.Main.Scenes
 
                 switch (newState)
                 {
+                    case ClientConnectionState.ConnectingToConnectServer:
+                        ResetServerSelectionUI();
+                        hideAll = true;
+                        break;
                     case ClientConnectionState.ConnectedToConnectServer:
                     case ClientConnectionState.RequestingServerList:
                     case ClientConnectionState.ReceivedServerList:
@@ -328,10 +333,7 @@ namespace Client.Main.Scenes
                     case ClientConnectionState.Initial:
                         ResetServerSelectionUI();
                         hideAll = true;
-                        if (_previousStateHandled >= ClientConnectionState.ConnectingToConnectServer && _previousStateHandled < ClientConnectionState.InGame)
-                        {
-                            showErrorAndExit = true;
-                        }
+                        showErrorAndExit = newState == ClientConnectionState.Disconnected;
                         _logger.LogDebug("HandleConnectionStateChange: Setting hideAll = true (Disconnected/Initial). ShowError: {ShowError}", showErrorAndExit);
                         break;
                 }
@@ -347,6 +349,13 @@ namespace Client.Main.Scenes
                         {
                             msg.Closed += (s, e) =>
                             {
+                                if (MuGame.Instance.ActiveScene != this || _networkManager.CurrentState != ClientConnectionState.Disconnected)
+                                    return;
+                                if (OperatingSystem.IsAndroid())
+                                {
+                                    MuGame.Instance.ChangeScene(new ServerConfigScene());
+                                    return;
+                                }
                                 _logger.LogInformation("Closing game after connection lost message.");
 #if !IOS
                                 MuGame.ScheduleOnMainThread(() => MuGame.Instance.Exit());
@@ -394,9 +403,9 @@ namespace Client.Main.Scenes
         {
             if (_uiInitialized)
             {
-                if (_nonEventGroup != null) Controls.Remove(_nonEventGroup);
-                if (_eventGroup != null) Controls.Remove(_eventGroup);
-                if (_serverList != null) Controls.Remove(_serverList);
+                _nonEventGroup?.Dispose();
+                _eventGroup?.Dispose();
+                _serverList?.Dispose();
                 _nonEventGroup = null;
                 _eventGroup = null;
                 _serverList = null;
@@ -429,16 +438,13 @@ namespace Client.Main.Scenes
 
         private void LoginDialog_CancelAttempt(object sender, EventArgs e)
         {
-            if (_loginDialog != null)
+            // Switching to the game server closed the connection used to request addresses.
+            if (_networkManager.CurrentState is ClientConnectionState.RequestingConnectionInfo or ClientConnectionState.ReceivedConnectionInfo
+                or ClientConnectionState.ConnectingToGameServer or ClientConnectionState.ConnectedToGameServer or ClientConnectionState.Authenticating)
+            {
                 _loginDialog.Visible = false;
-
-            bool hasServers = _serverList != null && _serverList.Controls.Count > 0;
-            if (_nonEventGroup != null)
-                _nonEventGroup.Visible = true;
-            if (_eventGroup != null)
-                _eventGroup.Visible = true;
-            if (_serverList != null)
-                _serverList.Visible = hasServers;
+                _ = _networkManager.ForceReconnectToConnectServerAsync();
+            }
         }
 
         private void HandleServerListReceived(object sender, List<ServerInfo> servers)
@@ -446,6 +452,8 @@ namespace Client.Main.Scenes
             MuGame.ScheduleOnMainThread(() =>
             {
                 _logger.LogInformation("UI processing ServerListReceived: {Count} servers", servers.Count);
+                if (MuGame.Instance.ActiveScene != this || _networkManager.CurrentState != ClientConnectionState.ReceivedServerList)
+                    return;
                 if (!_uiInitialized)
                 {
                     InitializeServerSelectionUI();
@@ -491,7 +499,7 @@ namespace Client.Main.Scenes
         {
             MuGame.ScheduleOnMainThread(() =>
             {
-                if (_networkManager.CurrentState < ClientConnectionState.ConnectedToGameServer)
+                if (_networkManager.CurrentState != ClientConnectionState.ConnectedToGameServer)
                 {
                     _logger.LogWarning("HandleCharacterListReceived (UI Thread): Received character list but current state is {State}. Ignoring.", _networkManager.CurrentState);
                     return;
@@ -562,9 +570,11 @@ namespace Client.Main.Scenes
         {
             MuGame.ScheduleOnMainThread(() =>
             {
+                if (MuGame.Instance.ActiveScene != this || _networkManager.CurrentState == ClientConnectionState.Disconnected)
+                    return; // The disconnect handler owns the modal and its close action.
                 _logger.LogError("UI received NetworkError: {Error}", errorMessage);
                 MessageWindow.Show($"Network Error: {errorMessage}");
-                UpdateStatusLabel(ClientConnectionState.Disconnected); // This will trigger UI updates via HandleConnectionStateChange
+                UpdateStatusLabel(_networkManager.CurrentState);
             });
         }
 
@@ -589,7 +599,7 @@ namespace Client.Main.Scenes
                     foreach (var server in currentServerList)
                     {
                         // The current server list is shared by the regular group.
-                        _serverList.AddServer((byte)server.ServerId, $"Server {server.ServerId}", server.LoadPercentage);
+                        _serverList.AddServer(server.ServerId, $"Server {server.ServerId}", server.LoadPercentage);
                     }
                     _serverList.Visible = true;
                     if (_loginDialog != null) _loginDialog.Visible = false;
@@ -622,7 +632,7 @@ namespace Client.Main.Scenes
                     foreach (var server in currentServerList)
                     {
                         // The current server list is shared by the event group.
-                        _serverList.AddServer((byte)server.ServerId, $"Event Srv {server.ServerId}", server.LoadPercentage);
+                        _serverList.AddServer(server.ServerId, $"Event Srv {server.ServerId}", server.LoadPercentage);
                     }
                     _serverList.Visible = true;
                     if (_loginDialog != null) _loginDialog.Visible = false;
@@ -637,12 +647,16 @@ namespace Client.Main.Scenes
 
         private void ServerList_ServerClick(object sender, ServerSelectEventArgs e)
         {
+            if (_networkManager.CurrentState != ClientConnectionState.ReceivedServerList)
+                return;
             _logger.LogInformation("Server selected: ID={ServerId}, Name={ServerName}. Requesting connection info...",
                 e.Index, e.Name);
             if (_loginDialog != null) _loginDialog.ServerName = e.Name;
 
             // UI visibility will be handled by HandleConnectionStateChange when state changes to RequestingConnectionInfo
             _ = _networkManager.RequestGameServerConnectionAsync(e.Index);
+            if (_networkManager.CurrentState is ClientConnectionState.ReceivedServerList or ClientConnectionState.Disconnected)
+                return;
 
             // Show the dialog immediately and ensure it's on top.
             // On some Android devices the state change event can be delayed,

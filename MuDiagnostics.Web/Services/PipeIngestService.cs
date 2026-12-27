@@ -9,20 +9,17 @@ public sealed class PipeIngestService : BackgroundService
     private readonly DiagnosticsServerOptions _options;
     private readonly TelemetryStore _store;
     private readonly LiveTelemetryBroker _broker;
-    private readonly TelemetryAlertEngine _alerts;
     private readonly ILogger<PipeIngestService> _logger;
 
     public PipeIngestService(
         DiagnosticsServerOptions options,
         TelemetryStore store,
         LiveTelemetryBroker broker,
-        TelemetryAlertEngine alerts,
         ILogger<PipeIngestService> logger)
     {
         _options = options;
         _store = store;
         _broker = broker;
-        _alerts = alerts;
         _logger = logger;
     }
 
@@ -64,7 +61,9 @@ public sealed class PipeIngestService : BackgroundService
 
     private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken stoppingToken)
     {
-        string? sessionId = null;
+        TelemetryStore.Connection? connection = null;
+        // Alert cooldowns are scoped to this client, even when another game is open.
+        var alerts = new TelemetryAlertEngine();
         try
         {
             using (pipe)
@@ -89,29 +88,37 @@ public sealed class PipeIngestService : BackgroundService
                         continue;
                     }
 
-                    if (envelope is null || envelope.ProtocolVersion != TelemetryProtocol.CurrentVersion)
+                    if (envelope is null || envelope.ProtocolVersion != TelemetryProtocol.CurrentVersion ||
+                        string.IsNullOrWhiteSpace(envelope.SessionId))
                         continue;
 
-                    sessionId = envelope.SessionId;
                     if (envelope.Kind == TelemetryMessageKind.Hello)
                     {
-                        _store.SetConnected(envelope);
+                        if (connection is not null)
+                            continue;
+                        connection = _store.SetConnected(envelope);
                         _broker.Publish(envelope);
                         _logger.LogInformation("Game client connected: PID={ProcessId}, Session={SessionId}", envelope.Client?.ProcessId, envelope.SessionId);
                         continue;
                     }
 
-                    _store.Add(envelope);
+                    if (connection is null || envelope.SessionId != connection.SessionId)
+                        continue;
+                    if (envelope.Kind == TelemetryMessageKind.Goodbye)
+                        break;
+
+                    if (!_store.Add(connection, envelope))
+                        continue;
                     _broker.Publish(envelope);
 
                     if (envelope.Kind == TelemetryMessageKind.Snapshot)
                     {
-                        foreach (var alert in _alerts.Evaluate(envelope))
+                        foreach (var alert in alerts.Evaluate(envelope))
                         {
                             if (alert.Event is null)
                                 continue;
-                            _store.Add(alert);
-                            _broker.Publish(alert);
+                            if (_store.Add(connection, alert))
+                                _broker.Publish(alert);
                         }
                     }
                 }
@@ -130,8 +137,12 @@ public sealed class PipeIngestService : BackgroundService
         }
         finally
         {
-            _store.SetDisconnected(sessionId);
-            _logger.LogInformation("Game client disconnected: Session={SessionId}", sessionId ?? "unknown");
+            if (connection is not null)
+            {
+                _store.SetDisconnected(connection);
+                _broker.Publish(new TelemetryEnvelope { Kind = TelemetryMessageKind.Goodbye, SessionId = connection.SessionId });
+                _logger.LogInformation("Game client disconnected: Session={SessionId}", connection.SessionId);
+            }
         }
     }
 }

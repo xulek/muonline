@@ -3,6 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text;
+using Client.Main.Core.Client;
 using Client.Main.Core.Utilities;
 
 namespace Client.Main.Networking.PacketHandling
@@ -58,7 +59,8 @@ namespace Client.Main.Networking.PacketHandling
 
     internal static class PlayerShopBuyResultParser
     {
-        public static bool TryParse(ReadOnlySpan<byte> data, bool extended, out PlayerShopBuyResultData? result)
+        public static bool TryParse(ReadOnlySpan<byte> data, bool extended, out PlayerShopBuyResultData? result,
+            TargetProtocolVersion version = TargetProtocolVersion.Season6)
         {
             result = null;
             if (data.Length < (extended ? 8 : 21) || data[0] != 0xC1 || data[1] != data.Length || data[2] != 0x3F || data[3] != 0x06)
@@ -70,17 +72,20 @@ namespace Client.Main.Networking.PacketHandling
                 result = new PlayerShopBuyResultData(seller, status, 0, Array.Empty<byte>());
                 return true;
             }
+            byte inventorySlot = data[extended ? 7 : 20];
+            if (inventorySlot >= 236) return false;
             if (extended)
             {
                 if (!ItemDataParser.TryGetExtendedItemLength(data[8..], out int size) ||
                     (size != data.Length - 8 && (data.Length - 8 != 15 || data[(8 + size)..].IndexOfAnyExcept((byte)0) >= 0)))
                     return false;
-                result = new PlayerShopBuyResultData(seller, status, data[7], data.Slice(8, size).ToArray());
+                result = new PlayerShopBuyResultData(seller, status, inventorySlot, data.Slice(8, size).ToArray());
             }
             else
             {
                 if (data.Length != 21) return false;
-                result = new PlayerShopBuyResultData(seller, status, data[20], data.Slice(7, 12).ToArray());
+                result = new PlayerShopBuyResultData(seller, status, inventorySlot,
+                    PlayerShopListParser.ReadFixedItem(data[7..], version));
             }
             return true;
         }
@@ -88,7 +93,8 @@ namespace Client.Main.Networking.PacketHandling
 
     internal static class PlayerShopListParser
     {
-        public static bool TryParse(ReadOnlySpan<byte> data, bool extended, out PlayerShopList? shop)
+        public static bool TryParse(ReadOnlySpan<byte> data, bool extended, out PlayerShopList? shop,
+            TargetProtocolVersion version = TargetProtocolVersion.Season6)
         {
             shop = null;
             if (data.Length < 55 || data[0] != 0xC2 || BinaryPrimitives.ReadUInt16BigEndian(data[1..]) != data.Length ||
@@ -117,7 +123,7 @@ namespace Client.Main.Networking.PacketHandling
                 {
                     if (data.Length - offset < 20) return false;
                     if (!slots.Add(data[offset])) return false;
-                    items.Add((data[offset], data.Slice(offset + 1, 12).ToArray(),
+                    items.Add((data[offset], ReadFixedItem(data[(offset + 1)..], version),
                         BinaryPrimitives.ReadUInt32LittleEndian(data[(offset + 16)..])));
                     offset += 20;
                 }
@@ -127,6 +133,19 @@ namespace Client.Main.Networking.PacketHandling
             shop = new PlayerShopList(BinaryPrimitives.ReadUInt16BigEndian(data[6..]),
                 ReadString(data.Slice(8, 10)), ReadString(data.Slice(18, 36)), data[4] == 0x13, items);
             return true;
+        }
+
+        // The fixed shop messages reserve more space than the active serializer writes.
+        // Padding can be nonzero and must never become part of a later move request.
+        internal static byte[] ReadFixedItem(ReadOnlySpan<byte> data, TargetProtocolVersion version)
+        {
+            int length = version switch
+            {
+                TargetProtocolVersion.Version075 => 3,
+                TargetProtocolVersion.Version097 => 4,
+                _ => 12
+            };
+            return ItemDataParser.ReadStoredItem(data[..length], version);
         }
 
         internal static string ReadString(ReadOnlySpan<byte> data)

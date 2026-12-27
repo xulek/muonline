@@ -24,6 +24,7 @@ namespace Client.Main.Scenes.SelectCharacter
         private readonly Dictionary<PlayerObject, LabelControl> _labels = new();
         private readonly ILogger<CharacterSelectionController> _logger;
         private int _activeIndex = -1;
+        private volatile bool _disposed;
 
         // Double-click detection
         private DateTime _lastClickTime = DateTime.MinValue;
@@ -55,6 +56,16 @@ namespace Client.Main.Scenes.SelectCharacter
         }
 
         // === Character Creation ===
+        // The animation preview can also construct slots without a running frame loop.
+        private static bool HasGameLoop => MuGame.Instance != null && MuGame.FrameIndex > 0;
+
+        private void CheckTarget(WorldControl world, GameControl scene, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed || world.Status == GameControlStatus.Disposed || scene.Status == GameControlStatus.Disposed)
+                throw new OperationCanceledException("The character selection scene has been disposed.");
+        }
+
         public async Task CreateCharactersAsync(
             List<(string Name, CharacterClassNumber Class, ushort Level, byte[] Appearance)> characterInfos,
             WorldControl world,
@@ -66,8 +77,13 @@ namespace Client.Main.Scenes.SelectCharacter
             ArgumentNullException.ThrowIfNull(characterInfos);
             _logger.LogInformation("Creating {Count} character objects...", characterInfos.Count);
 
+            if (HasGameLoop && !MuGame.IsMainThread)
+                await MuGame.YieldToNextFrameAsync("CharacterSelection.ResetSlots");
+            CheckTarget(world, scene, cancellationToken);
             await DisposeCharactersAsync(world, scene, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
+            if (HasGameLoop && !MuGame.IsMainThread)
+                await MuGame.YieldToNextFrameAsync("CharacterSelection.CreateSlots");
+            CheckTarget(world, scene, cancellationToken);
 
             _characterInfos.Clear();
             _characterInfos.AddRange(characterInfos);
@@ -101,8 +117,16 @@ namespace Client.Main.Scenes.SelectCharacter
                 {
                     // Load before publication so the world initialization queue cannot race
                     // this scene-owned character load.
-                    await player.Load();
-                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        await player.Load();
+                    }
+                    finally
+                    {
+                        if (HasGameLoop && !MuGame.IsMainThread)
+                            await MuGame.YieldToNextFrameAsync("CharacterSelection.PublishSlot");
+                    }
+                    CheckTarget(world, scene, cancellationToken);
                     SwapPreviewWeaponHands(player);
                     if (player.Status != GameControlStatus.Ready)
                     {
@@ -128,9 +152,11 @@ namespace Client.Main.Scenes.SelectCharacter
             if (_characters.Count > 0)
                 SetActiveCharacter(0);
 
-            await MuGame.YieldToNextFrameAsync(
-                "CharacterSelection.PrepareVisibility",
-                MainThreadDispatcher.WorkPriority.High);
+            if (HasGameLoop)
+                await MuGame.YieldToNextFrameAsync(
+                    "CharacterSelection.PrepareVisibility",
+                    MainThreadDispatcher.WorkPriority.High);
+            CheckTarget(world, scene, cancellationToken);
             world.PrepareInitialVisibilitySnapshot();
 
             _logger.LogInformation("Finished creating and loading character objects and labels.");
@@ -152,6 +178,9 @@ namespace Client.Main.Scenes.SelectCharacter
         {
             _logger.LogInformation("Creating {Count} character objects (AppearanceConfig version)...", characters.Count);
 
+            if (HasGameLoop && !MuGame.IsMainThread)
+                await MuGame.YieldToNextFrameAsync("CharacterSelection.ResetPreview");
+            CheckTarget(world, scene);
             DisposeCharacters(world, scene);
 
             _characterInfos.Clear();
@@ -177,8 +206,18 @@ namespace Client.Main.Scenes.SelectCharacter
                 player.Click += OnPlayerClick;
                 try
                 {
-                    await player.Load(appearanceConfig.PlayerClass);
-                    await player.UpdateEquipmentAppearanceFromConfig(appearanceConfig);
+                    try
+                    {
+                        await player.Load(appearanceConfig.PlayerClass);
+                        CheckTarget(world, scene);
+                        await player.UpdateEquipmentAppearanceFromConfig(appearanceConfig);
+                    }
+                    finally
+                    {
+                        if (HasGameLoop && !MuGame.IsMainThread)
+                            await MuGame.YieldToNextFrameAsync("CharacterSelection.PublishPreview");
+                    }
+                    CheckTarget(world, scene);
                     if (player.Status != GameControlStatus.Ready)
                     {
                         throw new InvalidOperationException(
@@ -393,11 +432,12 @@ namespace Client.Main.Scenes.SelectCharacter
                 player.Dispose();
                 processed++;
 
-                if (_characters.Count > 0)
+                if (_characters.Count > 0 && HasGameLoop)
                 {
                     await MuGame.YieldToNextFrameAsync(
                         $"CharacterSelection.DisposeSlot.{processed}",
                         MainThreadDispatcher.WorkPriority.High);
+                    CheckTarget(world, scene, cancellationToken);
                 }
             }
 
@@ -427,6 +467,7 @@ namespace Client.Main.Scenes.SelectCharacter
 
         public void Dispose()
         {
+            _disposed = true;
             foreach (var player in _characters)
             {
                 player.Click -= OnPlayerClick;

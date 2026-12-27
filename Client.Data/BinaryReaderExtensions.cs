@@ -9,6 +9,9 @@ namespace Client.Data
         {
             _ = encoding ?? Encoding.ASCII;
             var buff = br.ReadBytes(length);
+            if (buff.Length != length)
+                throw new EndOfStreamException($"Incomplete fixed-length string (expected {length} bytes).");
+
             var idx = Array.IndexOf(buff, (byte)0);
             return Encoding.ASCII.GetString(buff, 0, idx > 0 ? idx : buff.Length);
         }
@@ -17,6 +20,9 @@ namespace Client.Data
         {
             int size = Marshal.SizeOf<T>();
             byte[] buffer = br.ReadBytes(size);
+            if (buffer.Length != size)
+                throw new EndOfStreamException($"Incomplete {typeof(T).Name} record.");
+
             GCHandle handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
 
             try

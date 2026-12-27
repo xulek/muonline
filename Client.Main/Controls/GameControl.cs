@@ -325,16 +325,28 @@ namespace Client.Main.Controls
 
                 await Task.WhenAll(taskList);
 
+                if (Status == GameControlStatus.Disposed)
+                    return;
+                if (this is WalkableWorldControl world && world.Terrain.Status != GameControlStatus.Ready)
+                    throw new InvalidOperationException($"Terrain for World{world.WorldIndex} failed to load.", world.Terrain.InitializationError);
+
                 await Load();
+                // Map-specific AfterLoad implementations update the shared walker and camera.
+                if (this is WalkableWorldControl && !MuGame.IsMainThread && MuGame.Instance != null && MuGame.FrameIndex > 0)
+                    await MuGame.YieldToNextFrameAsync("World.AfterLoad");
+                if (Status is GameControlStatus.Error or GameControlStatus.Disposed)
+                    return;
                 AfterLoad();
 
-                Status = GameControlStatus.Ready;
+                if (Status == GameControlStatus.Initializing)
+                    Status = GameControlStatus.Ready;
             }
             catch (Exception e)
             {
                 _logger?.LogError(e, "Failed to initialize control {ControlType}", GetType().FullName);
                 InitializationError = e;
-                Status = GameControlStatus.Error;
+                if (Status != GameControlStatus.Disposed)
+                    Status = GameControlStatus.Error;
             }
         }
 
@@ -429,12 +441,15 @@ namespace Client.Main.Controls
             // Iterate over the cached immutable snapshot. It is rebuilt only when the
             // collection changes, avoiding one lock for Count and another for every index.
             var controls = Controls.GetSnapshotArray();
+            // BaseScene updates its cursor once the world has resolved this frame's hover.
+            var deferredCursor = (this as BaseScene)?.Cursor;
             for (int i = controls.Length - 1; i >= 0; i--)
             {
                 var control = controls[i];
                 // A child removed by a previous sibling remains in this frame's snapshot,
                 // so skip it when disposal already completed.
                 if (control.Status != GameControlStatus.Disposed &&
+                    !ReferenceEquals(control, deferredCursor) &&
                     ReferenceEquals(control.Parent, this))
                 {
                     control.Update(gameTime);

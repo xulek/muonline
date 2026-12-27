@@ -15,8 +15,11 @@ public sealed class TelemetryAlertEngine
             yield break;
 
         TelemetryEnvelope alert;
-        if (snapshot.Frame.P95Ms > 33.3 && TryCreate(source, "frame", TelemetrySeverity.Error, $"Frame p95 reached {snapshot.Frame.P95Ms:F1} ms", "frame-p95-critical", out alert))
-            yield return alert;
+        if (snapshot.Frame.P95Ms > 33.3)
+        {
+            if (TryCreate(source, "frame", TelemetrySeverity.Error, $"Frame p95 reached {snapshot.Frame.P95Ms:F1} ms", "frame-p95-critical", out alert))
+                yield return alert;
+        }
         else if (snapshot.Frame.P95Ms > 20 && TryCreate(source, "frame", TelemetrySeverity.Warning, $"Frame p95 is elevated: {snapshot.Frame.P95Ms:F1} ms", "frame-p95-warning", out alert))
             yield return alert;
 

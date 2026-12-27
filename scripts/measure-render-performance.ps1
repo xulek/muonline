@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $GameExe,
@@ -19,8 +20,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if ($Wpr -and !$Profile) { throw 'Use -Profile with -Wpr so that trace overhead stays out of scoring runs.' }
-if (@($Position.Split(',') | Where-Object { [int]$_ -notin (4..251) }).Count) {
-    throw 'The benchmark position must leave space for the monster grid. Use tiles from 4 to 251.'
+$crowdSize = 48
+$margin = if ($CrowdPreset) { [int][Math]::Ceiling([Math]::Sqrt($crowdSize)) - 1 } else { 4 }
+if (@($Position.Split(',') | Where-Object { [int]$_ -lt $margin -or [int]$_ -gt (255 - $margin) }).Count) {
+    throw "The benchmark position must leave space for the spawn grid. Use tiles from $margin to $(255 - $margin)."
 }
 $gamePath = (Resolve-Path -LiteralPath $GameExe).Path
 $dataPath = (Resolve-Path -LiteralPath $DataDirectory).Path
@@ -57,7 +60,7 @@ function Start-CollectorProcess($executable, $workingDirectory, $arguments, $var
     foreach ($arg in $arguments) { $info.ArgumentList.Add($arg) }
     if ($null -ne $variables) {
         foreach ($key in @($info.Environment.Keys)) {
-            if ($key -like 'MU_STRESS*' -or $key -eq 'MU_GPU_SYNC') { [void]$info.Environment.Remove($key) }
+            if ($key -like 'MU_STRESS*' -or $key -like 'MU_AUTOLOGIN*' -or $key -eq 'MU_GPU_SYNC') { [void]$info.Environment.Remove($key) }
         }
         foreach ($entry in $variables.GetEnumerator()) { $info.Environment[$entry.Key] = [string]$entry.Value }
     }
@@ -177,6 +180,7 @@ function Measure-Variant($directory, $variant) {
         MU_STRESS_LOW_GPU_MODELS = [int]$gpuModels
         MU_STRESS_RENDER_SCALE = '1'
         MU_STRESS_SOUND = '0'
+        MU_STRESS_SET = 'BACKGROUND_MUSIC=0'
         MU_STRESS_MAP = $Map
         MU_STRESS_POS = $Position
         MU_STRESS_WARMUP = $WarmupSeconds
@@ -193,7 +197,7 @@ function Measure-Variant($directory, $variant) {
         $gameVariables.MU_STRESS_LABEL = $CrowdPreset
         $gameVariables.MU_STRESS_TYPES = '3'
         $gameVariables.MU_STRESS_COUNT = '0'
-        $gameVariables.MU_STRESS_PLAYERS = '48'
+        $gameVariables.MU_STRESS_PLAYERS = $crowdSize
     }
     if ($Profile) {
         $gameVariables.MU_STRESS_SHOTS = Join-Path $directory 'shots'
@@ -249,7 +253,7 @@ function Measure-Variant($directory, $variant) {
             }
         }
         if ($client.Process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $gameCsv)) {
-            throw "The benchmark produced no valid workload in '$directory'. See game.err.log and game.log."
+            throw "The benchmark produced no valid workload in '$directory' (exit code $($client.Process.ExitCode)). See game.err.log and game.log."
         }
         if ($present -and (!$present.Process.WaitForExit(15000) -or $present.Process.ExitCode -ne 0)) {
             throw "PresentMon did not finish successfully. See '$directory/presentmon.err.log'."
@@ -274,16 +278,20 @@ function Measure-Variant($directory, $variant) {
     $gameRows = @(Import-Csv -LiteralPath $gameCsv -Delimiter ';')
     if ($CrowdPreset) {
         if (($gameRows.type -join ',') -ne 'baseline,3' -or
-            [double]$gameRows[1].visible -le [double]$gameRows[0].visible) {
-            throw "Incomplete crowd workload in '$gameCsv'."
+            [int]$gameRows[1].minReadyPlayers -ne $crowdSize -or [int]$gameRows[1].minVisiblePlayers -notin (1..$crowdSize)) {
+            throw "Incomplete crowd workload in '$gameCsv'. Both clients must report $crowdSize ready players and at least one visible player throughout the measurement. Observed minima were '$($gameRows[1].minReadyPlayers)' ready and '$($gameRows[1].minVisiblePlayers)' visible."
         }
         foreach ($scene in $gameRows) {
-            if ([double]$scene.fps -le 0) { throw "Invalid frame rate in '$gameCsv'." }
             [pscustomobject]@{
-                Scenario = if ($scene.type -eq 'baseline') { 'idle' } else { 'players48' }
+                Scenario = if ($scene.type -eq 'baseline') { 'idle' } else { "players$crowdSize" }
                 FpsSource = 'ClientDraw'
                 Fps = [double]$scene.fps
                 visibleObjects = $scene.visible
+                minReadyPlayers = $scene.minReadyPlayers
+                minVisiblePlayers = $scene.minVisiblePlayers
+                PerformanceRelease = $scene.performanceRelease
+                DebugBuild = $scene.debugBuild
+                cpuMs = $scene.cpuMs
                 updateMs = $scene.updateMs
                 drawMs = $scene.drawMs
                 terrainMs = $scene.terrainMs
@@ -312,6 +320,8 @@ function Measure-Variant($directory, $variant) {
         $scene = $gameRows[$i]
         $entry = [ordered]@{
             Scenario = $scene.scenario
+            PerformanceRelease = $settings.PerformanceRelease
+            DebugBuild = $settings.DebugBuild
             FpsSource = if ($GameOnly) { 'ClientPresent' } else { 'PresentMon' }
             Frames = if ($GameOnly) { [int]$scene.frames } else { $presentStats[$i].PresentFrames }
             Seconds = if ($GameOnly) { ([long]$scene.endQpc - [long]$scene.startQpc) / [double]$scene.qpcFrequency } else { $presentStats[$i].PresentSeconds }
@@ -320,7 +330,7 @@ function Measure-Variant($directory, $variant) {
             P99FrameMs = if (!$GameOnly) { $presentStats[$i].P99FrameMs }
             GpuBusyMs = if (!$GameOnly) { $presentStats[$i].GpuBusyMs }
             CpuBusyMs = if (!$GameOnly) { $presentStats[$i].CpuBusyMs }
-            PresentApiMs = if ($GameOnly) { [double]$scene.presentApiMs } else { $presentStats[$i].PresentApiMs }
+            PresentApiMs = if (!$GameOnly) { $presentStats[$i].PresentApiMs } elseif ($scene.presentApiMs) { [double]$scene.presentApiMs }
         }
         foreach ($field in @('cpuMs','updateMs','drawMs','worldObjectsMs','worldQueueMs','staticQueueMs','terrainMs','interfaceMs',
                 'postProcessMs','mainCpuMsPerSecond','visibleObjects','drawCalls','triangles','textureChanges','targetChanges',
@@ -356,6 +366,7 @@ $clientAssembly = Join-Path (Split-Path -Parent $gamePath) 'Client.Main.dll'
 
 $results = [Collections.Generic.List[object]]::new()
 $workload = $null
+$buildFlags = $null
 $controlVariant = if ($baselinePath) { 'before' } elseif ($CompareStaticTransparentUploadCache) { 'gpu-models' } else { 'control' }
 $testVariant = if ($baselinePath) { 'after' } elseif ($CompareStaticTransparentUploadCache) { 'static-transparent-upload-cache' } else { 'gpu-models' }
 $fpsColumns = @{
@@ -375,7 +386,7 @@ for ($pair = 1; $pair -le $Pairs; $pair++) {
             $log = Get-Content -LiteralPath (Join-Path $directory 'game.log')
             $adapter = $log -match '^\[stress\] adapter:'
             $graphics = $log -match '^\[stress\] graphics:'
-            if (!$adapter -or !$graphics -or $log -match '^\[stress\] effect .* failed to load:') {
+            if (!$adapter -or !$graphics -or $graphics -match ' vsync=True\b' -or $log -match '^\[stress\] effect .* failed to load:') {
                 throw "Missing or invalid graphics setup in '$directory/game.log'."
             }
             $effective = ($adapter + $graphics) -join '|'
@@ -387,6 +398,27 @@ for ($pair = 1; $pair -le $Pairs; $pair++) {
         if ($workload -and $workload -ne $effective) { throw "Graphics setup or route changed during the benchmark in '$directory'." }
         $workload = $effective
         foreach ($row in $scenes) {
+            if (![double]::IsFinite($row.Fps) -or $row.Fps -le 0) { throw "Invalid frame rate in '$directory/game.csv'." }
+            if (!$CrowdPreset -and $null -eq $row.PerformanceRelease -and $null -eq $row.DebugBuild) {
+                if ($row.Scenario -eq 'idle') { Write-Warning "Older suite in '$directory' reported no build flags. The build mode could not be verified." }
+            } else {
+                if ([string]$row.PerformanceRelease -notin 'True','False' -or [string]$row.DebugBuild -notin 'True','False') {
+                    throw "Missing or invalid build flags in '$directory'."
+                }
+                $flags = "PerformanceRelease=$($row.PerformanceRelease), DebugBuild=$($row.DebugBuild)"
+                if ($buildFlags -and $buildFlags -ne $flags) { throw "Build flags changed from '$buildFlags' to '$flags' in '$directory'." }
+                $buildFlags = $flags
+            }
+            if ($Profile) {
+                if ([string]$row.PerformanceRelease -eq 'True') { throw "Profiling requires -p:PerformanceRelease=false in '$directory'." }
+                foreach ($metric in 'cpuMs','updateMs','drawMs','terrainMs') {
+                    $value = $row.$metric
+                    if ([string]::IsNullOrWhiteSpace($value) -or ![double]::IsFinite([double]$value) -or
+                        [double]$value -lt 0 -or ($metric -eq 'cpuMs' -and [double]$value -eq 0)) {
+                        throw "Missing or invalid $metric for '$($row.Scenario)' in '$directory/game.csv'."
+                    }
+                }
+            }
             $row | Add-Member -NotePropertyName Pair -NotePropertyValue $pair
             $row | Add-Member -NotePropertyName Variant -NotePropertyValue $variant
             $results.Add($row)
@@ -396,7 +428,7 @@ for ($pair = 1; $pair -le $Pairs; $pair++) {
     }
 }
 
-$scenarios = if ($CrowdPreset) { 'idle','players48' } else { 'idle','walk','combat','overall' }
+$scenarios = if ($CrowdPreset) { 'idle',"players$crowdSize" } else { 'idle','walk','combat','overall' }
 $comparison = foreach ($name in $scenarios) {
     $median = @{}
     foreach ($variant in @($controlVariant,$testVariant)) {

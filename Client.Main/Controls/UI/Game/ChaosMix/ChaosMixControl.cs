@@ -121,7 +121,10 @@ namespace Client.Main.Controls.UI.Game
                 [NpcWindowResponse.NpcWindow.SeedResearcher] = new("SEED RESEARCHER", ItemStorageKind.SeedMountCrafting, MixInventoryType.AttachSocket, MixInventoryType.DetachSocket),
             };
 
-        public static bool IsMixStorage(ItemStorageKind kind) => MixWindows.Values.Any(window => window.StorageKind == kind);
+        // Several server-side crafting storages share one NPC window.
+        public static bool IsMixStorage(ItemStorageKind kind) =>
+            System.Enum.IsDefined(kind) && kind is not (ItemStorageKind.Inventory or ItemStorageKind.Trade
+                or ItemStorageKind.Vault or ItemStorageKind.PlayerShop);
 
         private const int MountSeed = 44;
         private const int RemoveSeed = 45;
@@ -176,6 +179,8 @@ namespace Client.Main.Controls.UI.Game
 
         private bool _closeRequestSent;
         private bool _mixInProgress;
+        private long? _mixTimeoutAt;
+        private RequestDialog _mixTimeoutPrompt;
 
         private GameTime _currentGameTime;
 
@@ -198,10 +203,11 @@ namespace Client.Main.Controls.UI.Game
         }
 
 
-        public override bool NonDisposable => true;
         public static ChaosMixControl Instance => _instance ??= new ChaosMixControl();
 
         public static bool IsOpen => _instance?.Visible == true;
+        internal static bool IsMixPending => _instance?._mixInProgress == true;
+        internal static bool IsDraggingItem => _instance?._draggedItem != null;
 
         public override async Task Load()
         {
@@ -212,6 +218,7 @@ namespace Client.Main.Controls.UI.Game
 
         public void Show(MixWindow window = null)
         {
+            if (_mixInProgress) return;
             _window = window ?? Goblin;
             _recipes = _window.Groups.SelectMany(MixRecipeDatabase.GetRecipes).ToList();
             _socketSlot = 0;
@@ -223,7 +230,6 @@ namespace Client.Main.Controls.UI.Game
             if (Scene != null) Scene.FocusControl = this;
 
             _closeRequestSent = false;
-            _mixInProgress = false;
             EnsureCharacterState();
             RefreshChaosMachineContent();
 
@@ -272,6 +278,24 @@ namespace Client.Main.Controls.UI.Game
             }
 
             base.Update(gameTime);
+
+            if (_mixTimeoutPrompt is { Parent: null } or { Status: GameControlStatus.Disposed })
+            {
+                _mixTimeoutPrompt = null;
+                _mixTimeoutAt = Environment.TickCount64 + InventoryControl.StoragePromptDelayMs;
+            }
+
+            if (_mixTimeoutAt is long deadline && Environment.TickCount64 >= deadline &&
+                Scene is Client.Main.Scenes.GameScene scene && InventoryControl.CanShowStoragePrompt(scene))
+            {
+                _mixTimeoutAt = null;
+                _mixTimeoutPrompt = RequestDialog.Show("Still waiting for the mix result. Return to character selection to reload your items?",
+                    onAccept: () =>
+                    {
+                        if (_mixInProgress && _mixTimeoutAt == null && Scene == scene)
+                            _ = scene.PauseMenu?.ReturnToCharacterSelectAsync();
+                    }, acceptText: "Return", rejectText: "Wait");
+            }
 
             if (MuGame.Instance.Keyboard.IsKeyDown(Keys.Escape) &&
                 MuGame.Instance.PrevKeyboard.IsKeyUp(Keys.Escape))
@@ -337,6 +361,12 @@ namespace Client.Main.Controls.UI.Game
 
         public override void Dispose()
         {
+            if (ReferenceEquals(_instance, this)) _instance = null;
+            if (_characterState != null)
+            {
+                _characterState.ChaosMachineItemsChanged -= OnChaosMachineItemsChanged;
+                _characterState = null;
+            }
             base.Dispose();
             Client.Main.Graphics.UiRenderTargetPool.Return(_staticSurface);
             _staticSurface = null;
@@ -845,9 +875,12 @@ namespace Client.Main.Controls.UI.Game
             Scene?.SetMouseInputConsumed();
         }
 
+        private bool CanStartMix => !_mixInProgress && _draggedItem == null && InventoryControl.Instance.GetDraggedItem() == null &&
+            _characterState?.IsStorageMovePending == false;
+
         private void TryMix()
         {
-            if (_mixInProgress)
+            if (!CanStartMix)
             {
                 return;
             }
@@ -868,7 +901,7 @@ namespace Client.Main.Controls.UI.Game
             int chance = _evaluation.SuccessRate;
             uint cost = _evaluation.RequiredZen;
             byte socketSlot = _socketSlot;
-            var window = _window;
+            var evaluation = _evaluation;
 
             string socket = mixId is MountSeed or RemoveSeed ? $"\nSocket: {socketSlot + 1}" : string.Empty;
             string message = $"Proceed with mix?\nChance: {chance}%\nCost: {FormatZen(cost)} Zen{socket}\n\nFailure may destroy items.";
@@ -877,8 +910,8 @@ namespace Client.Main.Controls.UI.Game
                 message,
                 onAccept: () =>
                 {
-                    if (Visible && _window == window && _evaluation?.CurrentRecipe?.MixId == mixId &&
-                        (mixId is not (MountSeed or RemoveSeed) || _socketChoices.Contains(socketSlot)))
+                    // A different set of ingredients may have the same recipe, price and chance.
+                    if (Visible && CanStartMix && ReferenceEquals(_evaluation, evaluation) && _socketSlot == socketSlot)
                         SendMixRequest(mixId, socketSlot);
                 },
                 onReject: null,
@@ -895,24 +928,17 @@ namespace Client.Main.Controls.UI.Game
             }
 
             _mixInProgress = true;
+            _mixTimeoutAt = Environment.TickCount64 + InventoryControl.StoragePromptDelayMs;
             SoundController.Instance.PlayBuffer("Sound/iButtonClick.wav");
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await svc.SendChaosMachineMixRequestAsync(mixId, socketSlot);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogError(ex, "Failed to send chaos machine mix request.");
-                }
-            });
+            _ = svc.SendChaosMachineMixRequestAsync(mixId, socketSlot);
         }
 
         public void NotifyCraftingResult(ItemCraftingResult.CraftingResult result)
         {
             _mixInProgress = false;
+            _mixTimeoutAt = null;
+            if (_mixTimeoutPrompt is { Parent: not null }) _mixTimeoutPrompt.Close();
+            _mixTimeoutPrompt = null;
             string message = result switch
             {
                 ItemCraftingResult.CraftingResult.Success => "Mix succeeded.",
@@ -944,9 +970,11 @@ namespace Client.Main.Controls.UI.Game
             _characterState = _networkManager?.GetCharacterState() ?? MuGame.Network?.GetCharacterState();
             if (_characterState != null)
             {
-                _characterState.ChaosMachineItemsChanged += () => MuGame.ScheduleOnMainThread(RefreshChaosMachineContent);
+                _characterState.ChaosMachineItemsChanged += OnChaosMachineItemsChanged;
             }
         }
+
+        private void OnChaosMachineItemsChanged() => MuGame.ScheduleOnMainThread(RefreshChaosMachineContent);
 
         private void RefreshChaosMachineContent()
         {
@@ -955,6 +983,10 @@ namespace Client.Main.Controls.UI.Game
                 return;
             }
 
+            _draggedItem = null;
+            _draggedOriginalSlot = new Point(-1, -1);
+            _pendingDropSlot = new Point(-1, -1);
+            _bmdPreviewCache.Clear();
             _items.Clear();
             ClearGrid();
 
@@ -1360,7 +1392,7 @@ namespace Client.Main.Controls.UI.Game
         public Point GetSlotAtScreenPosition(Point screenPos)
             => ItemGridRenderHelper.GetSlotAtScreenPosition(DisplayRectangle, _gridRect, Columns, Rows, SLOT_WIDTH, SLOT_HEIGHT, screenPos);
 
-        public bool CanPlaceAt(Point gridSlot, InventoryItem item) => CanPlaceItem(item, gridSlot);
+        public bool CanPlaceAt(Point gridSlot, InventoryItem item) => !_mixInProgress && CanPlaceItem(item, gridSlot);
 
         private bool CanPlaceItem(InventoryItem item, Point slot)
         {
@@ -1401,6 +1433,7 @@ namespace Client.Main.Controls.UI.Game
 
         private void BeginDrag(InventoryItem item)
         {
+            if (_mixInProgress || _characterState?.IsStorageMovePending == true) return;
             _draggedItem = item;
             _draggedOriginalSlot = item.GridPosition;
             RemoveItemFromGrid(item);
@@ -1418,117 +1451,43 @@ namespace Client.Main.Controls.UI.Game
 
             var dropSlot = GetSlotAtScreenPosition(mousePos);
             var inventory = InventoryControl.Instance;
-            bool dropped = false;
-
             if (dropSlot.X >= 0 && CanPlaceAt(dropSlot, _draggedItem))
             {
-                PlaceItemOnGrid(_draggedItem, dropSlot);
                 if (dropSlot != _draggedOriginalSlot)
-                {
-                    SendChaosMachineMove(_draggedOriginalSlot, dropSlot);
-                }
-                dropped = true;
+                    SendChaosMachineMove(StorageKind, (byte)(dropSlot.Y * Columns + dropSlot.X));
             }
             else if (inventory != null && inventory.GetFreeEquipSlotAtScreenPosition(mousePos) is int equipSlot && equipSlot >= 0)
             {
-                MoveItemToInventorySlot((byte)equipSlot, inventory);
-                dropped = true;
+                SendChaosMachineMove(ItemStorageKind.Inventory, (byte)equipSlot);
+                inventory.BringToFront();
             }
             else if (inventory != null && inventory.Visible && inventory.DisplayRectangle.Contains(mousePos))
             {
                 Point invSlot = inventory.GetSlotAtScreenPositionPublic(mousePos);
                 if (invSlot.X >= 0 && inventory.CanPlaceAt(invSlot, _draggedItem))
                 {
-                    MoveItemToInventory(invSlot, inventory);
-                    dropped = true;
+                    SendChaosMachineMove(ItemStorageKind.Inventory, (byte)(InventoryControl.InventorySlotOffsetConstant +
+                        invSlot.Y * InventoryControl.Columns + invSlot.X));
+                    inventory.BringToFront();
                 }
             }
 
-            if (!dropped)
-            {
-                PlaceItemOnGrid(_draggedItem, _draggedOriginalSlot);
-            }
-
+            // Keep the original occupied until the server confirms the destination.
+            PlaceItemOnGrid(_draggedItem, _draggedOriginalSlot);
             _draggedItem = null;
             _draggedOriginalSlot = new Point(-1, -1);
             _pendingDropSlot = new Point(-1, -1);
         }
 
-        private void SendChaosMachineMove(Point fromSlot, Point toSlot)
+        private void SendChaosMachineMove(ItemStorageKind target, byte to)
         {
-            if (_networkManager == null) return;
-
-            byte from = (byte)(fromSlot.Y * Columns + fromSlot.X);
-            byte to = (byte)(toSlot.Y * Columns + toSlot.X);
-
-            var svc = _networkManager.GetCharacterService();
-            var state = _networkManager.GetCharacterState();
-            if (svc == null || state == null) return;
-
-            state.StashPendingChaosMachineMove(from, to);
-            _logger?.LogInformation("ChaosMachine move requested: {From} -> {To}", from, to);
-
-            var raw = _draggedItem?.RawData ?? Array.Empty<byte>();
-            var version = _networkManager.TargetVersion;
-            var storageKind = StorageKind;
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await svc.SendStorageItemMoveAsync(storageKind, from, storageKind, to, version, raw);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogError(ex, "Failed to move item inside chaos machine.");
-                }
-
-                await Task.Delay(1200);
-                if (_networkManager != null && state.IsChaosMachineMovePending(from, to))
-                {
-                    MuGame.ScheduleOnMainThread(state.RaiseChaosMachineItemsChanged);
-                }
-            });
-        }
-
-        private void MoveItemToInventory(Point targetSlot, InventoryControl inventory)
-        {
-            MoveItemToInventorySlot((byte)(InventoryControl.InventorySlotOffsetConstant +
-                                           (targetSlot.Y * InventoryControl.Columns) + targetSlot.X), inventory);
-        }
-
-        /// <summary>Moves the dragged item to an inventory slot; slots 0-11 put it on.</summary>
-        private void MoveItemToInventorySlot(byte toSlot, InventoryControl inventory)
-        {
-            if (_draggedItem == null) return;
-
-            byte fromSlot = (byte)(_draggedOriginalSlot.Y * Columns + _draggedOriginalSlot.X);
-
+            byte from = (byte)(_draggedOriginalSlot.Y * Columns + _draggedOriginalSlot.X);
             var svc = _networkManager?.GetCharacterService();
-            var state = _networkManager?.GetCharacterState();
-            var version = _networkManager?.TargetVersion ?? TargetProtocolVersion.Season6;
-            var raw = _draggedItem.RawData ?? Array.Empty<byte>();
-            var storageKind = StorageKind;
+            var source = StorageKind;
+            if (svc == null || _characterState?.TryBeginStorageMove(source, from, target, to) != true)
+                return;
 
-            if (svc != null && state != null)
-            {
-                state.StashPendingChaosMachineMove(fromSlot, 0xFF);
-
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await svc.SendStorageItemMoveAsync(storageKind, fromSlot, ItemStorageKind.Inventory, toSlot, version, raw);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.LogError(ex, "Failed to move item from chaos machine to inventory.");
-                    }
-                });
-            }
-
-            _items.Remove(_draggedItem);
-            inventory?.BringToFront();
+            _ = svc.SendStorageItemMoveAsync(source, from, target, to, _networkManager.TargetVersion, _draggedItem.RawData);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -1640,6 +1599,12 @@ namespace Client.Main.Controls.UI.Game
 
         private bool CanCloseWindow(out string blockReason)
         {
+            if (_characterState?.PendingStorageMove?.IsMix == true)
+            {
+                blockReason = "Please wait for the item move to finish.";
+                return false;
+            }
+
             if (_mixInProgress)
             {
                 blockReason = "Mix is in progress. Please wait for the result.";
@@ -1659,7 +1624,7 @@ namespace Client.Main.Controls.UI.Game
                 return false;
             }
 
-            if (_items.Count > 0)
+            if (_items.Count > 0 || _characterState?.GetChaosMachineItems().Count > 0)
             {
                 blockReason = "Remove all items from the Chaos Mix box before closing.";
                 return false;

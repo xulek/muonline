@@ -80,7 +80,8 @@ namespace Client.Main.Networking.PacketHandling.Handlers
                 string ip = info.IpAddress;
                 ushort port = info.Port;
                 _logger.LogInformation("Game server address: {IP}:{Port}", ip, port);
-                _networkManager.SwitchToGameServer(ip, port);
+                // OpenMU advances the current read buffer only after this handler returns.
+                _ = _networkManager.SwitchToGameServer(ip, port);
             }
             catch (Exception ex)
             {

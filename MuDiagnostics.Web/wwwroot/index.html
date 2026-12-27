@@ -126,7 +126,7 @@
           <div class="metric-groups">
             <article class="metric-group"><h3>Process</h3><dl><div><dt>CPU</dt><dd id="process-cpu">—</dd></div><div><dt>Working / private</dt><dd id="process-memory">—</dd></div><div><dt>Managed heap</dt><dd id="managed-memory">—</dd></div><div><dt>Threads</dt><dd id="process-threads">—</dd></div></dl></article>
             <article class="metric-group"><h3>Queues & GC</h3><dl><div><dt>Main processed / queued</dt><dd id="main-queue">—</dd></div><div><dt>Tasks processed / queued</dt><dd id="task-queue">—</dd></div><div><dt>Main-thread time</dt><dd id="main-time">—</dd></div><div><dt>GC 0 / 1 / 2</dt><dd id="gc-counts">—</dd></div></dl></article>
-            <article class="metric-group"><h3>Frame pacing</h3><dl><div><dt>Current full / CPU</dt><dd id="frame-current">—</dd></div><div><dt>Outside profiler</dt><dd id="frame-unaccounted">—</dd></div><div><dt>Window / VSync</dt><dd id="frame-state">—</dd></div><div><dt>Longest main action</dt><dd id="main-longest">—</dd></div></dl></article>
+            <article class="metric-group"><h3>Frame pacing</h3><dl><div><dt>Last interval / CPU</dt><dd id="frame-current">—</dd></div><div><dt>Outside profiler</dt><dd id="frame-unaccounted">—</dd></div><div><dt>Window / VSync</dt><dd id="frame-state">—</dd></div><div><dt>Longest main action</dt><dd id="main-longest">—</dd></div></dl></article>
             <article class="metric-group"><h3>BMD cache</h3><dl><div><dt>Hit / miss</dt><dd id="bmd-hit">—</dd></div><div><dt>GPU mesh / batch</dt><dd id="bmd-gpu">—</dd></div><div><dt>Topologies</dt><dd id="bmd-topology">—</dd></div><div><dt>Pruned</dt><dd id="bmd-pruned">—</dd></div></dl></article>
             <article class="metric-group"><h3>Update breakdown</h3><dl><div><dt>Dispatcher / global</dt><dd id="update-core">—</dd></div><div><dt>Scene / framework</dt><dd id="update-scene">—</dd></div><div><dt>Controls / post</dt><dd id="update-controls">—</dd></div><div><dt>World init / visibility</dt><dd id="update-world">—</dd></div></dl></article>
             <article class="metric-group"><h3>Game update details</h3><dl><div><dt>Buffs / notifications</dt><dd id="update-game-services">—</dd></div><div><dt>Scope / interaction</dt><dd id="update-game-actions">—</dd></div><div><dt>Housekeeping</dt><dd id="update-game-housekeeping">—</dd></div><div><dt>Longest object update</dt><dd id="world-longest-update">—</dd></div></dl></article>
@@ -182,11 +182,11 @@
           </article>
 
           <article class="panel table-panel">
-            <div class="panel-header"><div><h3>Detected spikes</h3><p>Najdroższe próbki w stabilnym segmencie wraz z dominującym passem.</p></div></div>
+            <div class="panel-header"><div><h3>Detected spikes</h3><p>Skoki czasu CPU i odstępu między klatkami. Szczegóły renderowania wymagają pomiaru z tej samej klatki.</p></div></div>
             <div class="table-scroll">
               <table class="analysis-table">
-                <thead><tr><th>Time</th><th>Frame</th><th>Update</th><th>Draw</th><th>Main</th><th>Category</th><th>Dominant pass</th><th>Alloc</th></tr></thead>
-                <tbody id="analysis-spikes"><tr><td colspan="8" class="empty-cell">Brak wykrytych skoków</td></tr></tbody>
+                <thead><tr><th>Time</th><th>Frame #</th><th>Full / CPU</th><th>Update</th><th>Draw</th><th>Main</th><th>Category</th><th>Dominant pass</th><th>Alloc</th></tr></thead>
+                <tbody id="analysis-spikes"><tr><td colspan="9" class="empty-cell">Brak wykrytych skoków</td></tr></tbody>
               </table>
             </div>
           </article>

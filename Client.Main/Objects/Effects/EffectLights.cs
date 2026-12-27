@@ -10,8 +10,7 @@ namespace Client.Main.Objects.Effects
     /// Reusable dynamic-light slots for skill effects. Call <see cref="Set"/> every update while a slot
     /// should glow; a slot is registered with the terrain on its first visible use and stays registered
     /// (intensity 0 hides it without touching the light list) until <see cref="Clear"/> or
-    /// <see cref="Dispose"/>. A shared per-frame budget caps how many effect lights can be registered at once,
-    /// so mass casts degrade gracefully instead of flooding the light buffer.
+    /// <see cref="Dispose"/>. Only lit slots occupy the shared budget, including across frame boundaries.
     /// </summary>
     public sealed class EffectLights
     {
@@ -24,8 +23,7 @@ namespace Client.Main.Objects.Effects
 
         private static long s_frameId = -1;
         private static double s_now;
-        private static int s_frameCount;
-        private static int s_previousFrameCount;
+        private static int s_activeCount;
 
         private readonly WorldObject _owner;
         private readonly DynamicLight?[] _lights;
@@ -54,42 +52,48 @@ namespace Client.Main.Objects.Effects
                 return;
 
             TerrainControl? terrain = _owner.World?.Terrain;
-            if (terrain == null || !Constants.ENABLE_DYNAMIC_LIGHTS)
-                return;
+            // All slots share a terrain. Detach every old registration before moving the first one.
+            if (_terrain != null && !ReferenceEquals(_terrain, terrain))
+                ClearSlots();
 
-            bool visible = intensity > MinIntensity && radius > 1f;
-            DynamicLight? light = _lights[slot];
-
-            if (!_registered[slot] || !ReferenceEquals(_terrain, terrain))
+            SyncFrame();
+            if (terrain == null || !Constants.ENABLE_DYNAMIC_LIGHTS || !(intensity > MinIntensity && radius > 1f))
             {
-                if (!visible)
-                    return;
-
-                if (!TryReserveBudget())
-                    return;
-
-                light ??= _lights[slot] = new DynamicLight { Owner = _owner };
-                if (_registered[slot])
-                    _terrain?.RemoveDynamicLight(light);
-                else
-                    MarkRegistered(slot);
-                _terrain = terrain;
-                terrain.AddDynamicLight(light);
+                Hide(slot);
+                return;
             }
 
-            CountFrame();
+            DynamicLight? light = _lights[slot];
+            if (!_registered[slot] || light!.Intensity == 0f)
+            {
+                if (s_activeCount >= Budget)
+                    return;
+
+                if (!_registered[slot])
+                {
+                    light ??= _lights[slot] = new DynamicLight { Owner = _owner };
+                    _terrain = terrain;
+                    terrain.AddDynamicLight(light);
+                    MarkRegistered(slot);
+                }
+                s_activeCount++;
+            }
+
             _lastSet[slot] = s_now;
             light!.Position = position;
             light.Color = color;
             light.Radius = MathF.Max(1f, radius);
-            light.Intensity = visible ? intensity : 0f;
+            light.Intensity = intensity;
         }
 
         /// <summary>Hides a slot for this frame without unregistering it.</summary>
         public void Hide(int slot)
         {
-            if ((uint)slot < (uint)_lights.Length && _registered[slot] && _lights[slot] != null)
-                _lights[slot]!.Intensity = 0f;
+            if ((uint)slot >= (uint)_lights.Length || !_registered[slot] || _lights[slot]!.Intensity == 0f)
+                return;
+
+            _lights[slot]!.Intensity = 0f;
+            s_activeCount--;
         }
 
         /// <summary>Unregisters a slot (it may be set again later).</summary>
@@ -98,6 +102,7 @@ namespace Client.Main.Objects.Effects
             if ((uint)slot >= (uint)_lights.Length || !_registered[slot])
                 return;
 
+            Hide(slot);
             _terrain?.RemoveDynamicLight(_lights[slot]!);
             _registered[slot] = false;
             if (--_registeredCount == 0)
@@ -111,7 +116,9 @@ namespace Client.Main.Objects.Effects
                 s_live.Add(this);
         }
 
-        public void Dispose()
+        public void Dispose() => ClearSlots();
+
+        private void ClearSlots()
         {
             for (int i = 0; i < _lights.Length; i++)
                 Clear(i);
@@ -145,40 +152,39 @@ namespace Client.Main.Objects.Effects
             return 1f + n * amount;
         }
 
-        private static bool TryReserveBudget()
-        {
-            SyncFrame();
-            // Lights counted last frame plus those already set this frame approximate the live total.
-            return Math.Max(s_previousFrameCount, s_frameCount) < Budget;
-        }
-
         private static void SweepStale()
         {
-            for (int i = 0; i < s_live.Count; i++)
+            int remaining = Constants.ENABLE_DYNAMIC_LIGHTS ? Budget : 0;
+            for (int i = s_live.Count - 1; i >= 0; i--)
             {
                 EffectLights fx = s_live[i];
+                if (!ReferenceEquals(fx._terrain, fx._owner.World?.Terrain))
+                {
+                    fx.ClearSlots();
+                    continue;
+                }
+
                 for (int s = 0; s < fx._lights.Length; s++)
                 {
-                    if (fx._registered[s] && s_now - fx._lastSet[s] > StaleSeconds)
-                        fx._lights[s]!.Intensity = 0f;
+                    if (!fx._registered[s] || fx._lights[s]!.Intensity == 0f)
+                        continue;
+
+                    // Expired slots must not evict fresh lights when the budget shrinks.
+                    if (s_now - fx._lastSet[s] > StaleSeconds || remaining == 0)
+                        fx.Hide(s);
+                    else
+                        remaining--;
                 }
             }
         }
 
-        private static void CountFrame()
-        {
-            SyncFrame();
-            s_frameCount++;
-        }
-
-        private static void SyncFrame()
+        // Called before the terrain snapshot even when no effect updates a light this frame.
+        internal static void SyncFrame()
         {
             long id = MuGame.FrameIndex;
-            if (id != s_frameId)
+            if (id != s_frameId || s_activeCount > Budget)
             {
                 s_frameId = id;
-                s_previousFrameCount = s_frameCount;
-                s_frameCount = 0;
                 s_now = MuGame.Instance?.GameTime?.TotalGameTime.TotalSeconds ?? 0d;
                 SweepStale();
             }

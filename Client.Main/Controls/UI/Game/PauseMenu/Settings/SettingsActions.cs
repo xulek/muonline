@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Client.Main.Controllers;
 using Client.Main.Graphics;
+using Client.Main.Models;
 using Client.Main.Scenes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Xna.Framework;
@@ -20,6 +21,8 @@ namespace Client.Main.Controls.UI.Game.PauseMenu.Settings
     internal static class SettingsActions
     {
         private static readonly ILogger Logger = MuGame.AppLoggerFactory?.CreateLogger("Settings");
+        private static bool _remasterReloadRunning;
+        private static bool _remasterReloadPending;
 
         public static List<Point> SupportedResolutions(bool fullscreen)
         {
@@ -129,27 +132,54 @@ namespace Client.Main.Controls.UI.Game.PauseMenu.Settings
                 graphics.RemasteredTextures = enabled;
             MuGame.PersistRemasteredTextures(enabled);
 
-            _ = System.Threading.Tasks.Task.Run(async () =>
+            MuGame.ScheduleOnMainThread(ReloadRemasteredTexturesAsync, name: "Settings.ReloadRemasteredTextures");
+        }
+
+        private static async Task ReloadRemasteredTexturesAsync()
+        {
+            // Only the dispatcher changes these flags. Coalesce repeated clicks, including
+            // off/on/off while the first pass has published only part of the world.
+            _remasterReloadPending = true;
+            if (_remasterReloadRunning)
+                return;
+
+            _remasterReloadRunning = true;
+            try
             {
-                var replaced = await Client.Main.Content.TextureLoader.Instance.ReloadRemasteredAsync();
-                MuGame.ScheduleOnMainThread(() =>
+                while (_remasterReloadPending)
                 {
+                    _remasterReloadPending = false;
+                    var replaced = await Task.Run(Client.Main.Content.TextureLoader.Instance.ReloadRemasteredAsync);
+                    await MuGame.YieldToNextFrameAsync("Settings.RefreshRemasteredTextures");
+                    // A scene can initialize off-screen. A map change can also retain a
+                    // rollback world. Wait until the surviving world can rebind its textures.
+                    while (MuGame.Network?.GetScopeManager()?.IsWorldTransitionActive == true ||
+                           MuGame.Instance?.ActiveScene is GameScene
+                           {
+                               IsWorldTransitionInProgress: true,
+                               WorldLoadFailed: false,
+                               Status: not (GameControlStatus.Error or GameControlStatus.Disposed)
+                           })
+                        await MuGame.YieldToNextFrameAsync("Settings.WaitForRemasterWorld");
+
+                    Client.Main.Objects.ModelObject.ResetWorldScopedInstancingState();
                     var world = (MuGame.Instance?.ActiveScene as BaseScene)?.World;
-                    if (world != null)
+                    if (world is { Status: GameControlStatus.Ready })
                     {
                         world.Terrain?.RefreshTextures();
                         foreach (var obj in world.Objects.GetSnapshotArray())
-                            (obj as Client.Main.Objects.ModelObject)?.RefreshTextures();
+                            Client.Main.Objects.ModelObject.RefreshModelTextures(obj);
                     }
 
-                    // Released only after everything has switched to the new textures.
-                    MuGame.ScheduleOnMainThread(() =>
-                    {
-                        foreach (var texture in replaced)
-                            texture?.Dispose();
-                    });
-                });
-            });
+                    await MuGame.YieldToNextFrameAsync("Settings.ReleaseRemasteredTextures");
+                    foreach (var texture in replaced)
+                        texture.Dispose();
+                }
+            }
+            finally
+            {
+                _remasterReloadRunning = false;
+            }
         }
 
         public static void SetVSync(bool enabled)

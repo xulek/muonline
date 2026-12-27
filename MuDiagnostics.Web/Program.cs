@@ -13,7 +13,6 @@ options.Normalize();
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton<TelemetryStore>();
 builder.Services.AddSingleton<LiveTelemetryBroker>();
-builder.Services.AddSingleton<TelemetryAlertEngine>();
 builder.Services.AddSingleton<TelemetryAnalysisService>();
 builder.Services.AddHostedService<PipeIngestService>();
 builder.Services.AddHostedService<BrowserLauncherService>();
@@ -59,14 +58,14 @@ app.MapGet("/api/analysis", (TelemetryStore store, TelemetryAnalysisService anal
 {
     int requestedSeconds = Math.Clamp(seconds ?? 300, 5, 24 * 60 * 60);
     return Results.Json(
-        analysis.Analyze(store.GetHistory(TimeSpan.FromSeconds(requestedSeconds))),
+        analysis.Analyze(store.GetHistory(TimeSpan.FromSeconds(requestedSeconds), activeSessionOnly: true)),
         TelemetryProtocol.JsonOptions);
 });
 
 app.MapGet("/api/report.md", (TelemetryStore store, TelemetryAnalysisService analysis, int? seconds) =>
 {
     int requestedSeconds = Math.Clamp(seconds ?? 1800, 5, 24 * 60 * 60);
-    var report = analysis.Analyze(store.GetHistory(TimeSpan.FromSeconds(requestedSeconds)));
+    var report = analysis.Analyze(store.GetHistory(TimeSpan.FromSeconds(requestedSeconds), activeSessionOnly: true));
     return Results.Text(analysis.ToMarkdown(report), "text/markdown; charset=utf-8");
 });
 
